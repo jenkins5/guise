@@ -105,6 +105,10 @@ enum Commands {
         /// Automatically close idle HTTP sessions after this many seconds (0 disables reaping).
         #[arg(long, default_value_t = 300)]
         session_idle_ttl_secs: u64,
+        /// How long a session request waits for a free slot before failing with 503
+        /// (0 fails immediately when the pool is full).
+        #[arg(long, default_value_t = 30)]
+        acquire_timeout_secs: u64,
         /// Launch Chromium with visible windows instead of `--headless=new`.
         #[arg(long)]
         headed: bool,
@@ -201,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_contexts_per_browser,
             max_browser_age_secs,
             session_idle_ttl_secs,
+            acquire_timeout_secs,
             headed,
             no_sandbox,
             block_domains,
@@ -212,6 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_browsers,
                 max_contexts_per_browser,
                 max_browser_age: Duration::from_secs(max_browser_age_secs),
+                acquire_timeout: Duration::from_secs(acquire_timeout_secs),
                 headless: !headed,
                 low_memory_mode: true,
                 no_sandbox,

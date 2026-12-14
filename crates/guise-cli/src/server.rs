@@ -9,7 +9,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use guise_cdp::MouseButton;
+use guise_cdp::{CdpError, MouseButton};
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
 };
@@ -19,14 +19,29 @@ use guise_profile::{
 };
 use guise_proxy::{ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+/// How often idle and dead sessions are looked for.
+const REAP_INTERVAL: Duration = Duration::from_secs(2);
+
+type ApiError = (StatusCode, Json<ErrorBody>);
 
 struct TrackedSession {
     handle: Option<SessionHandle>,
     created_at: Instant,
     last_active: Instant,
+}
+
+impl TrackedSession {
+    /// The live handle. Only called on sessions obtained through `lock_session`,
+    /// which rejects closed ones.
+    fn handle(&self) -> &SessionHandle {
+        self.handle
+            .as_ref()
+            .expect("lock_session only returns sessions that are still open")
+    }
 }
 
 #[derive(Clone)]
@@ -46,6 +61,10 @@ impl AppState {
     }
 
     pub async fn shutdown_all(&self) {
+        // Stop the pool first: queued creates fail right away and the browsers are killed,
+        // so in-flight operations return instead of holding their session until they finish.
+        self.pool.shutdown().await;
+
         let entries: Vec<Arc<Mutex<TrackedSession>>> = {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, v)| v).collect()
@@ -55,38 +74,43 @@ impl AppState {
                 handle.close().await;
             }
         }
-        self.pool.shutdown().await;
     }
 
-    /// Reaps sessions that have been idle longer than `session_idle_ttl`.
-    pub async fn reap_idle_sessions(&self) -> usize {
-        if self.session_idle_ttl.is_zero() {
-            return 0;
-        }
-
+    /// Closes sessions whose browser is gone, and sessions idle longer than
+    /// `session_idle_ttl` (when it is non-zero). A session that is busy with a request is
+    /// skipped; a dead one is then closed by that request when it fails.
+    pub async fn reap_sessions(&self) -> usize {
         let snapshot: Vec<(Uuid, Arc<Mutex<TrackedSession>>)> = {
             let map = self.sessions.lock().await;
             map.iter().map(|(id, slot)| (*id, Arc::clone(slot))).collect()
         };
 
-        let mut expired_ids = Vec::new();
-        for (id, slot) in snapshot {
-            if let Ok(guard) = slot.try_lock() {
-                if guard.handle.is_some() && guard.last_active.elapsed() >= self.session_idle_ttl {
-                    expired_ids.push(id);
-                }
-            }
-        }
-
         let mut reaped = 0usize;
-        for id in expired_ids {
-            let removed = self.sessions.lock().await.remove(&id);
-            if let Some(slot) = removed {
-                if let Some(handle) = slot.lock().await.handle.take() {
-                    warn!(session_id = %id, ttl_secs = self.session_idle_ttl.as_secs(), "reaping idle session");
-                    handle.close().await;
-                    reaped += 1;
-                }
+        for (id, slot) in snapshot {
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
+            let Some(handle) = guard.handle.as_ref() else {
+                continue;
+            };
+            let dead = !handle.is_alive();
+            let idle = !self.session_idle_ttl.is_zero()
+                && guard.last_active.elapsed() >= self.session_idle_ttl;
+            if !dead && !idle {
+                continue;
+            }
+
+            let handle = guard.handle.take();
+            drop(guard);
+            self.sessions.lock().await.remove(&id);
+            if dead {
+                warn!(session_id = %id, "closing session whose browser is gone");
+            } else {
+                warn!(session_id = %id, ttl_secs = self.session_idle_ttl.as_secs(), "reaping idle session");
+            }
+            if let Some(handle) = handle {
+                handle.close().await;
+                reaped += 1;
             }
         }
         reaped
@@ -126,18 +150,18 @@ pub async fn run_server(
 
     let reaper_state = state.clone();
     let reaper_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(REAP_INTERVAL);
         loop {
             interval.tick().await;
-            let _ = reaper_state.reap_idle_sessions().await;
+            let _ = reaper_state.reap_sessions().await;
         }
     });
 
     let shutdown_state = state.clone();
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("received shutdown signal, draining browser sessions...");
+            let signal = shutdown_signal().await;
+            info!(signal, "received shutdown signal, closing browser sessions...");
             shutdown_state.shutdown_all().await;
         })
         .await
@@ -145,6 +169,42 @@ pub async fn run_server(
 
     reaper_task.abort();
     serve_result
+}
+
+/// Resolves on the first request to stop: Ctrl-C, or on Unix also SIGTERM (`kill`,
+/// `docker stop`, systemd) and SIGHUP (the controlling terminal went away). Without a
+/// handler those two end the process immediately and leave the browsers running.
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        let mut hangup = signal(SignalKind::hangup()).ok();
+        let on_terminate = async {
+            match terminate.as_mut() {
+                Some(stream) => stream.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let on_hangup = async {
+            match hangup.as_mut() {
+                Some(stream) => stream.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = on_terminate => "SIGTERM",
+            _ = on_hangup => "SIGHUP",
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
+    }
 }
 
 #[derive(Serialize)]
@@ -260,7 +320,7 @@ struct ErrorBody {
 async fn create_session(
     State(state): State<AppState>,
     Json(body): Json<CreateSessionBody>,
-) -> Result<(StatusCode, Json<CreateSessionResponse>), (StatusCode, Json<ErrorBody>)> {
+) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
     let upstream_proxy = match body.proxy {
         Some(raw) => Some(UpstreamProxy::parse(&raw).map_err(|e| {
             (
@@ -295,7 +355,9 @@ async fn create_session(
             let status = match e {
                 guise_pool::PoolError::IncoherentProfile(_)
                 | guise_pool::PoolError::UnsupportedBrowser { .. } => StatusCode::BAD_REQUEST,
-                guise_pool::PoolError::Capacity(_) => StatusCode::SERVICE_UNAVAILABLE,
+                guise_pool::PoolError::Capacity(_) | guise_pool::PoolError::PoolClosed => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (
@@ -329,24 +391,64 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-async fn lookup_session(
+fn api_error(status: StatusCode, error: String) -> ApiError {
+    (status, Json(ErrorBody { error }))
+}
+
+/// Locks an open session for one browser operation and marks it as active.
+async fn lock_session(
     state: &AppState,
     id: Uuid,
-) -> Result<Arc<Mutex<TrackedSession>>, (StatusCode, Json<ErrorBody>)> {
-    state
+) -> Result<OwnedMutexGuard<TrackedSession>, ApiError> {
+    let slot = state
         .sessions
         .lock()
         .await
         .get(&id)
         .cloned()
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorBody {
-                    error: format!("session {id} not found"),
-                }),
-            )
-        })
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
+
+    let mut guard = slot.lock_owned().await;
+    if guard.handle.is_none() {
+        return Err(api_error(
+            StatusCode::GONE,
+            format!("session {id} already closed"),
+        ));
+    }
+    guard.last_active = Instant::now();
+    Ok(guard)
+}
+
+/// Turns the outcome of a browser operation into an HTTP result.
+///
+/// A failure on a session whose browser is gone cannot be retried, so that session is
+/// closed here (freeing its pool slot) and reported as `410 Gone`; other failures are
+/// `502 Bad Gateway` and leave the session open.
+async fn settle<T>(
+    state: &AppState,
+    id: Uuid,
+    mut guard: OwnedMutexGuard<TrackedSession>,
+    result: Result<T, CdpError>,
+) -> Result<T, ApiError> {
+    let err = match result {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+    if guard.handle().is_alive() {
+        return Err(api_error(StatusCode::BAD_GATEWAY, err.to_string()));
+    }
+
+    let handle = guard.handle.take();
+    drop(guard);
+    state.sessions.lock().await.remove(&id);
+    warn!(session_id = %id, "closing session whose browser is gone: {err}");
+    if let Some(handle) = handle {
+        handle.close().await;
+    }
+    Err(api_error(
+        StatusCode::GONE,
+        format!("browser for session {id} is gone ({err}); the session has been closed"),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -364,33 +466,14 @@ async fn navigate_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<NavigateBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
-    let slot = lookup_session(&state, id).await?;
-    let mut guard = slot.lock().await;
-    guard.last_active = Instant::now();
-    let handle = guard.handle.as_ref().ok_or_else(|| {
-        (
-            StatusCode::GONE,
-            Json(ErrorBody {
-                error: format!("session {id} already closed"),
-            }),
-        )
-    })?;
-
-    let res = handle
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard
+        .handle()
         .target()
         .navigate(&body.url, Duration::from_millis(body.timeout_ms))
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
-
-    Ok(Json(res))
+        .await;
+    Ok(Json(settle(&state, id, guard, result).await?))
 }
 
 #[derive(Deserialize)]
@@ -402,59 +485,20 @@ async fn eval_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<EvalBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
-    let slot = lookup_session(&state, id).await?;
-    let mut guard = slot.lock().await;
-    guard.last_active = Instant::now();
-    let handle = guard.handle.as_ref().ok_or_else(|| {
-        (
-            StatusCode::GONE,
-            Json(ErrorBody {
-                error: format!("session {id} already closed"),
-            }),
-        )
-    })?;
-
-    let value = handle
-        .target()
-        .eval_isolated(&body.expression)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
-            )
-        })?;
-
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard.handle().target().eval_isolated(&body.expression).await;
+    let value = settle(&state, id, guard, result).await?;
     Ok(Json(serde_json::json!({ "value": value })))
 }
 
 async fn screenshot_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ErrorBody>)> {
-    let slot = lookup_session(&state, id).await?;
-    let mut guard = slot.lock().await;
-    guard.last_active = Instant::now();
-    let handle = guard.handle.as_ref().ok_or_else(|| {
-        (
-            StatusCode::GONE,
-            Json(ErrorBody {
-                error: format!("session {id} already closed"),
-            }),
-        )
-    })?;
-
-    let png = handle.target().screenshot_png().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorBody {
-                error: e.to_string(),
-            }),
-        )
-    })?;
+) -> Result<impl IntoResponse, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard.handle().target().screenshot_png().await;
+    let png = settle(&state, id, guard, result).await?;
 
     Ok((
         [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
@@ -502,20 +546,10 @@ async fn mouse_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<MouseAction>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let slot = lookup_session(&state, id).await?;
-    let mut guard = slot.lock().await;
-    guard.last_active = Instant::now();
-    let handle = guard.handle.as_ref().ok_or_else(|| {
-        (
-            StatusCode::GONE,
-            Json(ErrorBody {
-                error: format!("session {id} already closed"),
-            }),
-        )
-    })?;
-
-    let res = match body {
+) -> Result<StatusCode, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let target = guard.handle().target();
+    let result = match body {
         MouseAction::Move {
             from_x,
             from_y,
@@ -523,8 +557,7 @@ async fn mouse_session(
             to_y,
             steps,
         } => {
-            handle
-                .target()
+            target
                 .human_move_mouse((from_x, from_y), (to_x, to_y), steps)
                 .await
         }
@@ -533,23 +566,15 @@ async fn mouse_session(
             y,
             button,
             click_count,
-        } => handle.target().human_click(x, y, button, click_count).await,
+        } => target.human_click(x, y, button, click_count).await,
         MouseAction::Wheel {
             x,
             y,
             delta_x,
             delta_y,
-        } => handle.target().mouse_wheel(x, y, delta_x, delta_y).await,
+        } => target.mouse_wheel(x, y, delta_x, delta_y).await,
     };
-
-    res.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorBody {
-                error: e.to_string(),
-            }),
-        )
-    })?;
+    settle(&state, id, guard, result).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -574,49 +599,27 @@ async fn keyboard_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<KeyboardAction>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let slot = lookup_session(&state, id).await?;
-    let mut guard = slot.lock().await;
-    guard.last_active = Instant::now();
-    let handle = guard.handle.as_ref().ok_or_else(|| {
-        (
-            StatusCode::GONE,
-            Json(ErrorBody {
-                error: format!("session {id} already closed"),
-            }),
-        )
-    })?;
-
-    let res = match body {
-        KeyboardAction::Type { text, delay_ms } => {
-            handle.target().human_type(&text, delay_ms).await
-        }
-        KeyboardAction::Press { key } => handle.target().press_key(&key).await,
+) -> Result<StatusCode, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let target = guard.handle().target();
+    let result = match body {
+        KeyboardAction::Type { text, delay_ms } => target.human_type(&text, delay_ms).await,
+        KeyboardAction::Press { key } => target.press_key(&key).await,
     };
-
-    res.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorBody {
-                error: e.to_string(),
-            }),
-        )
-    })?;
+    settle(&state, id, guard, result).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let slot = state.sessions.lock().await.remove(&id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody {
-                error: format!("session {id} not found"),
-            }),
-        )
-    })?;
+) -> Result<StatusCode, ApiError> {
+    let slot = state
+        .sessions
+        .lock()
+        .await
+        .remove(&id)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
 
     if let Some(handle) = slot.lock().await.handle.take() {
         handle.close().await;

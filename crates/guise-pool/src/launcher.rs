@@ -9,11 +9,11 @@ use guise_profile::{FingerprintProfile, LaunchArgOptions, to_chromium_args};
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::error::PoolError;
-use crate::process_guard::{configure_child_isolation, terminate_and_reap, terminate_sync};
+use crate::process_guard::{ChildGuard, configure_child_isolation};
 
 /// Unique ASCII switch baked into `fingerprint-chromium` binaries (`000-add-fingerprint-switches.patch`).
 const FINGERPRINT_BINARY_MARKER: &[u8] = b"fingerprint-hardware-concurrency";
@@ -77,7 +77,9 @@ impl ProfileStorage {
 
 /// A live Chromium OS process with an attached multiplexed CDP client and user-data-dir.
 pub struct BrowserInstance {
-    child: Child,
+    // Declared before `storage` so the process tree is killed before its profile directory
+    // is removed.
+    child: ChildGuard,
     storage: ProfileStorage,
     capabilities: BrowserCapabilities,
     ws_url: String,
@@ -149,8 +151,9 @@ impl BrowserInstance {
             "launching Chromium worker process"
         );
 
-        let mut child = cmd.spawn()?;
-        let stderr = child.stderr.take().ok_or_else(|| {
+        // From here on the guard kills the browser if this future fails or is dropped.
+        let mut child = ChildGuard::new(cmd.spawn()?);
+        let stderr = child.child_mut().stderr.take().ok_or_else(|| {
             PoolError::Cdp(CdpError::Discovery(
                 "failed to capture Chromium stderr pipe".to_string(),
             ))
@@ -159,7 +162,7 @@ impl BrowserInstance {
         let ws_url = match read_ws_url_from_stderr(stderr, config.startup_timeout).await {
             Ok(url) => url,
             Err(err) => {
-                terminate_and_reap(&mut child).await;
+                child.shutdown().await;
                 return Err(PoolError::Cdp(err));
             }
         };
@@ -167,7 +170,7 @@ impl BrowserInstance {
         let cdp = match StealthCdpClient::connect(&ws_url).await {
             Ok(client) => client,
             Err(err) => {
-                terminate_and_reap(&mut child).await;
+                child.shutdown().await;
                 return Err(PoolError::Cdp(err));
             }
         };
@@ -207,19 +210,23 @@ impl BrowserInstance {
         &self.base_profile
     }
 
-    /// Checks whether the underlying OS process is still alive.
+    /// Checks whether the browser is still usable: the OS process is running and the CDP
+    /// connection to it is open. A browser that lost its connection cannot be driven any more.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.child.child_mut().try_wait(), Ok(None)) && !self.cdp.is_closed()
     }
 
-    pub async fn shutdown(mut self) {
-        terminate_and_reap(&mut self.child).await;
-    }
-}
-
-impl Drop for BrowserInstance {
-    fn drop(&mut self) {
-        terminate_sync(&mut self.child);
+    /// Kills the browser's process tree, then releases its profile directory.
+    pub async fn shutdown(self) {
+        let Self {
+            child,
+            storage,
+            cdp,
+            ..
+        } = self;
+        child.shutdown().await;
+        drop(cdp);
+        drop(storage);
     }
 }
 

@@ -25,4 +25,6 @@ pub enum PoolError {
     PoolClosed,
     #[error("failed to acquire browser capacity: {0}")]
     Capacity(String),
+    #[error("session setup task ended abnormally: {0}")]
+    SetupAborted(String),
 }

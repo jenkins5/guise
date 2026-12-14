@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use guise_cdp::{StealthCdpClient, TargetSession};
@@ -11,12 +11,13 @@ use guise_profile::{
 };
 use guise_proxy::{LocalProxyBridge, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::PoolError;
-use crate::launcher::{BrowserKind, BrowserInstance, LaunchConfig};
+use crate::launcher::{BrowserInstance, BrowserKind, LaunchConfig};
 
 /// Controls how sessions map onto underlying Chromium OS processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,9 @@ pub struct PoolConfig {
     pub max_contexts_per_browser: usize,
     /// Recycle an idle browser worker once it exceeds this age.
     pub max_browser_age: Duration,
+    /// How long `acquire` waits for capacity before failing with `PoolError::Capacity`.
+    /// Zero means fail immediately when the pool is full.
+    pub acquire_timeout: Duration,
     pub headless: bool,
     pub low_memory_mode: bool,
     pub no_sandbox: bool,
@@ -60,6 +64,7 @@ impl Default for PoolConfig {
             max_browsers: 4,
             max_contexts_per_browser: 16,
             max_browser_age: Duration::from_secs(30 * 60),
+            acquire_timeout: Duration::from_secs(30),
             headless: true,
             low_memory_mode: true,
             no_sandbox: false,
@@ -91,6 +96,8 @@ pub struct PoolStats {
     pub active_browsers: usize,
     pub spawning_browsers: usize,
     pub active_contexts: usize,
+    /// Requests currently queued for a free session slot.
+    pub waiting_requests: usize,
     pub max_browsers: usize,
     pub max_contexts_per_browser: usize,
     pub max_concurrency: usize,
@@ -109,13 +116,52 @@ struct PoolState {
     browsers: HashMap<Uuid, ManagedBrowser>,
     /// Tracks in-flight Chromium spawns so concurrent cold starts never overshoot `max_browsers`.
     spawning_browsers: usize,
+    /// Claimed OS of each shared worker being launched right now. A request that could use
+    /// one of them waits for it instead of launching a browser of its own.
+    spawning_shared: Vec<Platform>,
+    /// Set by `shutdown`; no browser may be registered afterwards.
+    closed: bool,
 }
 
 struct PoolInner {
     config: PoolConfig,
     state: Mutex<PoolState>,
     concurrency_sem: Arc<Semaphore>,
+    /// Signalled whenever capacity may have changed: a worker was registered or removed,
+    /// a context slot was released, or a launch finished.
+    changed: Notify,
+    waiting_requests: AtomicUsize,
     total_sessions_created: AtomicU64,
+}
+
+/// A browser worker chosen for a new session, with one context slot already counted on it.
+struct PickedBrowser {
+    id: Uuid,
+    cdp: StealthCdpClient,
+    kind: BrowserKind,
+    worker_seed: u32,
+}
+
+enum Placement {
+    Reuse(PickedBrowser),
+    Spawn,
+    Wait,
+}
+
+/// Counts a request as queued for as long as it is alive, including when it is cancelled.
+struct WaitingGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// High-concurrency Chromium browser pool supporting both dedicated per-identity processes
@@ -146,40 +192,55 @@ impl BrowserPool {
                 state: Mutex::new(PoolState {
                     browsers: HashMap::new(),
                     spawning_browsers: 0,
+                    spawning_shared: Vec::new(),
+                    closed: false,
                 }),
                 concurrency_sem: Arc::new(Semaphore::new(max_concurrency)),
+                changed: Notify::new(),
+                waiting_requests: AtomicUsize::new(0),
                 total_sessions_created: AtomicU64::new(0),
             }),
         }
     }
 
     pub async fn stats(&self) -> PoolStats {
-        let state = self.inner.state.lock().await;
-        let active_browsers = state.browsers.len();
-        let active_contexts: usize = state.browsers.values().map(|b| b.active_contexts).sum();
-        PoolStats {
-            isolation_mode: self.inner.config.isolation_mode,
-            active_browsers,
-            spawning_browsers: state.spawning_browsers,
-            active_contexts,
-            max_browsers: self.inner.config.max_browsers,
-            max_contexts_per_browser: self.inner.config.max_contexts_per_browser,
-            max_concurrency: self.inner.config.max_browsers
-                * self.inner.config.max_contexts_per_browser,
-            total_sessions_created: self.inner.total_sessions_created.load(Ordering::Relaxed),
-        }
+        let mut stale = Vec::new();
+        let stats = {
+            let mut state = self.inner.state.lock().await;
+            self.prune_locked(&mut state, &mut stale);
+            PoolStats {
+                isolation_mode: self.inner.config.isolation_mode,
+                active_browsers: state.browsers.len(),
+                spawning_browsers: state.spawning_browsers,
+                active_contexts: state.browsers.values().map(|b| b.active_contexts).sum(),
+                waiting_requests: self.inner.waiting_requests.load(Ordering::Relaxed),
+                max_browsers: self.inner.config.max_browsers,
+                max_contexts_per_browser: self.inner.config.max_contexts_per_browser,
+                max_concurrency: self.inner.config.max_browsers
+                    * self.inner.config.max_contexts_per_browser,
+                total_sessions_created: self.inner.total_sessions_created.load(Ordering::Relaxed),
+            }
+        };
+        self.retire(stale).await;
+        stats
     }
 
     /// Acquires an isolated stealth session (`BrowserContext` + `TargetSession` + optional `LocalProxyBridge`).
+    ///
+    /// Waits up to `PoolConfig::acquire_timeout` for capacity, then fails with
+    /// `PoolError::Capacity`. Dropping the returned future is safe at any point: a session
+    /// that is already being set up is finished in the background and then torn down, so
+    /// no browser process or pool slot is leaked.
     pub async fn acquire(&self, req: SessionRequest) -> Result<SessionHandle, PoolError> {
-        let permit = Arc::clone(&self.inner.concurrency_sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| PoolError::PoolClosed)?;
+        let SessionRequest {
+            profile,
+            generate_options,
+            upstream_proxy,
+            proxy_policy,
+            profile_dir,
+        } = req;
 
-        let profile = req
-            .profile
-            .unwrap_or_else(|| ProfileGenerator::generate(req.generate_options));
+        let profile = profile.unwrap_or_else(|| ProfileGenerator::generate(generate_options));
 
         let issues = validate_coherence(&profile, Platform::current_host());
         let errors: Vec<_> = issues
@@ -197,43 +258,94 @@ impl BrowserPool {
             warn!(code = warning.code, "profile coherence warning: {}", warning.message);
         }
 
-        let policy = req
-            .proxy_policy
-            .unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
-        let need_bridge = req.upstream_proxy.is_some() || !policy.blocked_domains.is_empty();
+        let deadline = Instant::now() + self.inner.config.acquire_timeout;
+        let permit = self.wait_for_permit(deadline).await?;
+
+        // Everything past this point owns OS resources (a browser process, a context, a
+        // proxy listener). It runs as its own task so that a caller that goes away, such as
+        // an HTTP client disconnecting, cannot abandon it half-way.
+        let pool = self.clone();
+        let setup = tokio::spawn(async move {
+            pool.open_session(profile, upstream_proxy, proxy_policy, profile_dir, permit, deadline)
+                .await
+        });
+        match setup.await {
+            Ok(result) => result,
+            Err(err) => Err(PoolError::SetupAborted(err.to_string())),
+        }
+    }
+
+    async fn wait_for_permit(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, PoolError> {
+        let _waiting = WaitingGuard::new(&self.inner.waiting_requests);
+        let acquire = Arc::clone(&self.inner.concurrency_sem).acquire_owned();
+        match tokio::time::timeout_at(deadline, acquire).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(PoolError::PoolClosed),
+            Err(_) => Err(self.capacity_timeout()),
+        }
+    }
+
+    fn capacity_timeout(&self) -> PoolError {
+        PoolError::Capacity(format!(
+            "no free session slot within {:?} (max_browsers={}, max_contexts_per_browser={})",
+            self.inner.config.acquire_timeout,
+            self.inner.config.max_browsers,
+            self.inner.config.max_contexts_per_browser
+        ))
+    }
+
+    async fn open_session(
+        &self,
+        profile: FingerprintProfile,
+        upstream_proxy: Option<UpstreamProxy>,
+        proxy_policy: Option<ProxyPolicy>,
+        profile_dir: Option<PathBuf>,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<SessionHandle, PoolError> {
+        let policy =
+            proxy_policy.unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
+        let need_bridge = upstream_proxy.is_some() || !policy.blocked_domains.is_empty();
         let proxy_bridge = if need_bridge {
-            let upstream = req.upstream_proxy.unwrap_or(UpstreamProxy::Direct);
+            let upstream = upstream_proxy.unwrap_or(UpstreamProxy::Direct);
             Some(LocalProxyBridge::start(upstream, policy).await?)
         } else {
             None
         };
 
         let force_dedicated =
-            self.inner.config.isolation_mode == IsolationMode::Dedicated || req.profile_dir.is_some();
+            self.inner.config.isolation_mode == IsolationMode::Dedicated || profile_dir.is_some();
 
-        let (browser_id, cdp, browser_kind, shared_worker_seed) = self
-            .pick_or_spawn_browser(&profile, force_dedicated, req.profile_dir)
+        let picked = self
+            .pick_or_spawn_browser(&profile, force_dedicated, profile_dir, deadline)
             .await?;
+        let cdp = picked.cdp;
 
         let context_proxy = proxy_bridge.as_ref().map(LocalProxyBridge::chromium_proxy_url);
-        let setup_res: Result<(String, TargetSession), PoolError> = async {
+        let mut created_context: Option<String> = None;
+        let setup_res: Result<TargetSession, PoolError> = async {
             let ctx_id = cdp
                 .create_browser_context(context_proxy.as_deref())
                 .await?;
+            created_context = Some(ctx_id.clone());
             let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
-            let target = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
+            let target = cdp.attach_flat(&target_id, Some(ctx_id)).await?;
             target.enable_page().await?;
             target
                 .apply_context_override(&to_context_override(&profile))
                 .await?;
-            Ok((ctx_id, target))
+            Ok(target)
         }
         .await;
 
-        let (browser_context_id, target) = match setup_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.release_browser_slot(browser_id).await;
+        let (browser_context_id, target) = match (setup_res, created_context) {
+            (Ok(target), Some(ctx_id)) => (ctx_id, target),
+            (Ok(_), None) => unreachable!("a target is only returned after its context exists"),
+            (Err(err), created) => {
+                if let Some(ctx_id) = created {
+                    let _ = cdp.dispose_browser_context(&ctx_id).await;
+                }
+                self.release_browser_slot(picked.id).await;
                 return Err(err);
             }
         };
@@ -244,107 +356,98 @@ impl BrowserPool {
 
         Ok(SessionHandle {
             id: Uuid::new_v4(),
-            browser_id,
+            browser_id: picked.id,
             browser_context_id,
-            browser_kind,
+            browser_kind: picked.kind,
             isolation_mode: if force_dedicated {
                 IsolationMode::Dedicated
             } else {
                 IsolationMode::Shared
             },
-            worker_seed: shared_worker_seed,
+            worker_seed: picked.worker_seed,
             profile,
             cdp,
             target,
             proxy_bridge,
             pool: self.clone(),
-            _permit: permit,
+            permit: Some(permit),
             closed: false,
         })
     }
 
-    async fn pick_or_spawn_browser(
-        &self,
-        profile: &FingerprintProfile,
-        dedicated: bool,
-        persistent_profile_dir: Option<PathBuf>,
-    ) -> Result<(Uuid, StealthCdpClient, BrowserKind, u32), PoolError> {
-        let mut stale_to_kill: Vec<BrowserInstance> = Vec::new();
-        let mut state = self.inner.state.lock().await;
-
-        // 1. Prune dead or expired idle browsers.
+    /// Moves dead browsers and idle browsers past `max_browser_age` out of the pool.
+    /// The caller shuts the returned instances down after releasing the state lock.
+    fn prune_locked(&self, state: &mut PoolState, stale: &mut Vec<BrowserInstance>) {
+        let max_age = self.inner.config.max_browser_age;
         let expired_ids: Vec<Uuid> = state
             .browsers
             .iter_mut()
             .filter_map(|(id, b)| {
                 let dead = !b.instance.is_alive();
-                let expired_idle =
-                    b.active_contexts == 0 && b.instance.age() >= self.inner.config.max_browser_age;
-                if dead || expired_idle {
-                    Some(*id)
-                } else {
-                    None
-                }
+                let expired_idle = b.active_contexts == 0 && b.instance.age() >= max_age;
+                (dead || expired_idle).then_some(*id)
             })
             .collect();
         for id in expired_ids {
             if let Some(removed) = state.browsers.remove(&id) {
-                stale_to_kill.push(removed.instance);
+                stale.push(removed.instance);
+            }
+        }
+    }
+
+    /// Shuts down browsers that were removed from the pool and wakes queued requests.
+    async fn retire(&self, stale: Vec<BrowserInstance>) {
+        if stale.is_empty() {
+            return;
+        }
+        self.inner.changed.notify_waiters();
+        for old in stale {
+            old.shutdown().await;
+        }
+    }
+
+    /// Finds a worker for a new session, launching one if needed, and counts one context on it.
+    ///
+    /// When no worker can take the session right now, this waits for capacity to change
+    /// (a slot released, a launch finished) until `deadline`.
+    async fn pick_or_spawn_browser(
+        &self,
+        profile: &FingerprintProfile,
+        dedicated: bool,
+        persistent_profile_dir: Option<PathBuf>,
+        deadline: Instant,
+    ) -> Result<PickedBrowser, PoolError> {
+        loop {
+            // Registered before the state is inspected, so a change that happens between
+            // the check below and the wait is not missed.
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+
+            let mut stale: Vec<BrowserInstance> = Vec::new();
+            let placement = {
+                let mut state = self.inner.state.lock().await;
+                if state.closed {
+                    return Err(PoolError::PoolClosed);
+                }
+                self.prune_locked(&mut state, &mut stale);
+                self.place_locked(&mut state, profile, dedicated, &mut stale)
+            };
+            self.retire(stale).await;
+
+            match placement {
+                Placement::Reuse(picked) => return Ok(picked),
+                Placement::Spawn => break,
+                Placement::Wait => {
+                    let _waiting = WaitingGuard::new(&self.inner.waiting_requests);
+                    if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                        return Err(self.capacity_timeout());
+                    }
+                }
             }
         }
 
-        // 2. In Shared mode (without a custom persistent dir), reuse the least-loaded healthy worker.
-        if !dedicated {
-            let selected_id = state
-                .browsers
-                .iter()
-                .filter(|(_, b)| {
-                    !b.dedicated
-                        && b.platform == profile.platform
-                        && b.active_contexts < self.inner.config.max_contexts_per_browser
-                        && b.instance.age() < self.inner.config.max_browser_age
-                })
-                .min_by_key(|(_, b)| b.active_contexts)
-                .map(|(id, _)| *id);
-
-            if let Some(id) = selected_id {
-                let worker = state.browsers.get_mut(&id).expect("selected browser exists");
-                worker.active_contexts += 1;
-                let cdp = worker.instance.cdp().clone();
-                let kind = worker.instance.capabilities().kind;
-                let worker_seed = worker.instance.base_profile().seed;
-                drop(state);
-                for old in stale_to_kill {
-                    old.shutdown().await;
-                }
-                return Ok((id, cdp, kind, worker_seed));
-            }
-        }
-
-        // 3. Reserve a spawn slot atomically so concurrent cold starts never overshoot `max_browsers`.
-        if state.browsers.len() + state.spawning_browsers >= self.inner.config.max_browsers {
-            if let Some(idle_id) = state
-                .browsers
-                .iter()
-                .find(|(_, b)| b.active_contexts == 0)
-                .map(|(id, _)| *id)
-            {
-                if let Some(removed) = state.browsers.remove(&idle_id) {
-                    stale_to_kill.push(removed.instance);
-                }
-            } else {
-                drop(state);
-                for old in stale_to_kill {
-                    old.shutdown().await;
-                }
-                return Err(PoolError::Capacity(format!(
-                    "max_browsers={} reached with no idle worker available",
-                    self.inner.config.max_browsers
-                )));
-            }
-        }
-
-        state.spawning_browsers += 1;
+        // A spawn slot is reserved in `state.spawning_browsers` (and `spawning_shared`).
         let launch_cfg = LaunchConfig {
             executable_path: self.inner.config.executable_path.clone(),
             allow_stock_chromium: self.inner.config.allow_stock_chromium,
@@ -354,31 +457,44 @@ impl BrowserPool {
             persistent_profile_dir,
             ..Default::default()
         };
-        drop(state);
-
-        for old in stale_to_kill {
-            old.shutdown().await;
-        }
-
         let launch_res = BrowserInstance::launch(profile.clone(), &launch_cfg).await;
 
         let mut state = self.inner.state.lock().await;
         state.spawning_browsers = state.spawning_browsers.saturating_sub(1);
+        if !dedicated
+            && let Some(pos) = state
+                .spawning_shared
+                .iter()
+                .position(|p| *p == profile.platform)
+        {
+            state.spawning_shared.swap_remove(pos);
+        }
 
         let instance = match launch_res {
-            Ok(inst) => inst,
-            Err(err) => return Err(err),
+            Ok(instance) => instance,
+            Err(err) => {
+                drop(state);
+                self.inner.changed.notify_waiters();
+                return Err(err);
+            }
         };
 
-        let cdp = instance.cdp().clone();
-        let kind = instance.capabilities().kind;
-        let worker_seed = instance.base_profile().seed;
-        let browser_id = Uuid::new_v4();
+        if state.closed {
+            drop(state);
+            instance.shutdown().await;
+            return Err(PoolError::PoolClosed);
+        }
 
+        let picked = PickedBrowser {
+            id: Uuid::new_v4(),
+            cdp: instance.cdp().clone(),
+            kind: instance.capabilities().kind,
+            worker_seed: instance.base_profile().seed,
+        };
         state.browsers.insert(
-            browser_id,
+            picked.id,
             ManagedBrowser {
-                id: browser_id,
+                id: picked.id,
                 platform: profile.platform,
                 dedicated,
                 instance,
@@ -386,13 +502,77 @@ impl BrowserPool {
             },
         );
         info!(
-            %browser_id,
+            browser_id = %picked.id,
             dedicated,
             total_browsers = state.browsers.len(),
             "registered browser worker in pool"
         );
+        drop(state);
+        self.inner.changed.notify_waiters();
 
-        Ok((browser_id, cdp, kind, worker_seed))
+        Ok(picked)
+    }
+
+    /// Decides where a new session goes. On `Placement::Spawn` a spawn slot has been reserved.
+    fn place_locked(
+        &self,
+        state: &mut PoolState,
+        profile: &FingerprintProfile,
+        dedicated: bool,
+        stale: &mut Vec<BrowserInstance>,
+    ) -> Placement {
+        let config = &self.inner.config;
+
+        if !dedicated {
+            // Reuse the least-loaded healthy shared worker claiming the same OS.
+            let selected_id = state
+                .browsers
+                .iter()
+                .filter(|(_, b)| {
+                    !b.dedicated
+                        && b.platform == profile.platform
+                        && b.active_contexts < config.max_contexts_per_browser
+                        && b.instance.age() < config.max_browser_age
+                })
+                .min_by_key(|(_, b)| b.active_contexts)
+                .map(|(id, _)| *id);
+
+            if let Some(id) = selected_id {
+                let worker = state.browsers.get_mut(&id).expect("selected browser exists");
+                worker.active_contexts += 1;
+                return Placement::Reuse(PickedBrowser {
+                    id,
+                    cdp: worker.instance.cdp().clone(),
+                    kind: worker.instance.capabilities().kind,
+                    worker_seed: worker.instance.base_profile().seed,
+                });
+            }
+
+            // A matching worker is already starting: wait for it rather than launching
+            // another browser (or failing because `max_browsers` is reserved by it).
+            if state.spawning_shared.contains(&profile.platform) {
+                return Placement::Wait;
+            }
+        }
+
+        if state.browsers.len() + state.spawning_browsers >= config.max_browsers {
+            // Make room by evicting an idle worker, otherwise wait for one to free up.
+            let idle_id = state
+                .browsers
+                .iter()
+                .find(|(_, b)| b.active_contexts == 0)
+                .map(|(id, _)| *id);
+            match idle_id.and_then(|id| state.browsers.remove(&id)) {
+                Some(removed) => stale.push(removed.instance),
+                None => return Placement::Wait,
+            }
+        }
+
+        state.spawning_browsers += 1;
+        if !dedicated {
+            state.spawning_shared.push(profile.platform);
+        }
+        Placement::Spawn
     }
 
     async fn release_browser_slot(&self, browser_id: Uuid) {
@@ -401,28 +581,35 @@ impl BrowserPool {
             let mut state = self.inner.state.lock().await;
             if let Some(worker) = state.browsers.get_mut(&browser_id) {
                 worker.active_contexts = worker.active_contexts.saturating_sub(1);
-                let should_evict = worker.active_contexts == 0
-                    && (worker.dedicated
-                        || worker.instance.age() >= self.inner.config.max_browser_age);
-                if should_evict {
-                    if let Some(removed) = state.browsers.remove(&browser_id) {
-                        to_shutdown = Some(removed.instance);
-                    }
+                // A dead browser is removed at once, even if other sessions still point at
+                // it: their own release finds nothing and is a no-op.
+                let dead = !worker.instance.is_alive();
+                let idle = worker.active_contexts == 0;
+                let expired = worker.instance.age() >= self.inner.config.max_browser_age;
+                if (dead || (idle && (worker.dedicated || expired)))
+                    && let Some(removed) = state.browsers.remove(&browser_id)
+                {
+                    to_shutdown = Some(removed.instance);
                 }
             }
         }
+        self.inner.changed.notify_waiters();
         if let Some(old) = to_shutdown {
-            debug!(%browser_id, "shutting down dedicated or expired idle browser worker");
+            debug!(%browser_id, "shutting down dead, dedicated or expired idle browser worker");
             old.shutdown().await;
         }
     }
 
-    /// Gracefully terminates every Chromium worker managed by this pool.
+    /// Stops the pool: queued and future `acquire` calls fail with `PoolError::PoolClosed`,
+    /// and every Chromium worker is terminated.
     pub async fn shutdown(&self) {
         let drained: Vec<ManagedBrowser> = {
             let mut state = self.inner.state.lock().await;
+            state.closed = true;
             state.browsers.drain().map(|(_, v)| v).collect()
         };
+        self.inner.concurrency_sem.close();
+        self.inner.changed.notify_waiters();
         for worker in drained {
             info!(browser_id = %worker.id, "shutting down browser worker");
             worker.instance.shutdown().await;
@@ -443,7 +630,9 @@ pub struct SessionHandle {
     target: TargetSession,
     proxy_bridge: Option<LocalProxyBridge>,
     pool: BrowserPool,
-    _permit: OwnedSemaphorePermit,
+    /// Held until the browser slot has been given back, so a freed permit always has a
+    /// free slot behind it.
+    permit: Option<OwnedSemaphorePermit>,
     closed: bool,
 }
 
@@ -482,6 +671,12 @@ impl SessionHandle {
         self.proxy_bridge.as_ref()
     }
 
+    /// Returns `false` once the browser behind this session is gone (it exited, crashed,
+    /// or its CDP connection dropped). Such a session cannot recover and should be closed.
+    pub fn is_alive(&self) -> bool {
+        !self.cdp.is_closed()
+    }
+
     /// Explicitly disposes the `BrowserContext`, stops its proxy bridge, and returns capacity to the pool.
     pub async fn close(mut self) {
         self.closed = true;
@@ -494,6 +689,7 @@ impl SessionHandle {
             bridge.shutdown().await;
         }
         self.pool.release_browser_slot(self.browser_id).await;
+        drop(self.permit.take());
     }
 }
 
@@ -507,11 +703,17 @@ impl Drop for SessionHandle {
         let ctx_id = self.browser_context_id.clone();
         let cdp = self.cdp.clone();
         let target_id = self.target.target_id().to_string();
+        let proxy_bridge = self.proxy_bridge.take();
+        let permit = self.permit.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = cdp.close_target(&target_id).await;
                 let _ = cdp.dispose_browser_context(&ctx_id).await;
+                if let Some(bridge) = proxy_bridge {
+                    bridge.shutdown().await;
+                }
                 pool.release_browser_slot(browser_id).await;
+                drop(permit);
             });
         }
     }
@@ -570,5 +772,63 @@ mod tests {
             .expect("should reject incoherent profile");
 
         assert!(matches!(err, PoolError::IncoherentProfile(_)));
+    }
+
+    #[tokio::test]
+    async fn acquire_times_out_with_capacity_error_when_pool_is_full() {
+        let pool = BrowserPool::new(PoolConfig {
+            max_browsers: 1,
+            acquire_timeout: Duration::from_millis(50),
+            ..Default::default()
+        });
+        // Occupy the only session slot without launching a browser.
+        let _held = Arc::clone(&pool.inner.concurrency_sem)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let err = pool
+            .acquire(SessionRequest::default())
+            .await
+            .err()
+            .expect("a full pool must not hand out a session");
+
+        assert!(matches!(err, PoolError::Capacity(_)), "got {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(pool.stats().await.waiting_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_fails_queued_and_later_acquires_with_pool_closed() {
+        let pool = BrowserPool::new(PoolConfig {
+            max_browsers: 1,
+            acquire_timeout: Duration::from_secs(30),
+            ..Default::default()
+        });
+        let held = Arc::clone(&pool.inner.concurrency_sem)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let queued = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire(SessionRequest::default()).await })
+        };
+        while pool.stats().await.waiting_requests == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        pool.shutdown().await;
+        let queued_err = queued.await.unwrap().err().expect("queued acquire fails");
+        assert!(matches!(queued_err, PoolError::PoolClosed), "got {queued_err:?}");
+
+        drop(held);
+        let later_err = pool
+            .acquire(SessionRequest::default())
+            .await
+            .err()
+            .expect("acquire after shutdown fails");
+        assert!(matches!(later_err, PoolError::PoolClosed), "got {later_err:?}");
     }
 }

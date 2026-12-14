@@ -46,6 +46,11 @@ impl StealthCdpClient {
         })
     }
 
+    /// Returns `true` once the connection to the browser is gone; it never recovers.
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed()
+    }
+
     pub async fn browser_command(
         &self,
         method: &str,

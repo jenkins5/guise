@@ -57,3 +57,31 @@ pub fn terminate_sync(child: &mut Child) {
     }
     let _ = child.start_kill();
 }
+
+/// Owns a spawned browser process and kills its whole process tree when dropped.
+///
+/// Holding the child in this guard from the moment it is spawned means a launch that
+/// fails, times out, or is cancelled mid-flight can never leave a browser running.
+pub struct ChildGuard(Child);
+
+impl ChildGuard {
+    pub fn new(child: Child) -> Self {
+        Self(child)
+    }
+
+    pub fn child_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+
+    /// Kills the process tree and waits for the browser process to be reaped.
+    pub async fn shutdown(mut self) {
+        terminate_and_reap(&mut self.0).await;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // After `shutdown` the child is already reaped and `id()` is `None`, so this is a no-op.
+        terminate_sync(&mut self.0);
+    }
+}

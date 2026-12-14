@@ -10,14 +10,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, warn};
 
 use crate::error::CdpError;
 
 /// CDP methods blocked at the transport layer because they expose automation to anti-bot scripts.
 const FORBIDDEN_METHODS: &[&str] = &["Runtime.enable"];
+
+/// Largest CDP message accepted from the browser. Chromium sends each response as one frame,
+/// and the library default of 16 MiB per frame is exceeded by large `Runtime.evaluate`
+/// results and screenshots; exceeding the limit tears down the whole connection.
+const MAX_CDP_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CdpEvent {
@@ -66,7 +72,11 @@ pub struct CdpTransport {
 
 impl CdpTransport {
     pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
-        let (ws_stream, _response) = connect_async(ws_url).await?;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_CDP_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_CDP_MESSAGE_BYTES));
+        let (ws_stream, _response) =
+            connect_async_with_config(ws_url, Some(ws_config), false).await?;
         let (mut write, mut read) = ws_stream.split();
 
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
@@ -131,6 +141,10 @@ impl CdpTransport {
                 }
             }
 
+            // Refuse new commands first, so a caller racing with the disconnect either fails
+            // to enqueue or has its pending entry drained below instead of waiting for a timeout.
+            outgoing_rx.close();
+
             // Fail all remaining in-flight callers on disconnect.
             let mut guard = pending_reader.lock().await;
             for (_, tx) in guard.drain() {
@@ -149,6 +163,12 @@ impl CdpTransport {
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Returns `true` once the WebSocket to the browser is gone (browser exited, crashed,
+    /// or the connection was dropped). A closed transport never recovers.
+    pub fn is_closed(&self) -> bool {
+        self.outgoing_tx.is_closed()
     }
 
     pub async fn send_command(
