@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use guise_pool::{BrowserPool, PoolConfig, discover_chromium_binary};
+use guise_pool::{
+    BrowserKind, BrowserPool, IsolationMode, PoolConfig, discover_chromium_binary,
+    probe_browser_binary,
+};
 use guise_profile::{
     GenerateOptions, LaunchArgOptions, Platform, ProfileGenerator, to_chromium_args,
     validate_coherence,
@@ -41,10 +44,30 @@ impl From<CliPlatform> for Platform {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliIsolation {
+    /// One Chromium process per session (full Canvas/Audio/Font/WebGL isolation on fingerprint-chromium 148).
+    Dedicated,
+    /// Multiplex multiple isolated BrowserContexts per Chromium process for lowest RAM usage.
+    Shared,
+}
+
+impl From<CliIsolation> for IsolationMode {
+    fn from(value: CliIsolation) -> Self {
+        match value {
+            CliIsolation::Dedicated => IsolationMode::Dedicated,
+            CliIsolation::Shared => IsolationMode::Shared,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect host environment and detect Chromium / fingerprint-chromium binaries.
-    Doctor,
+    /// Inspect host environment and verify whether a patched `fingerprint-chromium` binary is installed.
+    Doctor {
+        #[arg(long, env = "GUISE_BROWSER_PATH")]
+        browser_path: Option<PathBuf>,
+    },
 
     /// Generate a coherent fingerprint profile and preview Chromium launch flags.
     Profile {
@@ -67,12 +90,21 @@ enum Commands {
         bind: SocketAddr,
         #[arg(long, env = "GUISE_BROWSER_PATH")]
         browser_path: Option<PathBuf>,
+        /// Allow launching stock Chrome/Chromium when fingerprint-chromium is unavailable (spoofing will NOT take effect).
+        #[arg(long)]
+        allow_stock_chromium: bool,
+        /// Session isolation strategy (`dedicated` = 1 browser/session; `shared` = N contexts/browser).
+        #[arg(long, value_enum, default_value_t = CliIsolation::Dedicated)]
+        isolation: CliIsolation,
         #[arg(long, default_value_t = 4)]
         max_browsers: usize,
         #[arg(long, default_value_t = 16)]
         max_contexts_per_browser: usize,
         #[arg(long, default_value_t = 1800)]
         max_browser_age_secs: u64,
+        /// Automatically close idle HTTP sessions after this many seconds (0 disables reaping).
+        #[arg(long, default_value_t = 300)]
+        session_idle_ttl_secs: u64,
         /// Launch Chromium with visible windows instead of `--headless=new`.
         #[arg(long)]
         headed: bool,
@@ -96,19 +128,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Doctor => {
+        Commands::Doctor { browser_path } => {
             let host = Platform::current_host();
-            let detected = discover_chromium_binary();
+            let detected = match browser_path {
+                Some(p) if p.exists() => Some(probe_browser_binary(&p)),
+                _ => discover_chromium_binary(),
+            };
+
+            let ready = detected
+                .as_ref()
+                .is_some_and(|c| c.supports_fingerprint_switches);
+            let hint = match &detected {
+                None => "No Chromium binary found. Install fingerprint-chromium and set GUISE_BROWSER_PATH.",
+                Some(c) if c.kind == BrowserKind::StockChromium => {
+                    "Stock Chrome/Chromium detected: `--fingerprint` switches will be ignored! Install fingerprint-chromium (recommended) or pass `--allow-stock-chromium` for non-stealth testing."
+                }
+                Some(_) => "Patched fingerprint-chromium binary verified and ready.",
+            };
+
             let report = serde_json::json!({
                 "host_os": host,
                 "arch": std::env::consts::ARCH,
-                "browser_binary": detected.as_ref().map(|p| p.display().to_string()),
-                "ready": detected.is_some(),
-                "hint": if detected.is_none() {
-                    "Set GUISE_BROWSER_PATH to a fingerprint-chromium or Chromium binary."
-                } else {
-                    "Chromium binary discovered."
-                }
+                "browser": detected,
+                "ready": ready,
+                "hint": hint,
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -137,7 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &profile,
                     &LaunchArgOptions {
                         headless: true,
-                        remote_debugging_port: 9222,
+                        remote_debugging_port: 0,
                         user_data_dir: "/tmp/guise-preview".to_string(),
                         proxy_server: Some("http://127.0.0.1:18080".to_string()),
                         low_memory_mode: true,
@@ -152,15 +195,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Serve {
             bind,
             browser_path,
+            allow_stock_chromium,
+            isolation,
             max_browsers,
             max_contexts_per_browser,
             max_browser_age_secs,
+            session_idle_ttl_secs,
             headed,
             no_sandbox,
             block_domains,
         } => {
             let pool = BrowserPool::new(PoolConfig {
                 executable_path: browser_path,
+                allow_stock_chromium,
+                isolation_mode: isolation.into(),
                 max_browsers,
                 max_contexts_per_browser,
                 max_browser_age: Duration::from_secs(max_browser_age_secs),
@@ -172,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 },
             });
-            server::run_server(bind, pool).await?;
+            server::run_server(bind, pool, Duration::from_secs(session_idle_ttl_secs)).await?;
         }
     }
 

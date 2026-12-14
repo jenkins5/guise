@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::model::{
     BrowserBrand, FingerprintProfile, LocaleTimezone, NoisePolicy, Platform, ScreenProfile,
-    SpoofFeature, WebGlProfile,
+    SpoofFeature, WebGlMode, expected_device_memory_gb,
 };
 
 /// Default Chromium version aligned with the bundled `fingerprint-chromium` tag.
@@ -59,9 +59,6 @@ struct DevicePreset {
     taskbar_h: u32,
     scale: f64,
     cores: u8,
-    memory_gb: u8,
-    webgl_vendor: &'static str,
-    webgl_renderer: &'static str,
 }
 
 const WINDOWS_PRESETS: &[DevicePreset] = &[
@@ -72,9 +69,6 @@ const WINDOWS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 40,
         scale: 1.0,
         cores: 8,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (NVIDIA)",
-        webgl_renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
     },
     DevicePreset {
         platform_version: "15.0.0",
@@ -83,9 +77,6 @@ const WINDOWS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 40,
         scale: 1.25,
         cores: 16,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (NVIDIA)",
-        webgl_renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)",
     },
     DevicePreset {
         platform_version: "10.0.0",
@@ -94,9 +85,6 @@ const WINDOWS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 40,
         scale: 1.0,
         cores: 8,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (Intel)",
-        webgl_renderer: "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
     },
     DevicePreset {
         platform_version: "15.0.0",
@@ -105,9 +93,6 @@ const WINDOWS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 40,
         scale: 1.25,
         cores: 12,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (AMD)",
-        webgl_renderer: "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)",
     },
 ];
 
@@ -119,9 +104,6 @@ const MACOS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 65,
         scale: 2.0,
         cores: 8,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (Apple)",
-        webgl_renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)",
     },
     DevicePreset {
         platform_version: "15.3.0",
@@ -130,9 +112,6 @@ const MACOS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 68,
         scale: 2.0,
         cores: 10,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (Apple)",
-        webgl_renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)",
     },
     DevicePreset {
         platform_version: "14.7.0",
@@ -141,9 +120,6 @@ const MACOS_PRESETS: &[DevicePreset] = &[
         taskbar_h: 68,
         scale: 2.0,
         cores: 12,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (Apple)",
-        webgl_renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)",
     },
 ];
 
@@ -155,9 +131,6 @@ const LINUX_PRESETS: &[DevicePreset] = &[
         taskbar_h: 32,
         scale: 1.0,
         cores: 8,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (Intel)",
-        webgl_renderer: "ANGLE (Intel, Mesa Intel(R) UHD Graphics 770 (ADL-S GT1), OpenGL 4.6)",
     },
     DevicePreset {
         platform_version: "6.11.0",
@@ -166,9 +139,6 @@ const LINUX_PRESETS: &[DevicePreset] = &[
         taskbar_h: 32,
         scale: 1.0,
         cores: 16,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (AMD)",
-        webgl_renderer: "ANGLE (AMD, AMD Radeon RX 6800 (radeonsi, navi21, LLVM 18.1.3), OpenGL 4.6)",
     },
     DevicePreset {
         platform_version: "6.8.0",
@@ -177,9 +147,6 @@ const LINUX_PRESETS: &[DevicePreset] = &[
         taskbar_h: 32,
         scale: 1.0,
         cores: 12,
-        memory_gb: 8,
-        webgl_vendor: "Google Inc. (NVIDIA Corporation)",
-        webgl_renderer: "ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3070/PCIe/SSE2, OpenGL 4.5)",
     },
 ];
 
@@ -192,7 +159,6 @@ impl ProfileGenerator {
         let seed = opts.seed.unwrap_or_else(|| {
             let bytes = id.as_bytes();
             let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            // Avoid seed == 0 since some downstream switches treat 0 as disabled.
             if raw == 0 { 1 } else { raw }
         });
 
@@ -218,8 +184,6 @@ impl ProfileGenerator {
             .timezone
             .unwrap_or_else(|| "America/New_York".to_string());
 
-        // Match Camoucat's stealth insight: on the same host OS, avoid synthetic canvas/audio noise
-        // by default; when emulating another OS, enable seeded spoofing to mask host rasterization.
         let noise_policy = opts.noise_policy.unwrap_or_else(|| {
             if platform == Platform::current_host() {
                 NoisePolicy::DeterministicSeeded {
@@ -232,6 +196,16 @@ impl ProfileGenerator {
             }
         });
 
+        // Align honestly with `fingerprint-chromium` 148's `011-gpu-info.patch`:
+        // Windows & macOS select WebGL params by seed; Linux falls back to host GPU.
+        let webgl_mode = if platform == Platform::Linux
+            || noise_policy.is_feature_disabled(SpoofFeature::Gpu)
+        {
+            WebGlMode::HostNative
+        } else {
+            WebGlMode::BrowserSeedDerived
+        };
+
         FingerprintProfile {
             id,
             seed,
@@ -242,7 +216,7 @@ impl ProfileGenerator {
             chromium_full_version,
             user_agent,
             hardware_concurrency: preset.cores,
-            device_memory_gb: preset.memory_gb,
+            device_memory_gb: expected_device_memory_gb(seed),
             screen: ScreenProfile {
                 width: preset.width,
                 height: preset.height,
@@ -251,12 +225,7 @@ impl ProfileGenerator {
                 device_scale_factor: preset.scale,
                 color_depth: 24,
             },
-            webgl: WebGlProfile {
-                vendor: "WebKit".to_string(),
-                renderer: "WebKit WebGL".to_string(),
-                unmasked_vendor: preset.webgl_vendor.to_string(),
-                unmasked_renderer: preset.webgl_renderer.to_string(),
-            },
+            webgl_mode,
             locale_tz: LocaleTimezone {
                 timezone,
                 locale,
@@ -300,8 +269,21 @@ mod tests {
         });
         assert_eq!(a.seed, b.seed);
         assert_eq!(a.user_agent, b.user_agent);
-        assert_eq!(a.webgl, b.webgl);
+        assert_eq!(a.device_memory_gb, b.device_memory_gb);
+        assert_eq!(a.webgl_mode, WebGlMode::HostNative);
         assert_eq!(a.screen, b.screen);
+    }
+
+    #[test]
+    fn device_memory_matches_fingerprint_chromium_148_formula() {
+        for seed in 1..=12 {
+            let p = ProfileGenerator::generate(GenerateOptions {
+                seed: Some(seed),
+                platform: Some(Platform::MacOs),
+                ..Default::default()
+            });
+            assert_eq!(p.device_memory_gb, [8, 16, 32][(seed as usize) % 3]);
+        }
     }
 
     #[test]

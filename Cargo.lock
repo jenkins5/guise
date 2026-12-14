@@ -392,6 +392,7 @@ dependencies = [
  "guise-profile",
  "guise-proxy",
  "libc",
+ "memchr",
  "serde",
  "tempfile",
  "thiserror",

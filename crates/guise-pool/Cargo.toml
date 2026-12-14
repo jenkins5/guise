@@ -8,6 +8,7 @@ license.workspace = true
 guise-cdp = { workspace = true }
 guise-profile = { workspace = true }
 guise-proxy = { workspace = true }
+memchr = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

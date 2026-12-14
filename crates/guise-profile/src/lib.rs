@@ -7,9 +7,9 @@ pub mod model;
 pub mod presets;
 
 pub use coherence::{CoherenceIssue, CoherenceSeverity, validate_coherence};
-pub use launch_args::{ContextOverride, LaunchArgOptions, to_context_override, to_chromium_args};
+pub use launch_args::{ContextOverride, LaunchArgOptions, to_chromium_args, to_context_override};
 pub use model::{
     BrowserBrand, FingerprintProfile, Geolocation, LocaleTimezone, NoisePolicy, Platform,
-    ScreenProfile, SpoofFeature, WebGlProfile,
+    ScreenProfile, SpoofFeature, WebGlMode, expected_device_memory_gb,
 };
 pub use presets::{GenerateOptions, ProfileGenerator};

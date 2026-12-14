@@ -1,8 +1,9 @@
 //! Cross-platform Chromium process pool and Per-Context session scheduler.
 //!
-//! Runs a bounded pool of Chromium processes, multiplexing multiple isolated
-//! `BrowserContext` sessions per process to achieve low memory overhead and
-//! high concurrency, while guaranteeing OS-level process-tree cleanup.
+//! Supports both `Dedicated` isolation (one Chromium process per fingerprint seed,
+//! guaranteeing full Canvas/Audio/Font/GPU isolation on `fingerprint-chromium` 148)
+//! and `Shared` isolation (multiplexing multiple `BrowserContext` sessions per
+//! Chromium process for minimal RAM usage).
 
 pub mod error;
 pub mod launcher;
@@ -10,5 +11,10 @@ pub mod pool;
 pub mod process_guard;
 
 pub use error::PoolError;
-pub use launcher::{BrowserInstance, LaunchConfig, discover_chromium_binary};
-pub use pool::{BrowserPool, PoolConfig, PoolStats, SessionHandle, SessionRequest};
+pub use launcher::{
+    BrowserCapabilities, BrowserInstance, BrowserKind, LaunchConfig, discover_chromium_binary,
+    probe_browser_binary,
+};
+pub use pool::{
+    BrowserPool, IsolationMode, PoolConfig, PoolStats, SessionHandle, SessionRequest,
+};

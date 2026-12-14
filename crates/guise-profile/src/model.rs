@@ -1,6 +1,16 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Exact `navigator.deviceMemory` buckets returned by `fingerprint-chromium` 148
+/// (`021-device-memory-cap.patch`: `kDeviceMemoryValues[fingerprint % 3]`).
+pub const FINGERPRINT_CHROMIUM_DEVICE_MEMORY_BUCKETS: [u8; 3] = [8, 16, 32];
+
+/// Computes the exact `navigator.deviceMemory` value `fingerprint-chromium` 148
+/// will report for a given `seed`.
+pub fn expected_device_memory_gb(seed: u32) -> u8 {
+    FINGERPRINT_CHROMIUM_DEVICE_MEMORY_BUCKETS[(seed as usize) % 3]
+}
+
 /// Target operating system identity claimed by a browser profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +93,8 @@ impl BrowserBrand {
     }
 }
 
-/// Display geometry reported by `window.screen` and CSS media queries.
+/// Display geometry applied via `--window-size`, `--force-device-scale-factor`,
+/// and CDP `Emulation.setDeviceMetricsOverride`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenProfile {
     pub width: u32,
@@ -94,13 +105,18 @@ pub struct ScreenProfile {
     pub color_depth: u8,
 }
 
-/// Self-consistent WebGL vendor/renderer identity.
+/// Honest representation of how WebGL vendor/renderer/parameters are determined.
+///
+/// In `fingerprint-chromium` 144+, explicit `--fingerprint-gpu-vendor/renderer` flags
+/// were removed; instead `011-gpu-info.patch` selects a full self-consistent GPU
+/// parameter set internally from `seed` on Windows/macOS, and leaves Linux untouched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebGlProfile {
-    pub vendor: String,
-    pub renderer: String,
-    pub unmasked_vendor: String,
-    pub unmasked_renderer: String,
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WebGlMode {
+    /// Browser selects a full WebGL parameter set internally using `seed + platform`.
+    BrowserSeedDerived,
+    /// Host GPU is reported directly (either `--disable-spoofing=gpu` or Linux on 148).
+    HostNative,
 }
 
 /// Geographic coordinates aligned with proxy exit IP.
@@ -144,11 +160,6 @@ impl SpoofFeature {
 }
 
 /// Controls whether pixel/audio/rect noise is injected.
-///
-/// Inspired by Camoucat's "stock Firefox does not add noise" principle combined
-/// with `fingerprint-chromium`'s `--disable-spoofing` switches:
-/// - `NativeStrict`: best stealth when claimed OS matches host OS (disables synthetic noise).
-/// - `DeterministicSeeded`: enables seeded spoofing across all or selected surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum NoisePolicy {
@@ -167,11 +178,26 @@ impl Default for NoisePolicy {
     }
 }
 
-/// Complete, self-consistent browser fingerprint identity.
+impl NoisePolicy {
+    pub fn is_feature_disabled(&self, feature: SpoofFeature) -> bool {
+        match self {
+            Self::NativeStrict => matches!(
+                feature,
+                SpoofFeature::Canvas
+                    | SpoofFeature::Audio
+                    | SpoofFeature::ClientRects
+                    | SpoofFeature::Font
+            ),
+            Self::DeterministicSeeded { disabled } => disabled.contains(&feature),
+        }
+    }
+}
+
+/// Complete, self-consistent browser fingerprint identity aligned with `fingerprint-chromium` 148.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FingerprintProfile {
     pub id: Uuid,
-    /// 32-bit deterministic seed used by both `guise-profile` and `fingerprint-chromium --fingerprint`.
+    /// 32-bit deterministic seed passed to `--fingerprint=<seed>`.
     pub seed: u32,
     pub platform: Platform,
     pub platform_version: String,
@@ -180,10 +206,10 @@ pub struct FingerprintProfile {
     pub chromium_full_version: String,
     pub user_agent: String,
     pub hardware_concurrency: u8,
-    /// Capped at 8 GB per Chromium's deviceMemory privacy spec.
+    /// Matches `fingerprint-chromium` 148 (`{8, 16, 32}` derived from `seed % 3`).
     pub device_memory_gb: u8,
     pub screen: ScreenProfile,
-    pub webgl: WebGlProfile,
+    pub webgl_mode: WebGlMode,
     pub locale_tz: LocaleTimezone,
     pub noise_policy: NoisePolicy,
     /// Optional WebRTC public IP override aligned with proxy exit IP.

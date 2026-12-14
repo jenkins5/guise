@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use guise_cdp::CdpError;
 use guise_profile::CoherenceIssue;
 use guise_proxy::ProxyError;
@@ -7,6 +9,10 @@ use thiserror::Error;
 pub enum PoolError {
     #[error("no Chromium or fingerprint-chromium binary found; set GUISE_BROWSER_PATH or pass --browser-path")]
     BrowserNotFound,
+    #[error(
+        "binary `{path}` is stock Chromium/Chrome without `--fingerprint` patch support; install fingerprint-chromium or opt in explicitly with --allow-stock-chromium"
+    )]
+    UnsupportedBrowser { path: PathBuf },
     #[error("profile failed coherence check: {0:?}")]
     IncoherentProfile(Vec<CoherenceIssue>),
     #[error("IO error: {0}")]
@@ -17,6 +23,6 @@ pub enum PoolError {
     Cdp(#[from] CdpError),
     #[error("pool is shutting down or closed")]
     PoolClosed,
-    #[error("failed to acquire concurrency slot: {0}")]
+    #[error("failed to acquire browser capacity: {0}")]
     Capacity(String),
 }

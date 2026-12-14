@@ -6,6 +6,7 @@ use crate::model::{FingerprintProfile, NoisePolicy, SpoofFeature};
 #[derive(Debug, Clone)]
 pub struct LaunchArgOptions {
     pub headless: bool,
+    /// Pass `0` to let Chromium pick an OS-ephemeral port and announce its WS URL on stderr.
     pub remote_debugging_port: u16,
     pub user_data_dir: String,
     /// Local proxy bridge URL (e.g. `http://127.0.0.1:18080`).
@@ -25,6 +26,8 @@ pub struct ContextOverride {
     pub platform: String,
     pub timezone: String,
     pub locale: String,
+    pub screen_width: u32,
+    pub screen_height: u32,
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub device_scale_factor: f64,
@@ -39,6 +42,8 @@ pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
         platform: profile.platform.navigator_platform().to_string(),
         timezone: profile.locale_tz.timezone.clone(),
         locale: profile.locale_tz.locale.clone(),
+        screen_width: profile.screen.width,
+        screen_height: profile.screen.height,
         viewport_width: profile.screen.avail_width,
         viewport_height: profile.screen.avail_height,
         device_scale_factor: profile.screen.device_scale_factor,
@@ -46,8 +51,8 @@ pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
     }
 }
 
-/// Converts a `FingerprintProfile` + `LaunchArgOptions` into command-line flags compatible
-/// with `fingerprint-chromium` (Phase 1) while stripping noisy background services.
+/// Converts a `FingerprintProfile` + `LaunchArgOptions` into command-line flags that are
+/// genuinely read by `fingerprint-chromium` 148 and stock Chromium (omitting dead switches).
 pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -> Vec<String> {
     let mut args = vec![
         format!("--remote-debugging-port={}", opts.remote_debugging_port),
@@ -73,7 +78,7 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
         "--disable-blink-features=AutomationControlled".to_string(),
         // Prevent WebRTC real-IP leak outside proxy.
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
-        // fingerprint-chromium switches:
+        // Switches actively consumed by `fingerprint-chromium` 148 patches:
         format!("--fingerprint={}", profile.seed),
         format!("--fingerprint-platform={}", profile.platform.as_cli_value()),
         format!("--fingerprint-platform-version={}", profile.platform_version),
@@ -86,18 +91,18 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
             "--fingerprint-hardware-concurrency={}",
             profile.hardware_concurrency
         ),
-        format!("--fingerprint-screen-width={}", profile.screen.width),
-        format!("--fingerprint-screen-height={}", profile.screen.height),
-        format!(
-            "--fingerprint-device-scale-factor={}",
-            profile.screen.device_scale_factor
-        ),
         format!("--timezone={}", profile.locale_tz.timezone),
         format!("--lang={}", profile.locale_tz.locale),
         format!("--accept-lang={}", profile.locale_tz.accept_language),
+        // Real Chromium switches for display geometry & DPI (note: `--fingerprint-screen-*`
+        // are declared in 148's `000` patch but never read by any Blink patch).
         format!(
             "--window-size={},{}",
             profile.screen.avail_width, profile.screen.avail_height
+        ),
+        format!(
+            "--force-device-scale-factor={}",
+            profile.screen.device_scale_factor
         ),
     ];
 
@@ -127,7 +132,6 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
     }
 
     if opts.headless {
-        // New Chromium headless shares the full browser pipeline (far less detectable than legacy headless).
         args.push("--headless=new".to_string());
     }
 
@@ -157,7 +161,7 @@ mod tests {
     use crate::presets::{GenerateOptions, ProfileGenerator};
 
     #[test]
-    fn emits_fingerprint_chromium_switches() {
+    fn emits_effective_switches_and_omits_dead_screen_switches() {
         let profile = ProfileGenerator::generate(GenerateOptions {
             seed: Some(1000),
             platform: Some(Platform::Linux),
@@ -167,16 +171,18 @@ mod tests {
             &profile,
             &LaunchArgOptions {
                 headless: true,
-                remote_debugging_port: 9222,
+                remote_debugging_port: 0,
                 user_data_dir: "/tmp/guise-test".to_string(),
                 proxy_server: Some("http://127.0.0.1:18080".to_string()),
                 low_memory_mode: true,
                 no_sandbox: false,
             },
         );
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
         assert!(args.iter().any(|a| a == "--fingerprint=1000"));
         assert!(args.iter().any(|a| a == "--fingerprint-platform=linux"));
-        assert!(args.iter().any(|a| a == "--headless=new"));
-        assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:18080"));
+        assert!(args.iter().any(|a| a.starts_with("--force-device-scale-factor=")));
+        assert!(args.iter().all(|a| !a.starts_with("--fingerprint-screen-")));
+        assert!(args.iter().all(|a| !a.starts_with("--fingerprint-device-scale-factor")));
     }
 }

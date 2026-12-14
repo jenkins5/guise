@@ -228,8 +228,7 @@ async fn handle_client(
                 Some(q) => format!("{}?{q}", parsed_url.path()),
                 None => parsed_url.path().to_string(),
             };
-            let rest_headers = &head_str[first_line.len()..];
-            let rewritten = format!("{method} {path} {version}{rest_headers}");
+            let rewritten = rewrite_plain_http_headers(method, &path, version, head_str);
             stream
                 .write_all(rewritten.as_bytes())
                 .await
@@ -487,19 +486,56 @@ fn format_basic_auth(username: Option<&str>, password: Option<&str>) -> Option<S
     Some(BASE64.encode(creds.as_bytes()))
 }
 
+/// Rewrites a plain HTTP proxy request for origin forwarding:
+/// strips hop-by-hop `Proxy-Connection` / `Connection` headers and enforces
+/// `Connection: close` so each plain-HTTP relay targets one origin safely.
+fn rewrite_plain_http_headers(
+    method: &str,
+    origin_path: &str,
+    version: &str,
+    raw_head: &str,
+) -> String {
+    let mut out = format!("{method} {origin_path} {version}\r\n");
+    for line in raw_head.lines().skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
 fn inject_proxy_auth_header(
     raw_headers: &[u8],
     username: Option<&str>,
     password: Option<&str>,
 ) -> Vec<u8> {
-    let Some(auth) = format_basic_auth(username, password) else {
-        return raw_headers.to_vec();
-    };
-    let mut out = Vec::with_capacity(raw_headers.len() + 64);
-    let insert_at = raw_headers.len().saturating_sub(2);
-    out.extend_from_slice(&raw_headers[..insert_at]);
-    out.extend_from_slice(format!("Proxy-Authorization: Basic {auth}\r\n\r\n").as_bytes());
-    out
+    let raw_str = std::str::from_utf8(raw_headers).unwrap_or_default();
+    let mut out = String::with_capacity(raw_headers.len() + 96);
+    for (idx, line) in raw_str.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if idx > 0 {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if let Some(auth) = format_basic_auth(username, password) {
+        out.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+    }
+    out.push_str("Proxy-Connection: close\r\nConnection: close\r\n\r\n");
+    out.into_bytes()
 }
 
 #[cfg(test)]

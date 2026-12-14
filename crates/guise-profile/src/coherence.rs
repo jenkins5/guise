@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::{FingerprintProfile, NoisePolicy, Platform};
+use crate::model::{
+    FingerprintProfile, NoisePolicy, Platform, SpoofFeature, WebGlMode, expected_device_memory_gb,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CoherenceSeverity {
     /// Impossible real-world combination; should be rejected before launch.
     Error,
-    /// Plausible but weaker stealth; caller should be warned.
+    /// Plausible but weaker stealth or browser mismatch; caller should be warned.
     Warning,
 }
 
@@ -18,8 +20,8 @@ pub struct CoherenceIssue {
     pub message: String,
 }
 
-/// Validates cross-dimension coherence of a `FingerprintProfile` against real-world
-/// Chromium constraints and the host OS executing the browser.
+/// Validates cross-dimension coherence of a `FingerprintProfile` against
+/// `fingerprint-chromium` 148 behavior and the host OS executing the browser.
 pub fn validate_coherence(
     profile: &FingerprintProfile,
     host_os: Platform,
@@ -55,48 +57,25 @@ pub fn validate_coherence(
         });
     }
 
-    // 2. WebGL renderer backend must agree with OS graphics stack.
-    let renderer_lower = profile.webgl.unmasked_renderer.to_ascii_lowercase();
-    match profile.platform {
-        Platform::Windows => {
-            if renderer_lower.contains("apple") || renderer_lower.contains("metal") || renderer_lower.contains("mesa") {
-                issues.push(CoherenceIssue {
-                    code: "gpu_os_mismatch",
-                    severity: CoherenceSeverity::Error,
-                    message: format!(
-                        "Windows profile cannot use non-Windows WebGL renderer: {}",
-                        profile.webgl.unmasked_renderer
-                    ),
-                });
-            }
-        }
-        Platform::MacOs => {
-            if renderer_lower.contains("direct3d") || renderer_lower.contains("d3d11") || renderer_lower.contains("mesa") {
-                issues.push(CoherenceIssue {
-                    code: "gpu_os_mismatch",
-                    severity: CoherenceSeverity::Error,
-                    message: format!(
-                        "macOS profile cannot use Windows/Linux WebGL renderer: {}",
-                        profile.webgl.unmasked_renderer
-                    ),
-                });
-            }
-        }
-        Platform::Linux => {
-            if renderer_lower.contains("direct3d") || renderer_lower.contains("d3d11") || renderer_lower.contains("metal") {
-                issues.push(CoherenceIssue {
-                    code: "gpu_os_mismatch",
-                    severity: CoherenceSeverity::Error,
-                    message: format!(
-                        "Linux profile cannot use Direct3D/Metal WebGL renderer: {}",
-                        profile.webgl.unmasked_renderer
-                    ),
-                });
-            }
-        }
+    // 2. WebGL mode must agree with `fingerprint-chromium` 148 patch capabilities.
+    if profile.platform == Platform::Linux && profile.webgl_mode == WebGlMode::BrowserSeedDerived {
+        issues.push(CoherenceIssue {
+            code: "linux_webgl_not_spoofed",
+            severity: CoherenceSeverity::Error,
+            message: "fingerprint-chromium 148 has no Linux WebGL config table; Linux profiles must use WebGlMode::HostNative".to_string(),
+        });
+    }
+    if profile.noise_policy.is_feature_disabled(SpoofFeature::Gpu)
+        && profile.webgl_mode == WebGlMode::BrowserSeedDerived
+    {
+        issues.push(CoherenceIssue {
+            code: "gpu_spoofing_disabled_conflict",
+            severity: CoherenceSeverity::Error,
+            message: "WebGlMode::BrowserSeedDerived conflicts with SpoofFeature::Gpu disabled".to_string(),
+        });
     }
 
-    // 3. Hardware concurrency & deviceMemory sanity checks.
+    // 3. Hardware concurrency & deviceMemory checks aligned with 021-device-memory-cap.patch.
     if profile.hardware_concurrency == 0 || profile.hardware_concurrency > 128 {
         issues.push(CoherenceIssue {
             code: "invalid_hardware_concurrency",
@@ -108,18 +87,30 @@ pub fn validate_coherence(
         });
     }
 
-    if !matches!(profile.device_memory_gb, 1 | 2 | 4 | 8) {
+    if !matches!(profile.device_memory_gb, 1 | 2 | 4 | 8 | 16 | 32) {
         issues.push(CoherenceIssue {
             code: "invalid_device_memory",
             severity: CoherenceSeverity::Error,
             message: format!(
-                "Chromium caps navigator.deviceMemory to {{1, 2, 4, 8}}, got {}",
+                "device_memory_gb={} is not a valid Chromium/fingerprint-chromium bucket",
                 profile.device_memory_gb
             ),
         });
+    } else if profile.seed != 0 {
+        let expected_mem = expected_device_memory_gb(profile.seed);
+        if profile.device_memory_gb != expected_mem {
+            issues.push(CoherenceIssue {
+                code: "device_memory_seed_mismatch",
+                severity: CoherenceSeverity::Warning,
+                message: format!(
+                    "profile specifies device_memory_gb={}, but fingerprint-chromium 148 will report {} GB for seed={}",
+                    profile.device_memory_gb, expected_mem, profile.seed
+                ),
+            });
+        }
     }
 
-    // 4. Screen bounds.
+    // 4. Screen bounds & scale factor sanity.
     if profile.screen.avail_width > profile.screen.width
         || profile.screen.avail_height > profile.screen.height
     {
@@ -127,6 +118,16 @@ pub fn validate_coherence(
             code: "invalid_screen_avail",
             severity: CoherenceSeverity::Error,
             message: "avail screen dimensions exceed full screen dimensions".to_string(),
+        });
+    }
+    if !(0.5..=4.0).contains(&profile.screen.device_scale_factor) {
+        issues.push(CoherenceIssue {
+            code: "invalid_device_scale_factor",
+            severity: CoherenceSeverity::Error,
+            message: format!(
+                "device_scale_factor={} is outside realistic bounds [0.5, 4.0]",
+                profile.screen.device_scale_factor
+            ),
         });
     }
 
@@ -151,15 +152,33 @@ mod tests {
     use crate::presets::{GenerateOptions, ProfileGenerator};
 
     #[test]
-    fn detects_gpu_os_mismatch() {
+    fn rejects_linux_browser_seed_derived_webgl() {
         let mut p = ProfileGenerator::generate(GenerateOptions {
             seed: Some(7),
+            platform: Some(Platform::Linux),
+            ..Default::default()
+        });
+        p.webgl_mode = WebGlMode::BrowserSeedDerived;
+        let issues = validate_coherence(&p, Platform::Linux);
+        assert!(issues.iter().any(|i| i.code == "linux_webgl_not_spoofed"));
+    }
+
+    #[test]
+    fn warns_when_device_memory_deviates_from_seed() {
+        let mut p = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(1), // 1 % 3 == 1 -> 16 GB
             platform: Some(Platform::Windows),
             ..Default::default()
         });
-        p.webgl.unmasked_renderer = "ANGLE (Apple, ANGLE Metal Renderer: Apple M3)".to_string();
+        assert_eq!(p.device_memory_gb, 16);
+        p.device_memory_gb = 8;
         let issues = validate_coherence(&p, Platform::Windows);
-        assert!(issues.iter().any(|i| i.code == "gpu_os_mismatch"));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "device_memory_seed_mismatch"
+                    && i.severity == CoherenceSeverity::Warning)
+        );
     }
 
     #[test]

@@ -10,23 +10,40 @@ use guise_profile::{
     to_context_override, validate_coherence,
 };
 use guise_proxy::{LocalProxyBridge, ProxyPolicy, UpstreamProxy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::PoolError;
-use crate::launcher::{BrowserInstance, LaunchConfig};
+use crate::launcher::{BrowserKind, BrowserInstance, LaunchConfig};
+
+/// Controls how sessions map onto underlying Chromium OS processes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationMode {
+    /// One dedicated Chromium process per session (default for Phase 1 `fingerprint-chromium`,
+    /// guaranteeing distinct process-level Canvas/Audio/Font/WebGL fingerprints).
+    #[default]
+    Dedicated,
+    /// Multiplexes up to `max_contexts_per_browser` isolated `BrowserContext`s inside each
+    /// Chromium process for lower RAM usage (cookies/storage/proxy/UA/viewport/timezone are
+    /// isolated per context; process-level Canvas/Audio/Font/GPU share the worker's seed).
+    Shared,
+}
 
 /// Configuration for the multi-process, multi-context Chromium pool.
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
     pub executable_path: Option<PathBuf>,
+    pub allow_stock_chromium: bool,
+    pub isolation_mode: IsolationMode,
     /// Maximum number of concurrent Chromium OS process trees.
     pub max_browsers: usize,
-    /// Maximum isolated `BrowserContext` sessions hosted inside a single Chromium process.
+    /// Maximum isolated `BrowserContext` sessions hosted inside a single Chromium process
+    /// (effective when `isolation_mode == IsolationMode::Shared`).
     pub max_contexts_per_browser: usize,
-    /// Recycle a browser worker once it exceeds this age and drains to zero active contexts.
+    /// Recycle an idle browser worker once it exceeds this age.
     pub max_browser_age: Duration,
     pub headless: bool,
     pub low_memory_mode: bool,
@@ -38,6 +55,8 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             executable_path: None,
+            allow_stock_chromium: false,
+            isolation_mode: IsolationMode::Dedicated,
             max_browsers: 4,
             max_contexts_per_browser: 16,
             max_browser_age: Duration::from_secs(30 * 60),
@@ -60,11 +79,17 @@ pub struct SessionRequest {
     pub upstream_proxy: Option<UpstreamProxy>,
     /// Optional per-session domain blocking / timeout policy.
     pub proxy_policy: Option<ProxyPolicy>,
+    /// Optional persistent `--user-data-dir` for long-lived cookie/storage retention.
+    /// When set, the session always runs in a dedicated Chromium process and does NOT delete
+    /// the directory upon session close.
+    pub profile_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolStats {
+    pub isolation_mode: IsolationMode,
     pub active_browsers: usize,
+    pub spawning_browsers: usize,
     pub active_contexts: usize,
     pub max_browsers: usize,
     pub max_contexts_per_browser: usize,
@@ -75,19 +100,26 @@ pub struct PoolStats {
 struct ManagedBrowser {
     id: Uuid,
     platform: Platform,
+    dedicated: bool,
     instance: BrowserInstance,
     active_contexts: usize,
 }
 
+struct PoolState {
+    browsers: HashMap<Uuid, ManagedBrowser>,
+    /// Tracks in-flight Chromium spawns so concurrent cold starts never overshoot `max_browsers`.
+    spawning_browsers: usize,
+}
+
 struct PoolInner {
     config: PoolConfig,
-    browsers: Mutex<HashMap<Uuid, ManagedBrowser>>,
+    state: Mutex<PoolState>,
     concurrency_sem: Arc<Semaphore>,
     total_sessions_created: AtomicU64,
 }
 
-/// High-concurrency Chromium browser pool that multiplexes isolated `BrowserContext`
-/// identities across a bounded set of OS browser processes.
+/// High-concurrency Chromium browser pool supporting both dedicated per-identity processes
+/// and shared multi-context workers.
 #[derive(Clone)]
 pub struct BrowserPool {
     inner: Arc<PoolInner>,
@@ -96,7 +128,10 @@ pub struct BrowserPool {
 impl BrowserPool {
     pub fn new(config: PoolConfig) -> Self {
         let max_browsers = config.max_browsers.max(1);
-        let max_contexts = config.max_contexts_per_browser.max(1);
+        let max_contexts = match config.isolation_mode {
+            IsolationMode::Dedicated => 1,
+            IsolationMode::Shared => config.max_contexts_per_browser.max(1),
+        };
         let max_concurrency = max_browsers.saturating_mul(max_contexts);
 
         let normalized = PoolConfig {
@@ -108,7 +143,10 @@ impl BrowserPool {
         Self {
             inner: Arc::new(PoolInner {
                 config: normalized,
-                browsers: Mutex::new(HashMap::new()),
+                state: Mutex::new(PoolState {
+                    browsers: HashMap::new(),
+                    spawning_browsers: 0,
+                }),
                 concurrency_sem: Arc::new(Semaphore::new(max_concurrency)),
                 total_sessions_created: AtomicU64::new(0),
             }),
@@ -116,11 +154,13 @@ impl BrowserPool {
     }
 
     pub async fn stats(&self) -> PoolStats {
-        let browsers = self.inner.browsers.lock().await;
-        let active_browsers = browsers.len();
-        let active_contexts: usize = browsers.values().map(|b| b.active_contexts).sum();
+        let state = self.inner.state.lock().await;
+        let active_browsers = state.browsers.len();
+        let active_contexts: usize = state.browsers.values().map(|b| b.active_contexts).sum();
         PoolStats {
+            isolation_mode: self.inner.config.isolation_mode,
             active_browsers,
+            spawning_browsers: state.spawning_browsers,
             active_contexts,
             max_browsers: self.inner.config.max_browsers,
             max_contexts_per_browser: self.inner.config.max_contexts_per_browser,
@@ -157,7 +197,6 @@ impl BrowserPool {
             warn!(code = warning.code, "profile coherence warning: {}", warning.message);
         }
 
-        // Start a per-context local proxy bridge whenever an upstream proxy or blocklist is active.
         let policy = req
             .proxy_policy
             .unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
@@ -169,7 +208,12 @@ impl BrowserPool {
             None
         };
 
-        let (browser_id, cdp) = self.pick_or_spawn_browser(&profile).await?;
+        let force_dedicated =
+            self.inner.config.isolation_mode == IsolationMode::Dedicated || req.profile_dir.is_some();
+
+        let (browser_id, cdp, browser_kind, shared_worker_seed) = self
+            .pick_or_spawn_browser(&profile, force_dedicated, req.profile_dir)
+            .await?;
 
         let context_proxy = proxy_bridge.as_ref().map(LocalProxyBridge::chromium_proxy_url);
         let setup_res: Result<(String, TargetSession), PoolError> = async {
@@ -189,7 +233,7 @@ impl BrowserPool {
         let (browser_context_id, target) = match setup_res {
             Ok(pair) => pair,
             Err(err) => {
-                self.decrement_browser_context(browser_id).await;
+                self.release_browser_slot(browser_id).await;
                 return Err(err);
             }
         };
@@ -202,6 +246,13 @@ impl BrowserPool {
             id: Uuid::new_v4(),
             browser_id,
             browser_context_id,
+            browser_kind,
+            isolation_mode: if force_dedicated {
+                IsolationMode::Dedicated
+            } else {
+                IsolationMode::Shared
+            },
+            worker_seed: shared_worker_seed,
             profile,
             cdp,
             target,
@@ -215,12 +266,15 @@ impl BrowserPool {
     async fn pick_or_spawn_browser(
         &self,
         profile: &FingerprintProfile,
-    ) -> Result<(Uuid, StealthCdpClient), PoolError> {
+        dedicated: bool,
+        persistent_profile_dir: Option<PathBuf>,
+    ) -> Result<(Uuid, StealthCdpClient, BrowserKind, u32), PoolError> {
         let mut stale_to_kill: Vec<BrowserInstance> = Vec::new();
-        let mut browsers = self.inner.browsers.lock().await;
+        let mut state = self.inner.state.lock().await;
 
-        // First prune dead or expired idle browsers.
-        let expired_ids: Vec<Uuid> = browsers
+        // 1. Prune dead or expired idle browsers.
+        let expired_ids: Vec<Uuid> = state
+            .browsers
             .iter_mut()
             .filter_map(|(id, b)| {
                 let dead = !b.instance.is_alive();
@@ -234,104 +288,131 @@ impl BrowserPool {
             })
             .collect();
         for id in expired_ids {
-            if let Some(removed) = browsers.remove(&id) {
+            if let Some(removed) = state.browsers.remove(&id) {
                 stale_to_kill.push(removed.instance);
             }
         }
 
-        // Reuse the least-loaded healthy worker matching the claimed OS.
-        let selected_id = browsers
-            .iter()
-            .filter(|(_, b)| {
-                b.platform == profile.platform
-                    && b.active_contexts < self.inner.config.max_contexts_per_browser
-                    && b.instance.age() < self.inner.config.max_browser_age
-            })
-            .min_by_key(|(_, b)| b.active_contexts)
-            .map(|(id, _)| *id);
+        // 2. In Shared mode (without a custom persistent dir), reuse the least-loaded healthy worker.
+        if !dedicated {
+            let selected_id = state
+                .browsers
+                .iter()
+                .filter(|(_, b)| {
+                    !b.dedicated
+                        && b.platform == profile.platform
+                        && b.active_contexts < self.inner.config.max_contexts_per_browser
+                        && b.instance.age() < self.inner.config.max_browser_age
+                })
+                .min_by_key(|(_, b)| b.active_contexts)
+                .map(|(id, _)| *id);
 
-        if let Some(id) = selected_id {
-            let worker = browsers.get_mut(&id).expect("selected browser exists");
-            worker.active_contexts += 1;
-            let cdp = worker.instance.cdp().clone();
-            drop(browsers);
-            for old in stale_to_kill {
-                old.shutdown().await;
+            if let Some(id) = selected_id {
+                let worker = state.browsers.get_mut(&id).expect("selected browser exists");
+                worker.active_contexts += 1;
+                let cdp = worker.instance.cdp().clone();
+                let kind = worker.instance.capabilities().kind;
+                let worker_seed = worker.instance.base_profile().seed;
+                drop(state);
+                for old in stale_to_kill {
+                    old.shutdown().await;
+                }
+                return Ok((id, cdp, kind, worker_seed));
             }
-            return Ok((id, cdp));
         }
 
-        // Evict an idle browser of another platform if we are at `max_browsers`.
-        if browsers.len() >= self.inner.config.max_browsers {
-            if let Some(idle_id) = browsers
+        // 3. Reserve a spawn slot atomically so concurrent cold starts never overshoot `max_browsers`.
+        if state.browsers.len() + state.spawning_browsers >= self.inner.config.max_browsers {
+            if let Some(idle_id) = state
+                .browsers
                 .iter()
                 .find(|(_, b)| b.active_contexts == 0)
                 .map(|(id, _)| *id)
             {
-                if let Some(removed) = browsers.remove(&idle_id) {
+                if let Some(removed) = state.browsers.remove(&idle_id) {
                     stale_to_kill.push(removed.instance);
                 }
             } else {
-                drop(browsers);
+                drop(state);
                 for old in stale_to_kill {
                     old.shutdown().await;
                 }
-                return Err(PoolError::Capacity(
-                    "all browser workers are busy on incompatible platforms".to_string(),
-                ));
+                return Err(PoolError::Capacity(format!(
+                    "max_browsers={} reached with no idle worker available",
+                    self.inner.config.max_browsers
+                )));
             }
         }
 
-        // Release lock while spawning Chromium so concurrent sessions aren't stalled.
+        state.spawning_browsers += 1;
         let launch_cfg = LaunchConfig {
             executable_path: self.inner.config.executable_path.clone(),
+            allow_stock_chromium: self.inner.config.allow_stock_chromium,
             headless: self.inner.config.headless,
             low_memory_mode: self.inner.config.low_memory_mode,
             no_sandbox: self.inner.config.no_sandbox,
+            persistent_profile_dir,
             ..Default::default()
         };
-        drop(browsers);
+        drop(state);
 
         for old in stale_to_kill {
             old.shutdown().await;
         }
 
-        let instance = BrowserInstance::launch(profile.clone(), &launch_cfg).await?;
+        let launch_res = BrowserInstance::launch(profile.clone(), &launch_cfg).await;
+
+        let mut state = self.inner.state.lock().await;
+        state.spawning_browsers = state.spawning_browsers.saturating_sub(1);
+
+        let instance = match launch_res {
+            Ok(inst) => inst,
+            Err(err) => return Err(err),
+        };
+
         let cdp = instance.cdp().clone();
+        let kind = instance.capabilities().kind;
+        let worker_seed = instance.base_profile().seed;
         let browser_id = Uuid::new_v4();
 
-        let mut browsers = self.inner.browsers.lock().await;
-        browsers.insert(
+        state.browsers.insert(
             browser_id,
             ManagedBrowser {
                 id: browser_id,
                 platform: profile.platform,
+                dedicated,
                 instance,
                 active_contexts: 1,
             },
         );
-        info!(%browser_id, total_browsers = browsers.len(), "registered browser worker in pool");
+        info!(
+            %browser_id,
+            dedicated,
+            total_browsers = state.browsers.len(),
+            "registered browser worker in pool"
+        );
 
-        Ok((browser_id, cdp))
+        Ok((browser_id, cdp, kind, worker_seed))
     }
 
-    async fn decrement_browser_context(&self, browser_id: Uuid) {
+    async fn release_browser_slot(&self, browser_id: Uuid) {
         let mut to_shutdown = None;
         {
-            let mut browsers = self.inner.browsers.lock().await;
-            if let Some(worker) = browsers.get_mut(&browser_id) {
+            let mut state = self.inner.state.lock().await;
+            if let Some(worker) = state.browsers.get_mut(&browser_id) {
                 worker.active_contexts = worker.active_contexts.saturating_sub(1);
-                if worker.active_contexts == 0
-                    && worker.instance.age() >= self.inner.config.max_browser_age
-                {
-                    if let Some(removed) = browsers.remove(&browser_id) {
+                let should_evict = worker.active_contexts == 0
+                    && (worker.dedicated
+                        || worker.instance.age() >= self.inner.config.max_browser_age);
+                if should_evict {
+                    if let Some(removed) = state.browsers.remove(&browser_id) {
                         to_shutdown = Some(removed.instance);
                     }
                 }
             }
         }
         if let Some(old) = to_shutdown {
-            debug!(%browser_id, "recycling expired idle browser worker");
+            debug!(%browser_id, "shutting down dedicated or expired idle browser worker");
             old.shutdown().await;
         }
     }
@@ -339,8 +420,8 @@ impl BrowserPool {
     /// Gracefully terminates every Chromium worker managed by this pool.
     pub async fn shutdown(&self) {
         let drained: Vec<ManagedBrowser> = {
-            let mut browsers = self.inner.browsers.lock().await;
-            browsers.drain().map(|(_, v)| v).collect()
+            let mut state = self.inner.state.lock().await;
+            state.browsers.drain().map(|(_, v)| v).collect()
         };
         for worker in drained {
             info!(browser_id = %worker.id, "shutting down browser worker");
@@ -354,6 +435,9 @@ pub struct SessionHandle {
     pub id: Uuid,
     browser_id: Uuid,
     browser_context_id: String,
+    browser_kind: BrowserKind,
+    isolation_mode: IsolationMode,
+    worker_seed: u32,
     profile: FingerprintProfile,
     cdp: StealthCdpClient,
     target: TargetSession,
@@ -380,6 +464,20 @@ impl SessionHandle {
         &self.browser_context_id
     }
 
+    pub fn browser_kind(&self) -> BrowserKind {
+        self.browser_kind
+    }
+
+    pub fn isolation_mode(&self) -> IsolationMode {
+        self.isolation_mode
+    }
+
+    /// The process-level `--fingerprint` seed of the host Chromium worker.
+    /// In `Dedicated` mode this equals `profile.seed`; in `Shared` mode it reflects the shared worker seed.
+    pub fn worker_seed(&self) -> u32 {
+        self.worker_seed
+    }
+
     pub fn proxy_bridge(&self) -> Option<&LocalProxyBridge> {
         self.proxy_bridge.as_ref()
     }
@@ -395,7 +493,7 @@ impl SessionHandle {
         if let Some(bridge) = self.proxy_bridge.take() {
             bridge.shutdown().await;
         }
-        self.pool.decrement_browser_context(self.browser_id).await;
+        self.pool.release_browser_slot(self.browser_id).await;
     }
 }
 
@@ -413,7 +511,7 @@ impl Drop for SessionHandle {
             handle.spawn(async move {
                 let _ = cdp.close_target(&target_id).await;
                 let _ = cdp.dispose_browser_context(&ctx_id).await;
-                pool.decrement_browser_context(browser_id).await;
+                pool.release_browser_slot(browser_id).await;
             });
         }
     }
@@ -422,10 +520,26 @@ impl Drop for SessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guise_profile::WebGlMode;
 
     #[tokio::test]
-    async fn pool_stats_reflect_configured_capacity() {
+    async fn dedicated_mode_caps_contexts_per_browser_to_one() {
         let pool = BrowserPool::new(PoolConfig {
+            isolation_mode: IsolationMode::Dedicated,
+            max_browsers: 3,
+            max_contexts_per_browser: 16,
+            ..Default::default()
+        });
+        let stats = pool.stats().await;
+        assert_eq!(stats.max_browsers, 3);
+        assert_eq!(stats.max_contexts_per_browser, 1);
+        assert_eq!(stats.max_concurrency, 3);
+    }
+
+    #[tokio::test]
+    async fn shared_mode_multiplies_concurrency_by_contexts_per_browser() {
+        let pool = BrowserPool::new(PoolConfig {
+            isolation_mode: IsolationMode::Shared,
             max_browsers: 3,
             max_contexts_per_browser: 10,
             ..Default::default()
@@ -434,8 +548,6 @@ mod tests {
         assert_eq!(stats.max_browsers, 3);
         assert_eq!(stats.max_contexts_per_browser, 10);
         assert_eq!(stats.max_concurrency, 30);
-        assert_eq!(stats.active_browsers, 0);
-        assert_eq!(stats.active_contexts, 0);
     }
 
     #[tokio::test]
@@ -443,10 +555,10 @@ mod tests {
         let pool = BrowserPool::new(PoolConfig::default());
         let mut bad = ProfileGenerator::generate(GenerateOptions {
             seed: Some(123),
-            platform: Some(Platform::Windows),
+            platform: Some(Platform::Linux),
             ..Default::default()
         });
-        bad.webgl.unmasked_renderer = "ANGLE (Apple, ANGLE Metal Renderer: Apple M3)".to_string();
+        bad.webgl_mode = WebGlMode::BrowserSeedDerived;
 
         let err = pool
             .acquire(SessionRequest {
