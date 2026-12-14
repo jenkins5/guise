@@ -1,0 +1,15 @@
+//! Minimal, high-concurrency stealth CDP client over a single multiplexed WebSocket.
+//!
+//! Design invariants:
+//! - Never invokes `Runtime.enable` (enforced at the transport boundary).
+//! - Uses Chromium's `flatten: true` session multiplexing so dozens of isolated
+//!   `BrowserContext` targets share one WebSocket per browser process.
+//! - Evaluates page scripts inside an isolated world via `Page.createIsolatedWorld`.
+
+pub mod error;
+pub mod session;
+pub mod transport;
+
+pub use error::CdpError;
+pub use session::{StealthCdpClient, TargetSession};
+pub use transport::{CdpEvent, CdpTransport, fetch_browser_ws_url};

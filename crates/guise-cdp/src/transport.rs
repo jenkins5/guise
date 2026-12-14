@@ -1,0 +1,261 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, warn};
+
+use crate::error::CdpError;
+
+/// CDP methods blocked at the transport layer because they expose automation to anti-bot scripts.
+const FORBIDDEN_METHODS: &[&str] = &["Runtime.enable"];
+
+#[derive(Debug, Clone)]
+pub struct CdpEvent {
+    pub session_id: Option<String>,
+    pub method: String,
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct OutgoingCommand<'a> {
+    id: u64,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<Value>,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IncomingMessage {
+    id: Option<u64>,
+    method: Option<String>,
+    params: Option<Value>,
+    result: Option<Value>,
+    error: Option<IncomingError>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IncomingError {
+    code: i64,
+    message: String,
+}
+
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>>>;
+
+/// Multiplexed async WebSocket transport for Chromium DevTools Protocol.
+pub struct CdpTransport {
+    next_id: AtomicU64,
+    outgoing_tx: mpsc::UnboundedSender<Message>,
+    pending: PendingMap,
+    events_tx: broadcast::Sender<CdpEvent>,
+    io_task: JoinHandle<()>,
+}
+
+impl CdpTransport {
+    pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
+        let (ws_stream, _response) = connect_async(ws_url).await?;
+        let (mut write, mut read) = ws_stream.split();
+
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = broadcast::channel(512);
+
+        let pending_reader = Arc::clone(&pending);
+        let events_reader = events_tx.clone();
+
+        let io_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_out = outgoing_rx.recv() => {
+                        match maybe_out {
+                            Some(msg) => {
+                                if let Err(err) = write.send(msg).await {
+                                    warn!("CDP websocket send error: {err}");
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_in = read.next() => {
+                        match maybe_in {
+                            Some(Ok(Message::Text(text))) => {
+                                match serde_json::from_str::<IncomingMessage>(&text) {
+                                    Ok(msg) => {
+                                        if let Some(id) = msg.id {
+                                            if let Some(tx) = pending_reader.lock().await.remove(&id) {
+                                                let outcome = if let Some(err) = msg.error {
+                                                    Err(CdpError::Protocol {
+                                                        code: err.code,
+                                                        message: err.message,
+                                                    })
+                                                } else {
+                                                    Ok(msg.result.unwrap_or(Value::Null))
+                                                };
+                                                let _ = tx.send(outcome);
+                                            }
+                                        } else if let Some(method) = msg.method {
+                                            let _ = events_reader.send(CdpEvent {
+                                                session_id: msg.session_id,
+                                                method,
+                                                params: msg.params.unwrap_or(Value::Null),
+                                            });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!("ignoring malformed CDP frame: {err}");
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Ok(_)) => {}
+                            Some(Err(err)) => {
+                                warn!("CDP websocket read error: {err}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fail all remaining in-flight callers on disconnect.
+            let mut guard = pending_reader.lock().await;
+            for (_, tx) in guard.drain() {
+                let _ = tx.send(Err(CdpError::Closed));
+            }
+        });
+
+        Ok(Self {
+            next_id: AtomicU64::new(1),
+            outgoing_tx,
+            pending,
+            events_tx,
+            io_task,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn send_command(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        if FORBIDDEN_METHODS.iter().any(|&m| m == method) {
+            return Err(CdpError::ForbiddenStealthMethod(method.to_string()));
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = serde_json::to_string(&OutgoingCommand {
+            id,
+            method,
+            params,
+            session_id,
+        })?;
+
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        if self.outgoing_tx.send(Message::Text(payload.into())).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(CdpError::Closed);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(CdpError::Closed),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(CdpError::Timeout(method.to_string()))
+            }
+        }
+    }
+}
+
+impl Drop for CdpTransport {
+    fn drop(&mut self) {
+        self.io_task.abort();
+    }
+}
+
+/// Polls `http://127.0.0.1:<port>/json/version` without pulling in an HTTP client stack,
+/// returning Chromium's `webSocketDebuggerUrl`.
+pub async fn fetch_browser_ws_url(port: u16, timeout: Duration) -> Result<String, CdpError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_err = String::from("no attempts made");
+
+    while tokio::time::Instant::now() < deadline {
+        match try_fetch_version_json(port).await {
+            Ok(ws_url) => return Ok(ws_url),
+            Err(err) => {
+                last_err = err;
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        }
+    }
+
+    Err(CdpError::Discovery(format!(
+        "timed out waiting for Chromium debugger on port {port}: {last_err}"
+    )))
+}
+
+async fn try_fetch_version_json(port: u16) -> Result<String, String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("tcp connect failed: {e}"))?;
+    let req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("http write failed: {e}"))?;
+
+    let mut raw = Vec::with_capacity(1024);
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("http read failed: {e}"))?;
+
+    let body_start = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .ok_or_else(|| "incomplete HTTP response".to_string())?;
+    let body = &raw[body_start..];
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid json body: {e}"))?;
+
+    parsed
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| "missing `webSocketDebuggerUrl` field".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_methods_contains_runtime_enable() {
+        assert!(FORBIDDEN_METHODS.contains(&"Runtime.enable"));
+    }
+}

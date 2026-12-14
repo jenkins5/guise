@@ -3,6 +3,10 @@
 # Claude Code
 .claude/
 
+# Reference repositories
+/camoucat/
+/fingerprint-chromium/
+
 # macOS
 .DS_Store
 .AppleDouble

@@ -1,6 +1,49 @@
-[package]
-name = "guise"
+[workspace]
+resolver = "3"
+members = [
+    "crates/guise-profile",
+    "crates/guise-proxy",
+    "crates/guise-cdp",
+    "crates/guise-pool",
+    "crates/guise-cli",
+]
+default-members = ["crates/guise-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "BSD-3-Clause"
+authors = ["guise contributors"]
+repository = "https://github.com/example/guise"
 
-[dependencies]
+[workspace.dependencies]
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.45", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+
+guise-profile = { path = "crates/guise-profile" }
+guise-proxy = { path = "crates/guise-proxy" }
+guise-cdp = { path = "crates/guise-cdp" }
+guise-pool = { path = "crates/guise-pool" }
