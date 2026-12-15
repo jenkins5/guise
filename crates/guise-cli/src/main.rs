@@ -189,6 +189,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         proxy_server: Some("http://127.0.0.1:18080".to_string()),
                         low_memory_mode: true,
                         no_sandbox: false,
+                        // The flags a dedicated browser gets, which is the default mode.
+                        single_identity: true,
+                        // Previewed for fingerprint-chromium, which needs no such flag.
+                        automation_flag: false,
                     },
                 );
                 out["chromium_args"] = serde_json::json!(args);

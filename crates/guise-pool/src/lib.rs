@@ -12,8 +12,8 @@ pub mod process_guard;
 
 pub use error::PoolError;
 pub use launcher::{
-    BrowserCapabilities, BrowserInstance, BrowserKind, LaunchConfig, discover_chromium_binary,
-    probe_browser_binary,
+    BrowserCapabilities, BrowserInstance, BrowserKind, LaunchConfig, detect_browser_version,
+    discover_chromium_binary, probe_browser_binary,
 };
 pub use pool::{
     BrowserPool, IsolationMode, PoolConfig, PoolStats, SessionHandle, SessionRequest,

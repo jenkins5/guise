@@ -179,6 +179,24 @@ impl StealthCdpClient {
     }
 }
 
+/// Which page-level identity overrides `TargetSession::apply_context_override` installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverrideScope {
+    /// Override the user agent, `navigator.platform`, languages and client hints.
+    pub user_agent: bool,
+    /// Override the screen and viewport size. This pins the window to the viewport, so
+    /// `outerHeight` equals `innerHeight` and `screen.availHeight` equals `screen.height`.
+    pub device_metrics: bool,
+}
+
+impl OverrideScope {
+    /// Everything, for a page whose browser process serves other identities too.
+    pub const ALL: Self = Self {
+        user_agent: true,
+        device_metrics: true,
+    };
+}
+
 /// An open page (tab) as reported by `Target.getTargets`.
 #[derive(Debug, Clone)]
 pub struct PageTarget {
@@ -220,35 +238,47 @@ impl TargetSession {
         Ok(())
     }
 
-    /// Applies Phase-1 context-level overrides via CDP `Emulation` APIs.
+    /// Applies the parts of a profile that `scope` asks for to this page via CDP
+    /// `Emulation` APIs. Timezone, locale and core count are always applied.
     ///
-    /// In Phase 2, Per-Context C++ patches will consume `ContextOverride` directly
-    /// inside Blink/V8 without needing CDP emulation calls.
-    pub async fn apply_context_override(&self, ov: &ContextOverride) -> Result<(), CdpError> {
-        let _ = self
-            .send(
-                "Emulation.setUserAgentOverride",
-                Some(json!({
-                    "userAgent": ov.user_agent,
-                    "acceptLanguage": ov.accept_language,
-                    "platform": ov.platform
-                })),
-            )
-            .await?;
+    /// These overrides reach only this page (and the workers of its process), not popups
+    /// or service workers, so whatever the browser can be given on its command line
+    /// instead is better left out of `scope`.
+    pub async fn apply_context_override(
+        &self,
+        ov: &ContextOverride,
+        scope: OverrideScope,
+    ) -> Result<(), CdpError> {
+        if scope.user_agent {
+            let _ = self
+                .send(
+                    "Emulation.setUserAgentOverride",
+                    Some(json!({
+                        "userAgent": ov.user_agent,
+                        "acceptLanguage": ov.accept_language,
+                        "platform": ov.platform,
+                        // Without the metadata the browser drops its `Sec-CH-UA` headers.
+                        "userAgentMetadata": serde_json::to_value(&ov.user_agent_metadata)?
+                    })),
+                )
+                .await?;
+        }
 
-        let _ = self
-            .send(
-                "Emulation.setDeviceMetricsOverride",
-                Some(json!({
-                    "width": ov.viewport_width,
-                    "height": ov.viewport_height,
-                    "screenWidth": ov.screen_width,
-                    "screenHeight": ov.screen_height,
-                    "deviceScaleFactor": ov.device_scale_factor,
-                    "mobile": false
-                })),
-            )
-            .await?;
+        if scope.device_metrics {
+            let _ = self
+                .send(
+                    "Emulation.setDeviceMetricsOverride",
+                    Some(json!({
+                        "width": ov.viewport_width,
+                        "height": ov.viewport_height,
+                        "screenWidth": ov.screen_width,
+                        "screenHeight": ov.screen_height,
+                        "deviceScaleFactor": ov.device_scale_factor,
+                        "mobile": false
+                    })),
+                )
+                .await?;
+        }
 
         // Timezone and locale must not be skipped on failure: the page would then see the
         // host machine's own timezone or locale instead of the profile's.

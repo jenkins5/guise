@@ -27,8 +27,7 @@ cargo run -- profile --seed 1000 --show-args
 GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
   cargo run -- serve --bind 127.0.0.1:8787 --isolation dedicated --max-browsers 4
 
-# Optional: Shared multi-context mode for higher density (cookies/storage/proxy/UA/viewport/timezone isolated per context;
-# process-level Canvas/Audio/Font/WebGL share the worker seed until Phase 2 Per-Context C++ patches land)
+# Optional: Shared multi-context mode for higher density at lower fidelity (see "Isolation Modes and Fidelity")
 GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
   cargo run -- serve --isolation shared --max-browsers 4 --max-contexts-per-browser 16
 ```
@@ -49,6 +48,25 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `POST /v1/sessions/{id}/mouse` | Dispatch `move` (Bezier path), `click`, or `wheel` input events. |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. |
+
+## Isolation Modes and Fidelity
+
+**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set on the command line (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
+
+**Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory and is less convincing:
+
+- Canvas, audio, font and WebGL fingerprints, the claimed platform and the core count come from the process, so all sessions on a worker share those of its first profile.
+- Per-page overrides do not reach popups or service workers.
+- The contexts are off-the-record ones, in which the browser exposes a single language to workers.
+- `screen.availHeight` equals `screen.height`, and the window has no browser chrome.
+
+Limits that apply to both modes:
+
+- **Linux profiles need a Linux host.** `fingerprint-chromium` picks a WebGL identity from the seed for Windows and macOS profiles only; a Linux profile would show the host's real GPU, so it is rejected with `400` elsewhere.
+- **Headed mode shows the real display.** `--screen-info` works in headless mode only; with `--headed` pages see the screen of the machine.
+- **On a macOS host the browser's own UI language follows the system**, so workers and popups report the system locale through `Intl` even though the page itself is overridden.
+- **The claimed version follows the browser.** Generated profiles take their Chromium version from the binary being launched (`generate_options.chromium_version` overrides it); a profile claiming another major version only gets a warning in the log.
+- **All spoofing features are on by default**, also for profiles that claim the host's own OS. Turning canvas or audio noise off (`noise_policy`) makes every such session on one machine report the same canvas and audio fingerprint.
 
 ## Input and Locale Fidelity
 

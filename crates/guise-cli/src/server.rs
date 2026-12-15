@@ -231,8 +231,11 @@ struct GenerateProfileResponse {
 }
 
 async fn generate_profile(
-    Json(opts): Json<GenerateOptions>,
+    State(state): State<AppState>,
+    Json(mut opts): Json<GenerateOptions>,
 ) -> Json<GenerateProfileResponse> {
+    // Same defaults as a session would get, so the previewed profile is the one used.
+    state.pool.complete_generate_options(&mut opts).await;
     let profile = ProfileGenerator::generate(opts);
     let coherence_issues = validate_coherence(&profile, Platform::current_host());
     Json(GenerateProfileResponse {

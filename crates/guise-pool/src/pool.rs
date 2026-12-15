@@ -4,20 +4,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use guise_cdp::{StealthCdpClient, TargetSession};
+use guise_cdp::{OverrideScope, StealthCdpClient, TargetSession};
 use guise_profile::{
     CoherenceSeverity, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     to_context_override, validate_coherence,
 };
 use guise_proxy::{LocalProxyBridge, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::PoolError;
-use crate::launcher::{BrowserInstance, BrowserKind, LaunchConfig};
+use crate::launcher::{
+    BrowserInstance, BrowserKind, LaunchConfig, detect_browser_version, discover_chromium_binary,
+};
 
 /// Controls how sessions map onto underlying Chromium OS processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +179,8 @@ struct PoolInner {
     waiting_requests: AtomicUsize,
     total_sessions_created: AtomicU64,
     profile_dirs: ProfileDirSet,
+    /// Full version of the configured browser binary, looked up once on first use.
+    browser_version: OnceCell<Option<String>>,
 }
 
 /// A browser worker chosen for a new session, with one context slot already counted on it.
@@ -246,6 +250,7 @@ impl BrowserPool {
                 waiting_requests: AtomicUsize::new(0),
                 total_sessions_created: AtomicU64::new(0),
                 profile_dirs: ProfileDirSet::default(),
+                browser_version: OnceCell::new(),
             }),
         }
     }
@@ -287,7 +292,15 @@ impl BrowserPool {
             profile_dir,
         } = req;
 
-        let profile = profile.unwrap_or_else(|| ProfileGenerator::generate(generate_options));
+        let claimed_explicitly = profile.is_some();
+        let profile = match profile {
+            Some(profile) => profile,
+            None => {
+                let mut options = generate_options;
+                self.complete_generate_options(&mut options).await;
+                ProfileGenerator::generate(options)
+            }
+        };
 
         let issues = validate_coherence(&profile, Platform::current_host());
         let errors: Vec<_> = issues
@@ -305,6 +318,18 @@ impl BrowserPool {
             warn!(code = warning.code, "profile coherence warning: {}", warning.message);
         }
 
+        if claimed_explicitly
+            && let Some(running) = self.browser_version().await
+            && let Some((major, _)) = guise_profile::parse_chromium_version(&running)
+            && major != profile.chromium_major
+        {
+            warn!(
+                claimed = profile.chromium_major,
+                running = %running,
+                "profile claims a different Chromium version than the browser that runs it"
+            );
+        }
+
         let deadline = Instant::now() + self.inner.config.acquire_timeout;
         let permit = self.wait_for_permit(deadline).await?;
 
@@ -319,6 +344,38 @@ impl BrowserPool {
         match setup.await {
             Ok(result) => result,
             Err(err) => Err(PoolError::SetupAborted(err.to_string())),
+        }
+    }
+
+    /// Full version (`148.0.7778.215`) of the browser this pool launches, if it can be
+    /// determined. The binary is asked once; the answer is kept for the pool's lifetime.
+    pub async fn browser_version(&self) -> Option<String> {
+        self.inner
+            .browser_version
+            .get_or_init(|| async {
+                let path = match &self.inner.config.executable_path {
+                    Some(path) if path.exists() => path.clone(),
+                    _ => discover_chromium_binary()?.path,
+                };
+                let version = detect_browser_version(&path).await;
+                match &version {
+                    Some(version) => info!(%version, "detected browser version"),
+                    None => warn!(
+                        path = %path.display(),
+                        "could not read the browser version; profiles will claim the default one"
+                    ),
+                }
+                version
+            })
+            .await
+            .clone()
+    }
+
+    /// Fills in what a caller left open with facts about this pool's browser, so that a
+    /// generated profile claims the version of the engine that will actually run it.
+    pub async fn complete_generate_options(&self, options: &mut GenerateOptions) {
+        if options.chromium_version.is_none() {
+            options.chromium_version = self.browser_version().await;
         }
     }
 
@@ -357,6 +414,8 @@ impl BrowserPool {
             None => None,
         };
         let persistent = dir_lease.is_some();
+        let dedicated =
+            self.inner.config.isolation_mode == IsolationMode::Dedicated || persistent;
 
         let policy =
             proxy_policy.unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
@@ -369,27 +428,37 @@ impl BrowserPool {
         };
         let bridge_url = proxy_bridge.as_ref().map(LocalProxyBridge::chromium_proxy_url);
 
-        let force_dedicated =
-            self.inner.config.isolation_mode == IsolationMode::Dedicated || persistent;
-
-        // A persistent session lives in the browser's default context, which takes its
-        // proxy from the command line. Every other session gets a context with its own.
-        let (launch_proxy, context_proxy) = if persistent {
+        // A dedicated session has a browser process and profile directory to itself, so it
+        // runs in that browser's own default context like an ordinary browser window.
+        // An extra context would be an incognito one, which pages can tell apart (it
+        // exposes a single language, for one). The default context takes its proxy from
+        // the command line. In a shared worker each session gets a context, and proxy, of
+        // its own.
+        let (launch_proxy, context_proxy) = if dedicated {
             (bridge_url, None)
         } else {
             (None, bridge_url)
         };
 
         let picked = self
-            .pick_or_spawn_browser(&profile, force_dedicated, dir_lease, launch_proxy, deadline)
+            .pick_or_spawn_browser(&profile, dedicated, dir_lease, launch_proxy, deadline)
             .await?;
         let cdp = picked.cdp;
+
+        // What still has to be overridden per page. A dedicated fingerprint-chromium
+        // process already has its user agent and screen from the command line, for every
+        // page, popup and worker alike. Stock Chromium has no switch for the claimed
+        // platform, and a shared worker hosts several identities at once.
+        let scope = OverrideScope {
+            user_agent: !(dedicated && picked.kind == BrowserKind::FingerprintChromium),
+            device_metrics: !dedicated,
+        };
 
         // Set as soon as an isolated context exists, so a failure later in the setup can
         // still dispose it.
         let mut created_context: Option<String> = None;
         let setup_res: Result<(String, TargetSession), PoolError> = async {
-            let (target_id, ctx_id) = if persistent {
+            let (target_id, ctx_id) = if dedicated {
                 default_context_page(&cdp).await?
             } else {
                 let ctx_id = cdp
@@ -402,7 +471,7 @@ impl BrowserPool {
             let target = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
             target.enable_page().await?;
             target
-                .apply_context_override(&to_context_override(&profile))
+                .apply_context_override(&to_context_override(&profile), scope)
                 .await?;
             Ok((ctx_id, target))
         }
@@ -428,13 +497,14 @@ impl BrowserPool {
             browser_id: picked.id,
             browser_context_id,
             browser_kind: picked.kind,
-            isolation_mode: if force_dedicated {
+            isolation_mode: if dedicated {
                 IsolationMode::Dedicated
             } else {
                 IsolationMode::Shared
             },
             worker_seed: picked.worker_seed,
             persistent,
+            owns_context: !dedicated,
             profile,
             cdp,
             target,
@@ -550,6 +620,7 @@ impl BrowserPool {
             no_sandbox: self.inner.config.no_sandbox,
             persistent_profile_dir: dir_lease.as_ref().map(|lease| lease.path().to_path_buf()),
             proxy_server: launch_proxy,
+            single_identity: dedicated,
             ..Default::default()
         };
         let launch_res = BrowserInstance::launch(profile.clone(), &launch_cfg).await;
@@ -751,8 +822,11 @@ pub struct SessionHandle {
     browser_kind: BrowserKind,
     isolation_mode: IsolationMode,
     worker_seed: u32,
-    /// Runs in the default context of a browser on a caller-supplied profile directory.
+    /// Backed by a caller-supplied profile directory that outlives the session.
     persistent: bool,
+    /// The session created its own browser context (shared worker) and disposes it on
+    /// close. A dedicated session uses its browser's default context instead.
+    owns_context: bool,
     profile: FingerprintProfile,
     cdp: StealthCdpClient,
     target: TargetSession,
@@ -813,10 +887,10 @@ impl SessionHandle {
     /// Explicitly disposes the `BrowserContext`, stops its proxy bridge, and returns capacity to the pool.
     pub async fn close(mut self) {
         self.closed = true;
-        // A persistent session owns neither its page nor its context: both belong to the
-        // browser's own profile and are saved when that browser exits just below. Its
-        // proxy bridge has to stay up until then.
-        if !self.persistent {
+        // A dedicated session owns neither its page nor its context: both belong to its
+        // browser, which exits just below (saving them first if the profile is
+        // persistent). Its proxy bridge has to stay up until then.
+        if self.owns_context {
             let _ = self.cdp.close_target(self.target.target_id()).await;
             let _ = self
                 .cdp
@@ -843,10 +917,10 @@ impl Drop for SessionHandle {
         let target_id = self.target.target_id().to_string();
         let proxy_bridge = self.proxy_bridge.take();
         let permit = self.permit.take();
-        let persistent = self.persistent;
+        let owns_context = self.owns_context;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if !persistent {
+                if owns_context {
                     let _ = cdp.close_target(&target_id).await;
                     let _ = cdp.dispose_browser_context(&ctx_id).await;
                 }

@@ -48,6 +48,8 @@ pub struct LaunchConfig {
     /// Browser-wide `--proxy-server`. Needed for sessions that run in the default browser
     /// context, which cannot be given a proxy of its own over CDP.
     pub proxy_server: Option<String>,
+    /// The process will serve only `base_profile` (see `LaunchArgOptions::single_identity`).
+    pub single_identity: bool,
 }
 
 impl Default for LaunchConfig {
@@ -61,6 +63,7 @@ impl Default for LaunchConfig {
             startup_timeout: Duration::from_secs(20),
             persistent_profile_dir: None,
             proxy_server: None,
+            single_identity: true,
         }
     }
 }
@@ -142,6 +145,8 @@ impl BrowserInstance {
                 proxy_server: config.proxy_server.clone(),
                 low_memory_mode: config.low_memory_mode,
                 no_sandbox: config.no_sandbox,
+                single_identity: config.single_identity,
+                automation_flag: !capabilities.supports_fingerprint_switches,
             },
         );
 
@@ -267,6 +272,31 @@ impl BrowserInstance {
         drop(cdp);
         drop(storage);
     }
+}
+
+/// Asks a browser binary for its full version (`148.0.7778.215`) by running it with
+/// `--version`. Returns `None` when it does not answer; Windows builds print nothing.
+pub async fn detect_browser_version(path: &Path) -> Option<String> {
+    let mut cmd = Command::new(path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    version_from_banner(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Picks the version out of a banner such as `Chromium 148.0.7778.215` or
+/// `Google Chrome 159.0.1234.56 beta`.
+fn version_from_banner(banner: &str) -> Option<String> {
+    banner
+        .split_whitespace()
+        .find_map(guise_profile::parse_chromium_version)
+        .map(|(_, full)| full)
 }
 
 /// Checks for the lock a running Chromium keeps in its profile directory (`SingletonLock`
@@ -497,6 +527,20 @@ pub fn discover_chromium_binary() -> Option<BrowserCapabilities> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_version_out_of_a_version_banner() {
+        assert_eq!(
+            super::version_from_banner("Chromium 148.0.7778.215 \n").as_deref(),
+            Some("148.0.7778.215")
+        );
+        assert_eq!(
+            super::version_from_banner("Google Chrome 159.0.1234.56 beta").as_deref(),
+            Some("159.0.1234.56")
+        );
+        assert_eq!(super::version_from_banner(""), None);
+        assert_eq!(super::version_from_banner("Chromium 148.0"), None);
+    }
+
     use super::*;
     use std::io::Write;
 

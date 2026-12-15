@@ -53,6 +53,10 @@ pub struct GenerateOptions {
     pub accept_language: Option<String>,
     /// Optional noise policy override.
     pub noise_policy: Option<NoisePolicy>,
+    /// Full version of the browser that will run the profile (`150.0.7871.186`), so the
+    /// claimed version matches the engine. Defaults to the bundled `fingerprint-chromium` tag.
+    #[serde(default)]
+    pub chromium_version: Option<String>,
 }
 
 struct DevicePreset {
@@ -64,20 +68,22 @@ struct DevicePreset {
     cores: u8,
 }
 
+// Sizes are CSS pixels, as `screen.width` reports them: a 1920x1080 panel at 125% scaling
+// is 1536x864. The Windows 11 taskbar is 48 px tall, the Windows 10 one 40 px.
 const WINDOWS_PRESETS: &[DevicePreset] = &[
     DevicePreset {
         platform_version: "15.0.0",
         width: 1920,
         height: 1080,
-        taskbar_h: 40,
+        taskbar_h: 48,
         scale: 1.0,
         cores: 8,
     },
     DevicePreset {
         platform_version: "15.0.0",
-        width: 2560,
-        height: 1440,
-        taskbar_h: 40,
+        width: 2048,
+        height: 1152,
+        taskbar_h: 48,
         scale: 1.25,
         cores: 16,
     },
@@ -91,9 +97,9 @@ const WINDOWS_PRESETS: &[DevicePreset] = &[
     },
     DevicePreset {
         platform_version: "15.0.0",
-        width: 1920,
-        height: 1080,
-        taskbar_h: 40,
+        width: 1536,
+        height: 864,
+        taskbar_h: 48,
         scale: 1.25,
         cores: 12,
     },
@@ -175,8 +181,14 @@ impl ProfileGenerator {
             Platform::Linux => rng.pick(LINUX_PRESETS),
         };
 
-        let chromium_major = DEFAULT_CHROMIUM_MAJOR;
-        let chromium_full_version = DEFAULT_CHROMIUM_FULL_VERSION.to_string();
+        let (chromium_major, chromium_full_version) = opts
+            .chromium_version
+            .as_deref()
+            .and_then(parse_chromium_version)
+            .unwrap_or((
+                DEFAULT_CHROMIUM_MAJOR,
+                DEFAULT_CHROMIUM_FULL_VERSION.to_string(),
+            ));
         let user_agent = build_user_agent(platform, brand, chromium_major);
 
         let locale = opts.locale.unwrap_or_else(|| "en-US".to_string());
@@ -198,17 +210,14 @@ impl ProfileGenerator {
             .timezone
             .unwrap_or_else(|| "America/New_York".to_string());
 
-        let noise_policy = opts.noise_policy.unwrap_or_else(|| {
-            if platform == Platform::current_host() {
-                NoisePolicy::DeterministicSeeded {
-                    disabled: vec![SpoofFeature::Canvas, SpoofFeature::Audio],
-                }
-            } else {
-                NoisePolicy::DeterministicSeeded {
-                    disabled: Vec::new(),
-                }
-            }
-        });
+        // Every spoofing feature on by default, also when the profile claims the host's own
+        // OS: with canvas and audio left native, every session on one machine would report
+        // the same canvas and audio fingerprint and could be linked through it.
+        let noise_policy = opts
+            .noise_policy
+            .unwrap_or(NoisePolicy::DeterministicSeeded {
+                disabled: Vec::new(),
+            });
 
         // Align honestly with `fingerprint-chromium` 148's `011-gpu-info.patch`:
         // Windows & macOS select WebGL params by seed; Linux falls back to host GPU.
@@ -252,6 +261,17 @@ impl ProfileGenerator {
     }
 }
 
+/// Reads a full Chromium version such as `148.0.7778.215` into (major, full version).
+pub fn parse_chromium_version(version: &str) -> Option<(u16, String)> {
+    let version = version.trim();
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let major: u16 = parts[0].parse().ok()?;
+    (major > 0).then(|| (major, version.to_string()))
+}
+
 fn build_user_agent(platform: Platform, brand: BrowserBrand, major: u16) -> String {
     let base = format!(
         "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
@@ -267,6 +287,61 @@ fn build_user_agent(platform: Platform, brand: BrowserBrand, major: u16) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoofing_is_fully_on_by_default_for_every_platform() {
+        for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            let p = ProfileGenerator::generate(GenerateOptions {
+                seed: Some(21),
+                platform: Some(platform),
+                ..Default::default()
+            });
+            assert_eq!(
+                p.noise_policy,
+                NoisePolicy::DeterministicSeeded { disabled: Vec::new() },
+                "{platform:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claimed_version_follows_the_browser_that_runs_the_profile() {
+        let generate = |version: Option<&str>| {
+            ProfileGenerator::generate(GenerateOptions {
+                seed: Some(21),
+                platform: Some(Platform::Windows),
+                brand: Some(BrowserBrand::Edge),
+                chromium_version: version.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        let p = generate(Some("150.0.7871.186"));
+        assert_eq!((p.chromium_major, p.chromium_full_version.as_str()), (150, "150.0.7871.186"));
+        assert!(p.user_agent.contains("Chrome/150.0.0.0") && p.user_agent.ends_with("Edg/150.0.0.0"));
+
+        // No version, or one that is not a version, falls back to the bundled default.
+        for fallback in [None, Some("Chromium"), Some("150.0"), Some("")] {
+            let p = generate(fallback);
+            assert_eq!(p.chromium_major, DEFAULT_CHROMIUM_MAJOR, "{fallback:?}");
+            assert_eq!(p.chromium_full_version, DEFAULT_CHROMIUM_FULL_VERSION);
+        }
+    }
+
+    #[test]
+    fn windows_presets_use_css_pixel_sizes_that_exist() {
+        for preset in WINDOWS_PRESETS {
+            // The physical panel behind each preset is a standard one.
+            let physical = (
+                (preset.width as f64 * preset.scale).round() as u32,
+                (preset.height as f64 * preset.scale).round() as u32,
+            );
+            assert!(
+                [(1920, 1080), (2560, 1440)].contains(&physical),
+                "{}x{} @{} is a {physical:?} panel",
+                preset.width, preset.height, preset.scale
+            );
+        }
+    }
 
     #[test]
     fn accept_language_is_stored_as_the_header_the_browser_sends() {

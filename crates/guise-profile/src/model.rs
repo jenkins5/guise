@@ -64,6 +64,14 @@ impl Platform {
         }
     }
 
+    /// Value reported by the `architecture` client hint, as `fingerprint-chromium` reports it.
+    pub fn ch_ua_architecture(self) -> &'static str {
+        match self {
+            Self::MacOs => "arm",
+            Self::Windows | Self::Linux => "x86",
+        }
+    }
+
     /// Unified OS segment inside Chromium's User-Agent string.
     pub fn ua_os_token(self) -> &'static str {
         match self {
@@ -91,6 +99,16 @@ impl BrowserBrand {
             Self::Chromium => "Chromium",
         }
     }
+
+    /// The product name listed next to `Chromium` in the client-hint brand lists
+    /// (`Sec-CH-UA`, `navigator.userAgentData.brands`); plain Chromium lists none.
+    pub fn ch_ua_brand(self) -> Option<&'static str> {
+        match self {
+            Self::Chrome => Some("Google Chrome"),
+            Self::Edge => Some("Microsoft Edge"),
+            Self::Chromium => None,
+        }
+    }
 }
 
 /// Display geometry applied via `--window-size`, `--force-device-scale-factor`,
@@ -103,6 +121,25 @@ pub struct ScreenProfile {
     pub avail_height: u32,
     pub device_scale_factor: f64,
     pub color_depth: u8,
+}
+
+impl ScreenProfile {
+    /// Splits the height taken by OS chrome (`height - avail_height`) into what sits above
+    /// and below the usable area, in CSS pixels: the taskbar at the bottom on Windows, the
+    /// top bar on Linux desktops, and the menu bar on top plus the Dock below on macOS.
+    pub fn work_area_insets(&self, platform: Platform) -> (u32, u32) {
+        let reserved = self.height.saturating_sub(self.avail_height);
+        match platform {
+            Platform::Windows => (0, reserved),
+            Platform::Linux => (reserved, 0),
+            Platform::MacOs => {
+                // Notched displays have a taller menu bar.
+                let menu_bar = if self.height > 900 { 38 } else { 25 };
+                let top = reserved.min(menu_bar);
+                (top, reserved - top)
+            }
+        }
+    }
 }
 
 /// Honest representation of how WebGL vendor/renderer/parameters are determined.

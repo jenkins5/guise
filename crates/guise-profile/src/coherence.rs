@@ -66,6 +66,15 @@ pub fn validate_coherence(
             message: "fingerprint-chromium 148 has no Linux WebGL config table; Linux profiles must use WebGlMode::HostNative".to_string(),
         });
     }
+    if profile.platform == Platform::Linux && host_os != Platform::Linux {
+        issues.push(CoherenceIssue {
+            code: "linux_profile_on_foreign_host",
+            severity: CoherenceSeverity::Error,
+            message: format!(
+                "a Linux profile cannot run on a {host_os:?} host: fingerprint-chromium does not spoof WebGL for Linux, so pages would see this machine's own GPU"
+            ),
+        });
+    }
     if profile.noise_policy.is_feature_disabled(SpoofFeature::Gpu)
         && profile.webgl_mode == WebGlMode::BrowserSeedDerived
     {
@@ -222,6 +231,33 @@ mod tests {
                 .any(|i| i.code == "device_memory_seed_mismatch"
                     && i.severity == CoherenceSeverity::Warning)
         );
+    }
+
+    #[test]
+    fn linux_profiles_are_only_accepted_on_a_linux_host() {
+        let p = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(7),
+            platform: Some(Platform::Linux),
+            ..Default::default()
+        });
+        assert!(validate_coherence(&p, Platform::Linux).is_empty());
+        for host in [Platform::MacOs, Platform::Windows] {
+            let issues = validate_coherence(&p, host);
+            assert!(
+                issues.iter().any(|i| i.code == "linux_profile_on_foreign_host"
+                    && i.severity == CoherenceSeverity::Error),
+                "{host:?}"
+            );
+        }
+        // Windows and macOS profiles get a GPU from the seed and may run anywhere.
+        for platform in [Platform::Windows, Platform::MacOs] {
+            let p = ProfileGenerator::generate(GenerateOptions {
+                seed: Some(7),
+                platform: Some(platform),
+                ..Default::default()
+            });
+            assert!(validate_coherence(&p, Platform::Linux).is_empty(), "{platform:?}");
+        }
     }
 
     #[test]

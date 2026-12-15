@@ -16,6 +16,100 @@ pub struct LaunchArgOptions {
     pub low_memory_mode: bool,
     /// Disable Linux sandbox only when explicitly required (e.g. unprivileged containers).
     pub no_sandbox: bool,
+    /// `true` when the whole browser process serves this one profile. Its user agent,
+    /// timezone and screen are then set on the command line, where they apply to every
+    /// page, popup and worker alike. A shared worker hosts several profiles and leaves
+    /// these to per-context overrides, which a process-wide switch would defeat.
+    pub single_identity: bool,
+    /// Pass `--disable-blink-features=AutomationControlled`, which stock Chromium needs to
+    /// keep `navigator.webdriver` false while it is being driven. `fingerprint-chromium`
+    /// patches that itself, and the switch would only add an "unsupported command-line
+    /// flag" infobar that shrinks the page area by a telltale 52 px.
+    pub automation_flag: bool,
+}
+
+/// One entry of a client-hint brand list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrandVersion {
+    pub brand: String,
+    pub version: String,
+}
+
+/// Client-hint data matching a profile, in the shape of CDP's `Emulation.UserAgentMetadata`.
+///
+/// It has to accompany every user-agent override: without it the browser stops sending
+/// the `Sec-CH-UA` request headers and empties `navigator.userAgentData.brands`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAgentMetadata {
+    pub brands: Vec<BrandVersion>,
+    pub full_version_list: Vec<BrandVersion>,
+    pub platform: String,
+    pub platform_version: String,
+    pub architecture: String,
+    pub model: String,
+    pub mobile: bool,
+    pub bitness: String,
+    pub wow64: bool,
+}
+
+/// Builds the client hints `fingerprint-chromium` itself reports for `profile`, so a page
+/// whose user agent is overridden agrees with workers and popups that are not.
+pub fn user_agent_metadata(profile: &FingerprintProfile) -> UserAgentMetadata {
+    const GREASE_BRAND: &str = "Not/A)Brand";
+    let major = profile.chromium_major.to_string();
+    let full = &profile.chromium_full_version;
+    let mut brands = vec![("Chromium", major.clone(), full.clone())];
+    if let Some(product) = profile.brand.ch_ua_brand() {
+        brands.push((product, major, full.clone()));
+    }
+    brands.push((GREASE_BRAND, "99".to_string(), "99.0.0.0".to_string()));
+
+    let list = |full_version: bool| {
+        brands
+            .iter()
+            .map(|(brand, major, full)| BrandVersion {
+                brand: brand.to_string(),
+                version: if full_version { full.clone() } else { major.clone() },
+            })
+            .collect()
+    };
+    UserAgentMetadata {
+        brands: list(false),
+        full_version_list: list(true),
+        platform: profile.platform.ch_ua_platform().to_string(),
+        platform_version: profile.platform_version.clone(),
+        architecture: profile.platform.ch_ua_architecture().to_string(),
+        model: String::new(),
+        mobile: false,
+        bitness: "64".to_string(),
+        wow64: false,
+    }
+}
+
+/// Headless Chromium's `--screen-info` value describing the profile's display.
+///
+/// The switch takes physical pixels, so CSS sizes are multiplied by the scale factor;
+/// the work-area insets carve the taskbar, menu bar or Dock out of `screen.availHeight`.
+pub fn screen_info_switch(profile: &FingerprintProfile) -> String {
+    let screen = &profile.screen;
+    let scale = screen.device_scale_factor;
+    let physical = |css: u32| (css as f64 * scale).round() as u32;
+    let (top, bottom) = screen.work_area_insets(profile.platform);
+
+    let mut spec = format!(
+        "{}x{} devicePixelRatio={scale} colorDepth={}",
+        physical(screen.width),
+        physical(screen.height),
+        screen.color_depth
+    );
+    if top > 0 {
+        spec.push_str(&format!(" workAreaTop={}", physical(top)));
+    }
+    if bottom > 0 {
+        spec.push_str(&format!(" workAreaBottom={}", physical(bottom)));
+    }
+    format!("--screen-info={{{spec}}}")
 }
 
 /// Per-context override payload used by `guise-cdp` in Phase 1 (and future Mojo/IPC patches in Phase 2).
@@ -23,6 +117,7 @@ pub struct LaunchArgOptions {
 pub struct ContextOverride {
     pub seed: u32,
     pub user_agent: String,
+    pub user_agent_metadata: UserAgentMetadata,
     /// Bare, ordered language list (`en-US,en`), not an `Accept-Language` header: the
     /// browser adds the `q` weights itself.
     pub accept_language: String,
@@ -41,6 +136,7 @@ pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
     ContextOverride {
         seed: profile.seed,
         user_agent: profile.user_agent.clone(),
+        user_agent_metadata: user_agent_metadata(profile),
         accept_language: language_list(&profile.locale_tz.accept_language),
         platform: profile.platform.navigator_platform().to_string(),
         timezone: profile.locale_tz.timezone.clone(),
@@ -77,8 +173,6 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
         "--metrics-recording-only".to_string(),
         "--password-store=basic".to_string(),
         "--use-mock-keychain".to_string(),
-        // Hide AutomationControlled blink feature flag.
-        "--disable-blink-features=AutomationControlled".to_string(),
         // Prevent WebRTC real-IP leak outside proxy.
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
         // Switches actively consumed by `fingerprint-chromium` 148 patches:
@@ -94,7 +188,6 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
             "--fingerprint-hardware-concurrency={}",
             profile.hardware_concurrency
         ),
-        format!("--timezone={}", profile.locale_tz.timezone),
         format!("--lang={}", profile.locale_tz.locale),
         format!(
             "--accept-lang={}",
@@ -111,6 +204,22 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
             profile.screen.device_scale_factor
         ),
     ];
+
+    if opts.automation_flag {
+        args.push("--disable-blink-features=AutomationControlled".to_string());
+    }
+
+    if opts.single_identity {
+        let (top_inset, _) = profile.screen.work_area_insets(profile.platform);
+        args.push(format!("--timezone={}", profile.locale_tz.timezone));
+        args.push(format!("--user-agent={}", profile.user_agent));
+        // A maximized window: it fills the work area, starting below any top bar.
+        args.push(format!("--window-position=0,{top_inset}"));
+        if opts.headless {
+            // Without this a headless browser reports its built-in 800x600 screen.
+            args.push(screen_info_switch(profile));
+        }
+    }
 
     match &profile.noise_policy {
         NoisePolicy::NativeStrict => {
@@ -182,13 +291,132 @@ mod tests {
                 proxy_server: Some("http://127.0.0.1:18080".to_string()),
                 low_memory_mode: true,
                 no_sandbox: false,
+                single_identity: true,
+                automation_flag: false,
             },
         );
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(args.iter().all(|a| !a.contains("AutomationControlled")));
         assert!(args.iter().any(|a| a == "--fingerprint=1000"));
         assert!(args.iter().any(|a| a == "--fingerprint-platform=linux"));
         assert!(args.iter().any(|a| a.starts_with("--force-device-scale-factor=")));
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-screen-")));
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-device-scale-factor")));
+    }
+
+    fn args_for(profile: &FingerprintProfile, single_identity: bool, headless: bool) -> Vec<String> {
+        to_chromium_args(
+            profile,
+            &LaunchArgOptions {
+                headless,
+                remote_debugging_port: 0,
+                user_data_dir: "/tmp/guise-test".to_string(),
+                proxy_server: None,
+                low_memory_mode: true,
+                no_sandbox: false,
+                single_identity,
+                automation_flag: !single_identity,
+            },
+        )
+    }
+
+    #[test]
+    fn a_single_identity_browser_gets_its_identity_on_the_command_line() {
+        let profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(77),
+            platform: Some(Platform::Windows),
+            timezone: Some("Europe/Berlin".to_string()),
+            ..Default::default()
+        });
+        let args = args_for(&profile, true, true);
+        assert!(args.contains(&"--timezone=Europe/Berlin".to_string()));
+        assert!(args.contains(&format!("--user-agent={}", profile.user_agent)));
+        assert!(args.contains(&"--window-position=0,0".to_string()));
+        assert!(args.iter().any(|a| a.starts_with("--screen-info={")));
+
+        // A real display is used when the browser has a window.
+        let headed = args_for(&profile, true, false);
+        assert!(headed.iter().all(|a| !a.starts_with("--screen-info")));
+
+        // `args_for` asks for the automation flag only in its shared variant.
+        assert!(args.iter().all(|a| !a.contains("AutomationControlled")));
+
+        // A shared worker must not pin these for all of its contexts.
+        let shared = args_for(&profile, false, true);
+        assert!(shared.contains(&"--disable-blink-features=AutomationControlled".to_string()));
+        for switch in ["--timezone=", "--user-agent=", "--screen-info=", "--window-position="] {
+            assert!(shared.iter().all(|a| !a.starts_with(switch)), "{switch}");
+        }
+    }
+
+    #[test]
+    fn screen_info_is_given_in_physical_pixels_with_the_os_chrome_carved_out() {
+        let mut profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(1),
+            platform: Some(Platform::Windows),
+            ..Default::default()
+        });
+        profile.screen = crate::model::ScreenProfile {
+            width: 1536,
+            height: 864,
+            avail_width: 1536,
+            avail_height: 816,
+            device_scale_factor: 1.25,
+            color_depth: 24,
+        };
+        assert_eq!(
+            screen_info_switch(&profile),
+            "--screen-info={1920x1080 devicePixelRatio=1.25 colorDepth=24 workAreaBottom=60}"
+        );
+
+        profile.platform = Platform::MacOs;
+        profile.screen = crate::model::ScreenProfile {
+            width: 1512,
+            height: 982,
+            avail_width: 1512,
+            avail_height: 914,
+            device_scale_factor: 2.0,
+            color_depth: 24,
+        };
+        assert_eq!(
+            screen_info_switch(&profile),
+            "--screen-info={3024x1964 devicePixelRatio=2 colorDepth=24 workAreaTop=76 workAreaBottom=60}"
+        );
+    }
+
+    #[test]
+    fn client_hints_match_what_the_browser_reports_natively() {
+        let profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(77),
+            platform: Some(Platform::Windows),
+            brand: Some(crate::model::BrowserBrand::Edge),
+            ..Default::default()
+        });
+        let meta = user_agent_metadata(&profile);
+        let names = |list: &[BrandVersion]| -> Vec<(String, String)> {
+            list.iter().map(|b| (b.brand.clone(), b.version.clone())).collect()
+        };
+        assert_eq!(
+            names(&meta.brands),
+            [
+                ("Chromium".to_string(), "148".to_string()),
+                ("Microsoft Edge".to_string(), "148".to_string()),
+                ("Not/A)Brand".to_string(), "99".to_string()),
+            ]
+        );
+        assert_eq!(meta.full_version_list[1].version, profile.chromium_full_version);
+        assert_eq!((meta.platform.as_str(), meta.architecture.as_str()), ("Windows", "x86"));
+        assert_eq!(meta.platform_version, profile.platform_version);
+
+        // The CDP field names are camelCase.
+        let json = serde_json::to_value(&meta).unwrap();
+        assert!(json.get("fullVersionList").is_some() && json.get("platformVersion").is_some());
+
+        let chromium = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(77),
+            brand: Some(crate::model::BrowserBrand::Chromium),
+            ..Default::default()
+        });
+        assert_eq!(user_agent_metadata(&chromium).brands.len(), 2);
     }
 }
