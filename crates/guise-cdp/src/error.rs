@@ -16,6 +16,14 @@ pub enum CdpError {
     Closed,
     #[error("CDP operation timed out: {0}")]
     Timeout(String),
+    #[error("browser rejected {field} `{value}`: {reason}")]
+    InvalidOverride {
+        field: &'static str,
+        value: String,
+        reason: String,
+    },
+    #[error("unsupported key `{0}`")]
+    UnsupportedKey(String),
     #[error("unexpected CDP response shape: {0}")]
     UnexpectedResponse(String),
 }

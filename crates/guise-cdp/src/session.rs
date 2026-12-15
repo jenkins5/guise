@@ -250,25 +250,21 @@ impl TargetSession {
             )
             .await?;
 
-        if let Err(err) = self
-            .send(
-                "Emulation.setTimezoneOverride",
-                Some(json!({ "timezoneId": ov.timezone })),
-            )
-            .await
-        {
-            debug!("Emulation.setTimezoneOverride skipped: {err}");
-        }
+        // Timezone and locale must not be skipped on failure: the page would then see the
+        // host machine's own timezone or locale instead of the profile's.
+        self.send(
+            "Emulation.setTimezoneOverride",
+            Some(json!({ "timezoneId": ov.timezone })),
+        )
+        .await
+        .map_err(|err| rejected_override("timezone", &ov.timezone, err))?;
 
-        if let Err(err) = self
-            .send(
-                "Emulation.setLocaleOverride",
-                Some(json!({ "locale": ov.locale })),
-            )
-            .await
-        {
-            debug!("Emulation.setLocaleOverride skipped: {err}");
-        }
+        self.send(
+            "Emulation.setLocaleOverride",
+            Some(json!({ "locale": ov.locale })),
+        )
+        .await
+        .map_err(|err| rejected_override("locale", &ov.locale, err))?;
 
         if let Err(err) = self
             .send(
@@ -485,18 +481,32 @@ impl TargetSession {
         Ok(())
     }
 
-    /// Presses a named special key (`Enter`, `Tab`, `Backspace`, `Escape`, `ArrowDown`, etc.)
-    /// with realistic DOM `key`, `code`, and `windowsVirtualKeyCode` fields.
+    /// Presses one key: a named key (`Enter`, `Tab`, `Backspace`, `Escape`, `ArrowDown`,
+    /// `F5`, ...) or a single character found on a US keyboard (`a`, `A`, `?`).
+    /// Fails with `CdpError::UnsupportedKey` for anything else.
     pub async fn press_key(&self, key_name: &str) -> Result<(), CdpError> {
-        let (key, code, vk, text) = map_named_key(key_name);
+        if let Some(named) = named_key(key_name) {
+            return self.press_named(named).await;
+        }
+        let mut chars = key_name.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && let Some(key) = us_layout_key(ch)
+        {
+            let mut shift_held = false;
+            let typed = self.type_layout_key(ch, key, &mut shift_held).await;
+            return self.release_shift(&mut shift_held).await.and(typed);
+        }
+        Err(CdpError::UnsupportedKey(key_name.to_string()))
+    }
+
+    async fn press_named(&self, named: NamedKey) -> Result<(), CdpError> {
         let mut down = json!({
-            "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
-            "key": key,
-            "code": code,
-            "windowsVirtualKeyCode": vk,
-            "nativeVirtualKeyCode": vk
+            "type": if named.text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "key": named.key,
+            "code": named.code,
+            "windowsVirtualKeyCode": named.vk
         });
-        if let Some(t) = text {
+        if let Some(t) = named.text {
             down["text"] = Value::String(t.to_string());
             down["unmodifiedText"] = Value::String(t.to_string());
         }
@@ -507,69 +517,166 @@ impl TargetSession {
                 "Input.dispatchKeyEvent",
                 Some(json!({
                     "type": "keyUp",
-                    "key": key,
-                    "code": code,
-                    "windowsVirtualKeyCode": vk,
-                    "nativeVirtualKeyCode": vk
+                    "key": named.key,
+                    "code": named.code,
+                    "windowsVirtualKeyCode": named.vk
                 })),
             )
             .await?;
         Ok(())
     }
 
-    /// Types text key-by-key with full `key`, `code`, and `windowsVirtualKeyCode` metadata.
+    /// Types text the way a person on a US keyboard would.
+    ///
+    /// Characters on that keyboard are sent as key presses with their real `key`, `code`
+    /// and key code, holding Shift for capitals and shifted symbols. Characters that have
+    /// no key there (accented letters, CJK, emoji) are inserted as text without key events,
+    /// as an input method or the emoji picker would.
     pub async fn human_type(&self, text: &str, delay_ms: u64) -> Result<(), CdpError> {
         let delay = Duration::from_millis(delay_ms.max(10));
+        let mut shift_held = false;
+        let typed = self.type_text(text, delay, &mut shift_held).await;
+        // Also on failure, so a broken run does not leave Shift stuck down in the page.
+        self.release_shift(&mut shift_held).await.and(typed)
+    }
+
+    async fn type_text(
+        &self,
+        text: &str,
+        delay: Duration,
+        shift_held: &mut bool,
+    ) -> Result<(), CdpError> {
         for ch in text.chars() {
-            if ch == '\n' {
-                self.press_key("Enter").await?;
-                tokio::time::sleep(delay).await;
-                continue;
+            match ch {
+                '\r' => continue,
+                '\n' | '\t' => {
+                    self.release_shift(shift_held).await?;
+                    let name = if ch == '\n' { "Enter" } else { "Tab" };
+                    self.press_named(named_key(name).expect("built-in key")).await?;
+                }
+                _ => match us_layout_key(ch) {
+                    Some(key) => self.type_layout_key(ch, key, shift_held).await?,
+                    None => {
+                        self.release_shift(shift_held).await?;
+                        let _ = self
+                            .send("Input.insertText", Some(json!({ "text": ch.to_string() })))
+                            .await?;
+                    }
+                },
             }
-            let (key, code, vk, modifiers) = map_char_key(ch);
-            let s = ch.to_string();
-            let _ = self
-                .send(
-                    "Input.dispatchKeyEvent",
-                    Some(json!({
-                        "type": "keyDown",
-                        "key": key,
-                        "code": code,
-                        "text": s,
-                        "unmodifiedText": s,
-                        "modifiers": modifiers,
-                        "windowsVirtualKeyCode": vk,
-                        "nativeVirtualKeyCode": vk
-                    })),
-                )
-                .await?;
-            tokio::time::sleep(Duration::from_millis(18)).await;
-            let _ = self
-                .send(
-                    "Input.dispatchKeyEvent",
-                    Some(json!({
-                        "type": "keyUp",
-                        "key": key,
-                        "code": code,
-                        "modifiers": modifiers,
-                        "windowsVirtualKeyCode": vk,
-                        "nativeVirtualKeyCode": vk
-                    })),
-                )
-                .await?;
             tokio::time::sleep(delay).await;
         }
         Ok(())
     }
+
+    /// Presses and releases the key that produces `ch`, pressing or releasing Shift first
+    /// when the key needs a different Shift state than the current one.
+    async fn type_layout_key(
+        &self,
+        ch: char,
+        key: LayoutKey,
+        shift_held: &mut bool,
+    ) -> Result<(), CdpError> {
+        if key.shift && !*shift_held {
+            self.shift_event("rawKeyDown", SHIFT_MODIFIER).await?;
+            *shift_held = true;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        } else if !key.shift {
+            self.release_shift(shift_held).await?;
+        }
+
+        let modifiers = if key.shift { SHIFT_MODIFIER } else { 0 };
+        let text = ch.to_string();
+        let _ = self
+            .send(
+                "Input.dispatchKeyEvent",
+                Some(json!({
+                    "type": "keyDown",
+                    "key": text,
+                    "code": key.code,
+                    "text": text,
+                    "unmodifiedText": text,
+                    "modifiers": modifiers,
+                    "windowsVirtualKeyCode": key.vk
+                })),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(18)).await;
+        let _ = self
+            .send(
+                "Input.dispatchKeyEvent",
+                Some(json!({
+                    "type": "keyUp",
+                    "key": text,
+                    "code": key.code,
+                    "modifiers": modifiers,
+                    "windowsVirtualKeyCode": key.vk
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn release_shift(&self, shift_held: &mut bool) -> Result<(), CdpError> {
+        if !*shift_held {
+            return Ok(());
+        }
+        *shift_held = false;
+        self.shift_event("keyUp", 0).await
+    }
+
+    async fn shift_event(&self, kind: &str, modifiers: u32) -> Result<(), CdpError> {
+        let _ = self
+            .send(
+                "Input.dispatchKeyEvent",
+                Some(json!({
+                    "type": kind,
+                    "key": "Shift",
+                    "code": "ShiftLeft",
+                    "location": 1,
+                    "modifiers": modifiers,
+                    "windowsVirtualKeyCode": 16
+                })),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
-fn map_named_key(name: &str) -> (&str, &str, u32, Option<&'static str>) {
-    match name {
+/// Reports a value the browser refused as such; any other failure is passed through.
+fn rejected_override(field: &'static str, value: &str, err: CdpError) -> CdpError {
+    match err {
+        CdpError::Protocol { message, .. } if message.to_ascii_lowercase().contains("invalid") => {
+            CdpError::InvalidOverride {
+                field,
+                value: value.to_string(),
+                reason: message,
+            }
+        }
+        other => other,
+    }
+}
+
+/// CDP bit for the Shift modifier.
+const SHIFT_MODIFIER: u32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NamedKey {
+    key: &'static str,
+    code: &'static str,
+    vk: u32,
+    /// Text the key inserts, for keys that produce a character.
+    text: Option<&'static str>,
+}
+
+fn named_key(name: &str) -> Option<NamedKey> {
+    let (key, code, vk, text) = match name {
         "Enter" => ("Enter", "Enter", 13, Some("\r")),
         "Tab" => ("Tab", "Tab", 9, None),
         "Backspace" => ("Backspace", "Backspace", 8, None),
         "Escape" => ("Escape", "Escape", 27, None),
         "Delete" => ("Delete", "Delete", 46, None),
+        "Insert" => ("Insert", "Insert", 45, None),
         "ArrowUp" => ("ArrowUp", "ArrowUp", 38, None),
         "ArrowDown" => ("ArrowDown", "ArrowDown", 40, None),
         "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37, None),
@@ -579,32 +686,94 @@ fn map_named_key(name: &str) -> (&str, &str, u32, Option<&'static str>) {
         "PageUp" => ("PageUp", "PageUp", 33, None),
         "PageDown" => ("PageDown", "PageDown", 34, None),
         "Space" | " " => (" ", "Space", 32, Some(" ")),
-        other => (other, other, 0, None),
-    }
+        "F1" => ("F1", "F1", 112, None),
+        "F2" => ("F2", "F2", 113, None),
+        "F3" => ("F3", "F3", 114, None),
+        "F4" => ("F4", "F4", 115, None),
+        "F5" => ("F5", "F5", 116, None),
+        "F6" => ("F6", "F6", 117, None),
+        "F7" => ("F7", "F7", 118, None),
+        "F8" => ("F8", "F8", 119, None),
+        "F9" => ("F9", "F9", 120, None),
+        "F10" => ("F10", "F10", 121, None),
+        "F11" => ("F11", "F11", 122, None),
+        "F12" => ("F12", "F12", 123, None),
+        _ => return None,
+    };
+    Some(NamedKey {
+        key,
+        code,
+        vk,
+        text,
+    })
 }
 
-fn map_char_key(ch: char) -> (String, String, u32, u32) {
-    match ch {
-        'a'..='z' => {
-            let upper = ch.to_ascii_uppercase();
-            (ch.to_string(), format!("Key{upper}"), upper as u32, 0)
-        }
-        'A'..='Z' => (ch.to_string(), format!("Key{ch}"), ch as u32, 8), // Shift = 8 in CDP
-        '0'..='9' => (ch.to_string(), format!("Digit{ch}"), ch as u32, 0),
-        ' ' => (" ".to_string(), "Space".to_string(), 32, 0),
-        '-' => ("-".to_string(), "Minus".to_string(), 189, 0),
-        '_' => ("_".to_string(), "Minus".to_string(), 189, 8),
-        '=' => ("=".to_string(), "Equal".to_string(), 187, 0),
-        '+' => ("+".to_string(), "Equal".to_string(), 187, 8),
-        '.' => (".".to_string(), "Period".to_string(), 190, 0),
-        ',' => (",".to_string(), "Comma".to_string(), 188, 0),
-        '/' => ("/".to_string(), "Slash".to_string(), 191, 0),
-        '?' => ("?".to_string(), "Slash".to_string(), 191, 8),
-        ':' => (":".to_string(), "Semicolon".to_string(), 186, 8),
-        ';' => (";".to_string(), "Semicolon".to_string(), 186, 0),
-        '@' => ("@".to_string(), "Digit2".to_string(), '2' as u32, 8),
-        other => (other.to_string(), String::new(), 0, 0),
+/// The physical key, and Shift state, that produce a character on a US keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    code: &'static str,
+    /// Windows virtual key code, which is what `KeyboardEvent.keyCode` reports.
+    vk: u32,
+    shift: bool,
+}
+
+/// Non-letter keys of a US keyboard: (plain character, shifted character, code, key code).
+const US_SYMBOL_KEYS: &[(char, char, &str, u32)] = &[
+    ('`', '~', "Backquote", 192),
+    ('1', '!', "Digit1", 49),
+    ('2', '@', "Digit2", 50),
+    ('3', '#', "Digit3", 51),
+    ('4', '$', "Digit4", 52),
+    ('5', '%', "Digit5", 53),
+    ('6', '^', "Digit6", 54),
+    ('7', '&', "Digit7", 55),
+    ('8', '*', "Digit8", 56),
+    ('9', '(', "Digit9", 57),
+    ('0', ')', "Digit0", 48),
+    ('-', '_', "Minus", 189),
+    ('=', '+', "Equal", 187),
+    ('[', '{', "BracketLeft", 219),
+    (']', '}', "BracketRight", 221),
+    ('\\', '|', "Backslash", 220),
+    (';', ':', "Semicolon", 186),
+    ('\'', '"', "Quote", 222),
+    (',', '<', "Comma", 188),
+    ('.', '>', "Period", 190),
+    ('/', '?', "Slash", 191),
+];
+
+const US_LETTER_CODES: [&str; 26] = [
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL",
+    "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+    "KeyY", "KeyZ",
+];
+
+/// Looks up the key for `ch` on a US keyboard; `None` if the layout cannot produce it.
+fn us_layout_key(ch: char) -> Option<LayoutKey> {
+    if ch.is_ascii_alphabetic() {
+        let upper = ch.to_ascii_uppercase();
+        return Some(LayoutKey {
+            code: US_LETTER_CODES[(upper as u8 - b'A') as usize],
+            vk: upper as u32,
+            shift: ch.is_ascii_uppercase(),
+        });
     }
+    if ch == ' ' {
+        return Some(LayoutKey {
+            code: "Space",
+            vk: 32,
+            shift: false,
+        });
+    }
+    US_SYMBOL_KEYS
+        .iter()
+        .find_map(|&(plain, shifted, code, vk)| {
+            (ch == plain || ch == shifted).then_some(LayoutKey {
+                code,
+                vk,
+                shift: ch == shifted,
+            })
+        })
 }
 
 #[cfg(test)]
@@ -612,10 +781,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_ascii_and_named_keys_to_dom_codes() {
-        assert_eq!(map_char_key('a'), ("a".into(), "KeyA".into(), 65, 0));
-        assert_eq!(map_char_key('A'), ("A".into(), "KeyA".into(), 65, 8));
-        assert_eq!(map_char_key('5'), ("5".into(), "Digit5".into(), 53, 0));
-        assert_eq!(map_named_key("Enter"), ("Enter", "Enter", 13, Some("\r")));
+    fn every_printable_ascii_character_has_a_real_key() {
+        for ch in ' '..='~' {
+            let key = us_layout_key(ch).unwrap_or_else(|| panic!("no key for {ch:?}"));
+            assert!(!key.code.is_empty() && key.vk != 0, "{ch:?}: {key:?}");
+        }
+    }
+
+    #[test]
+    fn maps_characters_to_their_key_and_shift_state() {
+        let key = |ch| us_layout_key(ch).map(|k| (k.code, k.vk, k.shift));
+        assert_eq!(key('a'), Some(("KeyA", 65, false)));
+        assert_eq!(key('A'), Some(("KeyA", 65, true)));
+        assert_eq!(key('5'), Some(("Digit5", 53, false)));
+        assert_eq!(key('%'), Some(("Digit5", 53, true)));
+        assert_eq!(key('!'), Some(("Digit1", 49, true)));
+        assert_eq!(key('['), Some(("BracketLeft", 219, false)));
+        assert_eq!(key('{'), Some(("BracketLeft", 219, true)));
+        assert_eq!(key('"'), Some(("Quote", 222, true)));
+        assert_eq!(key('~'), Some(("Backquote", 192, true)));
+        assert_eq!(key(' '), Some(("Space", 32, false)));
+    }
+
+    #[test]
+    fn characters_without_a_us_key_are_not_given_a_made_up_one() {
+        for ch in ['é', 'ñ', '你', '😀', '€', '\u{7f}'] {
+            assert_eq!(us_layout_key(ch), None, "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn knows_named_keys_and_rejects_unknown_names() {
+        let enter = named_key("Enter").unwrap();
+        assert_eq!((enter.key, enter.code, enter.vk, enter.text), ("Enter", "Enter", 13, Some("\r")));
+        assert_eq!(named_key("F5").map(|k| k.vk), Some(116));
+        assert_eq!(named_key("Space").map(|k| k.code), Some("Space"));
+        assert_eq!(named_key("NoSuchKey"), None);
+        assert_eq!(named_key("enter"), None);
+    }
+
+    #[test]
+    fn only_a_refused_value_counts_as_an_invalid_override() {
+        let refused = rejected_override(
+            "timezone",
+            "Not/AZone",
+            CdpError::Protocol {
+                code: -32602,
+                message: "Invalid timezone id".to_string(),
+            },
+        );
+        assert!(matches!(
+            refused,
+            CdpError::InvalidOverride { field: "timezone", .. }
+        ));
+        assert!(matches!(
+            rejected_override("timezone", "UTC", CdpError::Closed),
+            CdpError::Closed
+        ));
     }
 }

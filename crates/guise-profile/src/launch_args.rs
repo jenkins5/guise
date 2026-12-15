@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::locale::language_list;
 use crate::model::{FingerprintProfile, NoisePolicy, SpoofFeature};
 
 /// Additional launch-time knobs for building Chromium command-line arguments.
@@ -22,6 +23,8 @@ pub struct LaunchArgOptions {
 pub struct ContextOverride {
     pub seed: u32,
     pub user_agent: String,
+    /// Bare, ordered language list (`en-US,en`), not an `Accept-Language` header: the
+    /// browser adds the `q` weights itself.
     pub accept_language: String,
     pub platform: String,
     pub timezone: String,
@@ -38,7 +41,7 @@ pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
     ContextOverride {
         seed: profile.seed,
         user_agent: profile.user_agent.clone(),
-        accept_language: profile.locale_tz.accept_language.clone(),
+        accept_language: language_list(&profile.locale_tz.accept_language),
         platform: profile.platform.navigator_platform().to_string(),
         timezone: profile.locale_tz.timezone.clone(),
         locale: profile.locale_tz.locale.clone(),
@@ -93,7 +96,10 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
         ),
         format!("--timezone={}", profile.locale_tz.timezone),
         format!("--lang={}", profile.locale_tz.locale),
-        format!("--accept-lang={}", profile.locale_tz.accept_language),
+        format!(
+            "--accept-lang={}",
+            language_list(&profile.locale_tz.accept_language)
+        ),
         // Real Chromium switches for display geometry & DPI (note: `--fingerprint-screen-*`
         // are declared in 148's `000` patch but never read by any Blink patch).
         format!(

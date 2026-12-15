@@ -361,7 +361,10 @@ async fn create_session(
             let status = match e {
                 guise_pool::PoolError::IncoherentProfile(_)
                 | guise_pool::PoolError::UnsupportedBrowser { .. }
-                | guise_pool::PoolError::ProfileDirUnusable { .. } => StatusCode::BAD_REQUEST,
+                | guise_pool::PoolError::ProfileDirUnusable { .. }
+                | guise_pool::PoolError::Cdp(CdpError::InvalidOverride { .. }) => {
+                    StatusCode::BAD_REQUEST
+                }
                 guise_pool::PoolError::Capacity(_) | guise_pool::PoolError::PoolClosed => {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
@@ -431,8 +434,9 @@ async fn lock_session(
 /// Turns the outcome of a browser operation into an HTTP result.
 ///
 /// A failure on a session whose browser is gone cannot be retried, so that session is
-/// closed here (freeing its pool slot) and reported as `410 Gone`; other failures are
-/// `502 Bad Gateway` and leave the session open.
+/// closed here (freeing its pool slot) and reported as `410 Gone`; a request the browser
+/// was never asked to carry out is `400 Bad Request`; other failures are `502 Bad Gateway`
+/// and leave the session open.
 async fn settle<T>(
     state: &AppState,
     id: Uuid,
@@ -443,6 +447,10 @@ async fn settle<T>(
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
+    // The request itself was wrong; nothing was sent to the browser.
+    if matches!(err, CdpError::UnsupportedKey(_)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.to_string()));
+    }
     if guard.handle().is_alive() {
         return Err(api_error(StatusCode::BAD_GATEWAY, err.to_string()));
     }

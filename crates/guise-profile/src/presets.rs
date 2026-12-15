@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::locale::{
+    accept_language_header, default_language_tags, is_valid_language_tag, language_tags,
+};
 use crate::model::{
     BrowserBrand, FingerprintProfile, LocaleTimezone, NoisePolicy, Platform, ScreenProfile,
     SpoofFeature, WebGlMode, expected_device_memory_gb,
@@ -177,9 +180,20 @@ impl ProfileGenerator {
         let user_agent = build_user_agent(platform, brand, chromium_major);
 
         let locale = opts.locale.unwrap_or_else(|| "en-US".to_string());
-        let accept_language = opts
-            .accept_language
-            .unwrap_or_else(|| format!("{locale},en;q=0.9"));
+        // Stored the way a server will see it. A caller may give a header or a bare list;
+        // either way the browser assigns the weights, so a well-formed value is rewritten
+        // to what will really be sent. A malformed one is kept for the coherence check.
+        let accept_language = match opts.accept_language {
+            Some(given) => {
+                let tags = language_tags(&given);
+                if !tags.is_empty() && tags.iter().all(|tag| is_valid_language_tag(tag)) {
+                    accept_language_header(&tags)
+                } else {
+                    given
+                }
+            }
+            None => accept_language_header(&default_language_tags(&locale)),
+        };
         let timezone = opts
             .timezone
             .unwrap_or_else(|| "America/New_York".to_string());
@@ -253,6 +267,27 @@ fn build_user_agent(platform: Platform, brand: BrowserBrand, major: u16) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_language_is_stored_as_the_header_the_browser_sends() {
+        let generate = |locale: &str, accept_language: Option<&str>| {
+            ProfileGenerator::generate(GenerateOptions {
+                seed: Some(11),
+                locale: Some(locale.to_string()),
+                accept_language: accept_language.map(str::to_string),
+                ..Default::default()
+            })
+            .locale_tz
+            .accept_language
+        };
+        assert_eq!(generate("en-US", None), "en-US,en;q=0.9");
+        assert_eq!(generate("ja-JP", None), "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7");
+        // A bare list and a header with other weights both end up as what is really sent.
+        assert_eq!(generate("de-DE", Some("de-DE,de")), "de-DE,de;q=0.9");
+        assert_eq!(generate("de-DE", Some("de-DE,de;q=0.5")), "de-DE,de;q=0.9");
+        // Malformed input is left alone so that validation can name it.
+        assert_eq!(generate("en-US", Some("en US;;")), "en US;;");
+    }
     use crate::coherence::{CoherenceSeverity, validate_coherence};
 
     #[test]

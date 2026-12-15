@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::locale::{is_plausible_timezone, is_valid_language_tag, language_tags};
 use crate::model::{
     FingerprintProfile, NoisePolicy, Platform, SpoofFeature, WebGlMode, expected_device_memory_gb,
 };
@@ -131,7 +132,49 @@ pub fn validate_coherence(
         });
     }
 
-    // 5. Cross-OS host parity warning (inspired by Camoucat's canvas/rasterization matrix).
+    // 5. Locale, languages and timezone. A value the browser cannot apply is not an error
+    //    there: it silently keeps the host's own setting, which gives the real machine away.
+    let locale = &profile.locale_tz.locale;
+    let locale_ok = is_valid_language_tag(locale);
+    if !locale_ok {
+        issues.push(CoherenceIssue {
+            code: "invalid_locale",
+            severity: CoherenceSeverity::Error,
+            message: format!("locale `{locale}` is not a language tag such as `en-US`"),
+        });
+    }
+    let languages = language_tags(&profile.locale_tz.accept_language);
+    if languages.is_empty() || !languages.iter().all(|tag| is_valid_language_tag(tag)) {
+        issues.push(CoherenceIssue {
+            code: "invalid_accept_language",
+            severity: CoherenceSeverity::Error,
+            message: format!(
+                "accept_language `{}` is not a list of language tags such as `en-US,en;q=0.9`",
+                profile.locale_tz.accept_language
+            ),
+        });
+    } else if locale_ok && !languages[0].eq_ignore_ascii_case(locale) {
+        issues.push(CoherenceIssue {
+            code: "accept_language_locale_mismatch",
+            severity: CoherenceSeverity::Warning,
+            message: format!(
+                "navigator.language will be `{}` while Intl reports locale `{locale}`",
+                languages[0]
+            ),
+        });
+    }
+    let timezone = &profile.locale_tz.timezone;
+    if !is_plausible_timezone(timezone) {
+        issues.push(CoherenceIssue {
+            code: "invalid_timezone",
+            severity: CoherenceSeverity::Error,
+            message: format!(
+                "timezone `{timezone}` is not an IANA zone name such as `Europe/Berlin`"
+            ),
+        });
+    }
+
+    // 6. Cross-OS host parity warning (inspired by Camoucat's canvas/rasterization matrix).
     if profile.platform != host_os && matches!(profile.noise_policy, NoisePolicy::NativeStrict) {
         issues.push(CoherenceIssue {
             code: "cross_os_without_canvas_mask",
@@ -179,6 +222,54 @@ mod tests {
                 .any(|i| i.code == "device_memory_seed_mismatch"
                     && i.severity == CoherenceSeverity::Warning)
         );
+    }
+
+    #[test]
+    fn generated_profiles_have_coherent_locale_settings() {
+        for locale in [None, Some("ja-JP"), Some("de"), Some("zh-Hant-TW")] {
+            let p = ProfileGenerator::generate(GenerateOptions {
+                seed: Some(3),
+                platform: Some(Platform::Windows),
+                locale: locale.map(str::to_string),
+                ..Default::default()
+            });
+            let issues = validate_coherence(&p, Platform::Windows);
+            assert!(issues.is_empty(), "{locale:?}: {issues:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_locale_languages_and_timezone() {
+        let base = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(3),
+            platform: Some(Platform::Windows),
+            ..Default::default()
+        });
+        let codes = |p: &FingerprintProfile| -> Vec<(&'static str, CoherenceSeverity)> {
+            validate_coherence(p, Platform::Windows)
+                .into_iter()
+                .map(|i| (i.code, i.severity))
+                .collect()
+        };
+
+        let mut p = base.clone();
+        p.locale_tz.locale = "!!!".to_string();
+        assert!(codes(&p).contains(&("invalid_locale", CoherenceSeverity::Error)));
+
+        let mut p = base.clone();
+        p.locale_tz.timezone = "not a zone".to_string();
+        assert!(codes(&p).contains(&("invalid_timezone", CoherenceSeverity::Error)));
+
+        let mut p = base.clone();
+        p.locale_tz.accept_language = "en US".to_string();
+        assert!(codes(&p).contains(&("invalid_accept_language", CoherenceSeverity::Error)));
+
+        let mut p = base.clone();
+        p.locale_tz.accept_language = "fr-FR,fr;q=0.9".to_string();
+        assert!(codes(&p).contains(&(
+            "accept_language_locale_mismatch",
+            CoherenceSeverity::Warning
+        )));
     }
 
     #[test]

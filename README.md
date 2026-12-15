@@ -47,8 +47,15 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | Dispatch `move` (Bezier path), `click`, or `wheel` input events. |
-| `POST /v1/sessions/{id}/keyboard` | Dispatch `type` (with DOM `key`/`code`/`virtualKeyCode`) or named `press`. |
+| `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. |
+
+## Input and Locale Fidelity
+
+- **Languages**: `accept_language` may be given as a header (`fr-FR,fr;q=0.9,en;q=0.8`) or a bare list (`fr-FR,fr,en`). The browser is configured with the list and assigns the weights itself, so `navigator.languages` is `["fr-FR", "fr", "en"]` and the request header is `fr-FR,fr;q=0.9,en;q=0.8`. Generated profiles store the header that is really sent. Without `accept_language`, the list follows `locale` (`ja-JP` gives `ja-JP,ja,en-US,en`).
+- **Timezone and locale**: a malformed `timezone`, `locale` or `accept_language` is rejected with `400` before a browser is started, and so is a timezone the browser does not know. They are never skipped silently, because the page would then see the host machine's own settings.
+- **Typing**: `type` presses the keys of a US keyboard with their real `key`, `code` and `keyCode`, holding Shift for capitals and shifted symbols. Characters that keyboard cannot produce (accented letters, CJK, emoji) are inserted as text without key events, as an input method would.
+- **Pressing a key**: `press` takes `Enter`, `Tab`, `Backspace`, `Escape`, `Delete`, `Insert`, `Space`, the arrow keys, `Home`, `End`, `PageUp`, `PageDown`, `F1`-`F12`, or a single US-keyboard character. Any other name answers `400`.
 
 ## Persistent Profiles
 

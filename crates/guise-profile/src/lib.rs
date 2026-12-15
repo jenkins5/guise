@@ -3,6 +3,7 @@
 
 pub mod coherence;
 pub mod launch_args;
+pub mod locale;
 pub mod model;
 pub mod presets;
 
