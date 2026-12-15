@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Request, State};
@@ -240,10 +241,9 @@ async fn require_access(State(state): State<AppState>, request: Request, next: N
         Err(Denied::Unauthorized) => (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-            Json(ErrorBody {
-                error: "missing or invalid API token: send `Authorization: Bearer <token>`"
-                    .to_string(),
-            }),
+            Json(ErrorBody::new(
+                "missing or invalid API token: send `Authorization: Bearer <token>`".to_string(),
+            )),
         )
             .into_response(),
         Err(Denied::HostNotAllowed(host)) => api_error(
@@ -484,6 +484,19 @@ struct CreateSessionResponse {
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
+    /// Why the session's proxy bridge could not forward a request while the failed
+    /// operation ran. The browser itself reports that only as a generic network error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_error: Option<String>,
+}
+
+impl ErrorBody {
+    fn new(error: String) -> Self {
+        Self {
+            error,
+            proxy_error: None,
+        }
+    }
 }
 
 async fn create_session(
@@ -494,7 +507,7 @@ async fn create_session(
         Some(raw) => Some(UpstreamProxy::parse(&raw).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(ErrorBody { error: e }),
+                Json(ErrorBody::new(e)),
             )
         })?),
         None => None,
@@ -546,9 +559,7 @@ async fn create_session(
             };
             (
                 status,
-                Json(ErrorBody {
-                    error: e.to_string(),
-                }),
+                Json(ErrorBody::new(e.to_string())),
             )
         })?;
 
@@ -573,7 +584,7 @@ async fn create_session(
 }
 
 fn api_error(status: StatusCode, error: String) -> ApiError {
-    (status, Json(ErrorBody { error }))
+    (status, Json(ErrorBody::new(error)))
 }
 
 /// Locks an open session for one browser operation and marks it as active.
@@ -689,6 +700,13 @@ async fn navigate_session(
     }
 
     let guard = lock_session(&state, id).await?;
+    let proxy_metrics = guard
+        .handle()
+        .proxy_bridge()
+        .map(|bridge| bridge.metrics());
+    let proxy_failures = |metrics: &ProxyMetrics| metrics.failed_requests.load(Ordering::Relaxed);
+    let failures_before = proxy_metrics.as_deref().map(proxy_failures);
+
     let result = guard
         .handle()
         .target()
@@ -698,7 +716,22 @@ async fn navigate_session(
             Duration::from_millis(body.timeout_ms),
         )
         .await;
-    Ok(Json(settle(&state, id, guard, result).await?))
+
+    match settle(&state, id, guard, result).await {
+        Ok(navigation) => Ok(Json(navigation)),
+        Err((status, Json(mut error))) => {
+            // A request the proxy bridge could not forward reaches the browser as a bare
+            // `ERR_TUNNEL_CONNECTION_FAILED` or the like; the bridge knows the reason.
+            let navigation_failed =
+                matches!(status, StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT);
+            if let Some(metrics) = proxy_metrics.as_deref().filter(|_| navigation_failed)
+                && Some(proxy_failures(metrics)) != failures_before
+            {
+                error.proxy_error = metrics.last_error();
+            }
+            Err((status, Json(error)))
+        }
+    }
 }
 
 #[derive(Deserialize)]

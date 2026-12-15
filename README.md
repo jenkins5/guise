@@ -9,7 +9,7 @@ A cross-platform, low-memory, high-concurrency stealth Chromium runtime written 
 | Crate | Responsibility |
 | :--- | :--- |
 | `crates/guise-profile` | Deterministic device profile synthesis aligned with `fingerprint-chromium` 148 (`deviceMemory` `{8, 16, 32}`, WebGL seed mode, coherence checks, effective Chromium CLI flags). |
-| `crates/guise-proxy` | Embedded async local HTTP/CONNECT proxy bridge supporting authenticated HTTP and SOCKS5 (`ATYP=0x03` remote DNS) upstreams, domain blocking, and atomic traffic counters. |
+| `crates/guise-proxy` | Embedded async local HTTP/CONNECT proxy bridge supporting authenticated HTTP and SOCKS5 (`ATYP=0x03` remote DNS) upstreams, domain blocking, traffic counters, and explained failures. |
 | `crates/guise-cdp` | Multiplexed stealth CDP client over a single WebSocket (`flatten: true`), blocking `Runtime.enable` at the transport boundary, evaluating scripts in isolated worlds, and dispatching realistic mouse/keyboard input. |
 | `crates/guise-pool` | Cross-platform Chromium process pool with binary capability probing, `Dedicated` vs `Shared` isolation modes, ephemeral or persistent `profile_dir`, zero-race `--remote-debugging-port=0` stderr discovery, and OS process-tree cleanup. |
 | `crates/guise-cli` | `guise` CLI (`doctor`, `profile`, `serve`) and Axum HTTP/JSON control API with automatic idle session TTL reaping. |
@@ -43,7 +43,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), and proxy metrics. Never waits for a busy session. |
-| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Persistent profiles](#persistent-profiles)). |
+| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Proxies](#proxies) and [Persistent profiles](#persistent-profiles)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
@@ -87,13 +87,47 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 | `200` | The navigation did what was asked. An HTTP error page (404, 500) is still a loaded document. |
 | `400` | The URL is not valid (no scheme, say), or `timeout_ms` is out of range. |
 | `403` | The URL is not a web URL (`file://`, `chrome://`, a custom protocol) and the server was not started with `--allow-local-urls`. |
-| `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. |
+| `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. When the session's proxy could not forward a request, `proxy_error` says why (see [Proxies](#proxies)). |
 | `504` | `timeout_ms` ran out; the message says whether the server had answered. |
 | `410` | The browser is gone; the session has been closed. |
 
 After a `504` the session stays open and usable. If the server had **not answered yet**, the navigation is cancelled and the page stays on the document it was showing; Chromium holds back script evaluation and input for a page while such a navigation is pending, so leaving it running would stall the session. The same happens when the client drops the request at that stage. If the new document was **already showing** (the message says it was waiting for `DOMContentLoaded` or the load event), it is left to finish loading.
 
 The wait follows the main frame: a page that redirects from script before it has loaded is followed to the page it ends up on, while a redirect that fires after the load event (`<meta http-equiv="refresh">`, a timer) happens after the call has returned. A `load` event of the page that was showing before never ends the wait for the next one.
+
+## Proxies
+
+`"proxy"` on `POST /v1/sessions` routes that session through an upstream proxy:
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/json' \
+  -d '{"proxy": "socks5://user:p%40ss@203.0.113.7:1080", "blocked_domains": ["doubleclick.net"]}'
+```
+
+- **Schemes**: `http://` (default port 8080) and `socks5://` or `socks5h://` (default port 1080). An explicit port is always used as written.
+- **Credentials** are percent-decoded, so write `@`, `:`, `/`, `%` and spaces in a username or password as `%40`, `%3A`, `%2F`, `%25` and `%20`.
+- **IPv6** proxy addresses go in brackets: `socks5://[2001:db8::7]:1080`.
+- **DNS** for a SOCKS5 proxy is resolved by the proxy: host names are passed on as names, IP addresses as addresses.
+
+Each such session gets a small proxy of its own on `127.0.0.1` that the browser talks to. When it cannot forward a request it answers the browser with an error instead of dropping the connection:
+
+| Answer | When |
+| :--- | :--- |
+| `403` | The host is on the session's `blocked_domains`. |
+| `502` | The upstream proxy is unreachable, rejected the configured credentials, refused the target or closed the connection; or, without an upstream proxy, the target itself is unreachable. |
+| `504` | The upstream proxy or the target did not answer within 15 seconds. |
+| `400` | The request is not a proxy request. |
+
+A page load that hits one of these fails: `navigate` answers `502` with Chromium's error (`net::ERR_TUNNEL_CONNECTION_FAILED` for `https://`, `net::ERR_HTTP_RESPONSE_CODE_FAILURE` for `http://`) and adds the reason:
+
+```json
+{
+  "error": "navigation to `https://example.com/` failed: net::ERR_TUNNEL_CONNECTION_FAILED",
+  "proxy_error": "upstream proxy 203.0.113.7:8080 rejected the configured username and password (HTTP 407)"
+}
+```
+
+The same reason is the `details` of the `Proxy-Status` header on the answer the browser received, and it is kept per session: `proxy_metrics` in `GET /v1/sessions` counts `total_requests`, `blocked_requests`, `failed_requests`, `bytes_tx` and `bytes_rx`, and carries the most recent reason as `last_error`. A broken upstream proxy is also logged as a warning, once per distinct reason. Reasons never include the proxy password.
 
 ## Input and Locale Fidelity
 
