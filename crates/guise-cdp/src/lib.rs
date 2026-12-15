@@ -11,5 +11,5 @@ pub mod session;
 pub mod transport;
 
 pub use error::CdpError;
-pub use session::{MouseButton, StealthCdpClient, TargetSession};
+pub use session::{MouseButton, PageTarget, StealthCdpClient, TargetSession};
 pub use transport::{CdpEvent, CdpTransport, fetch_browser_ws_url};

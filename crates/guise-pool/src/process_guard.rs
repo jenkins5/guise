@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use tokio::process::{Child, Command};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Configures OS-level parent-death and process-group isolation on `cmd`
 /// so Chromium helper processes (renderer/GPU/network) never leak as orphans.
@@ -76,6 +78,27 @@ impl ChildGuard {
     /// Kills the process tree and waits for the browser process to be reaped.
     pub async fn shutdown(mut self) {
         terminate_and_reap(&mut self.0).await;
+    }
+
+    /// Waits up to `grace` for a browser that was asked to exit to do so on its own, then
+    /// kills whatever is left of its process tree. Returns `true` if it exited by itself.
+    pub async fn shutdown_after_exit(mut self, grace: Duration) -> bool {
+        // Read before waiting: once the process is reaped `id()` returns `None`.
+        let pid = self.0.id();
+        let exited = tokio::time::timeout(grace, self.0.wait()).await.is_ok();
+        if !exited {
+            warn!(?pid, ?grace, "browser did not exit in time; killing it");
+        }
+        // Helper processes normally follow the browser process down. Sweep the process
+        // group for stragglers either way.
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        terminate_and_reap(&mut self.0).await;
+        exited
     }
 }
 

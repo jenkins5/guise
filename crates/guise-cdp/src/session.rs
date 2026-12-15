@@ -110,6 +110,38 @@ impl StealthCdpClient {
             .ok_or_else(|| CdpError::UnexpectedResponse("missing targetId".to_string()))
     }
 
+    /// Lists the open page targets (tabs) of the browser, across all contexts.
+    pub async fn page_targets(&self) -> Result<Vec<PageTarget>, CdpError> {
+        let res = self.browser_command("Target.getTargets", None).await?;
+        let infos = res
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CdpError::UnexpectedResponse("missing targetInfos".to_string()))?;
+        Ok(infos
+            .iter()
+            .filter(|info| info.get("type").and_then(Value::as_str) == Some("page"))
+            .filter_map(|info| {
+                Some(PageTarget {
+                    target_id: info.get("targetId")?.as_str()?.to_string(),
+                    browser_context_id: info
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                })
+            })
+            .collect())
+    }
+
+    /// Asks the browser to exit normally (`Browser.close`), which lets it write cookies and
+    /// storage to its profile directory. Waits at most `wait` for the acknowledgement; the
+    /// caller is expected to wait for the process to exit afterwards.
+    pub async fn close_browser(&self, wait: Duration) -> Result<(), CdpError> {
+        self.transport
+            .send_command(None, "Browser.close", None, wait)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn close_target(&self, target_id: &str) -> Result<(), CdpError> {
         let _ = self
             .browser_command("Target.closeTarget", Some(json!({ "targetId": target_id })))
@@ -145,6 +177,13 @@ impl StealthCdpClient {
             browser_context_id,
         })
     }
+}
+
+/// An open page (tab) as reported by `Target.getTargets`.
+#[derive(Debug, Clone)]
+pub struct PageTarget {
+    pub target_id: String,
+    pub browser_context_id: Option<String>,
 }
 
 /// Multiplexed CDP session attached to a single page target.

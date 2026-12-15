@@ -248,6 +248,8 @@ struct SessionSummary {
     browser_context_id: String,
     browser_kind: BrowserKind,
     isolation_mode: IsolationMode,
+    /// `true` when the session keeps its cookies and storage in a `profile_dir`.
+    persistent: bool,
     worker_seed: u32,
     profile_seed: u32,
     platform: Platform,
@@ -272,6 +274,7 @@ async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSummary
                 browser_context_id: handle.browser_context_id().to_string(),
                 browser_kind: handle.browser_kind(),
                 isolation_mode: handle.isolation_mode(),
+                persistent: handle.is_persistent(),
                 worker_seed: handle.worker_seed(),
                 profile_seed: handle.profile().seed,
                 platform: handle.profile().platform,
@@ -296,7 +299,9 @@ struct CreateSessionBody {
     /// Optional domain suffixes to block for RAM/bandwidth savings.
     #[serde(default)]
     blocked_domains: Vec<String>,
-    /// Optional persistent Chromium user-data-dir (forces Dedicated isolation and survives session close).
+    /// Optional persistent Chromium user-data-dir. The session gets a browser process of its
+    /// own, and its cookies and site storage are kept in this directory across sessions.
+    /// Only one session can use a directory at a time (`409` otherwise).
     #[serde(default)]
     profile_dir: Option<PathBuf>,
 }
@@ -308,6 +313,7 @@ struct CreateSessionResponse {
     browser_context_id: String,
     browser_kind: BrowserKind,
     isolation_mode: IsolationMode,
+    persistent: bool,
     worker_seed: u32,
     profile: FingerprintProfile,
 }
@@ -354,10 +360,12 @@ async fn create_session(
             error!("failed to acquire session: {e}");
             let status = match e {
                 guise_pool::PoolError::IncoherentProfile(_)
-                | guise_pool::PoolError::UnsupportedBrowser { .. } => StatusCode::BAD_REQUEST,
+                | guise_pool::PoolError::UnsupportedBrowser { .. }
+                | guise_pool::PoolError::ProfileDirUnusable { .. } => StatusCode::BAD_REQUEST,
                 guise_pool::PoolError::Capacity(_) | guise_pool::PoolError::PoolClosed => {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
+                guise_pool::PoolError::ProfileDirInUse(_) => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (
@@ -374,6 +382,7 @@ async fn create_session(
         browser_context_id: handle.browser_context_id().to_string(),
         browser_kind: handle.browser_kind(),
         isolation_mode: handle.isolation_mode(),
+        persistent: handle.is_persistent(),
         worker_seed: handle.worker_seed(),
         profile: handle.profile().clone(),
     };

@@ -45,6 +45,9 @@ pub struct LaunchConfig {
     pub startup_timeout: Duration,
     /// Optional persistent `--user-data-dir`. When `None`, an ephemeral temp dir is used and deleted on exit.
     pub persistent_profile_dir: Option<PathBuf>,
+    /// Browser-wide `--proxy-server`. Needed for sessions that run in the default browser
+    /// context, which cannot be given a proxy of its own over CDP.
+    pub proxy_server: Option<String>,
 }
 
 impl Default for LaunchConfig {
@@ -57,9 +60,16 @@ impl Default for LaunchConfig {
             no_sandbox: false,
             startup_timeout: Duration::from_secs(20),
             persistent_profile_dir: None,
+            proxy_server: None,
         }
     }
 }
+
+/// How long a browser with a persistent profile gets to exit on its own and write its
+/// data to disk before it is killed.
+const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the browser to acknowledge `Browser.close`.
+const CLOSE_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 enum ProfileStorage {
     Ephemeral(TempDir),
@@ -129,7 +139,7 @@ impl BrowserInstance {
                 headless: config.headless,
                 remote_debugging_port: 0,
                 user_data_dir: user_data_dir_str,
-                proxy_server: None,
+                proxy_server: config.proxy_server.clone(),
                 low_memory_mode: config.low_memory_mode,
                 no_sandbox: config.no_sandbox,
             },
@@ -163,6 +173,13 @@ impl BrowserInstance {
             Ok(url) => url,
             Err(err) => {
                 child.shutdown().await;
+                // A browser started on a profile that another browser process already has
+                // open hands over to that process and exits straight away.
+                if let ProfileStorage::Persistent(dir) = &storage
+                    && profile_locked_by_other_browser(dir)
+                {
+                    return Err(PoolError::ProfileDirInUse(dir.clone()));
+                }
                 return Err(PoolError::Cdp(err));
             }
         };
@@ -216,7 +233,16 @@ impl BrowserInstance {
         matches!(self.child.child_mut().try_wait(), Ok(None)) && !self.cdp.is_closed()
     }
 
-    /// Kills the browser's process tree, then releases its profile directory.
+    /// `true` when the browser runs on a caller-supplied profile directory that outlives it.
+    pub fn is_persistent(&self) -> bool {
+        matches!(self.storage, ProfileStorage::Persistent(_))
+    }
+
+    /// Stops the browser and releases its profile directory.
+    ///
+    /// A browser with a persistent profile is asked to exit normally first, because cookies
+    /// and site storage are written to disk lazily and a killed browser loses the most
+    /// recent ones. Everything else is simply killed.
     pub async fn shutdown(self) {
         let Self {
             child,
@@ -224,10 +250,31 @@ impl BrowserInstance {
             cdp,
             ..
         } = self;
-        child.shutdown().await;
+        let persistent = matches!(storage, ProfileStorage::Persistent(_));
+        if persistent && !cdp.is_closed() {
+            // The connection may drop before the acknowledgement arrives; either way the
+            // process exit below is what counts.
+            let _ = cdp.close_browser(CLOSE_COMMAND_TIMEOUT).await;
+            if !child.shutdown_after_exit(GRACEFUL_EXIT_TIMEOUT).await {
+                warn!(
+                    profile_dir = %storage.path().display(),
+                    "browser was killed before it finished exiting; recent profile data may not have been saved"
+                );
+            }
+        } else {
+            child.shutdown().await;
+        }
         drop(cdp);
         drop(storage);
     }
+}
+
+/// Checks for the lock a running Chromium keeps in its profile directory (`SingletonLock`
+/// on Unix, `lockfile` on Windows).
+fn profile_locked_by_other_browser(dir: &Path) -> bool {
+    ["SingletonLock", "lockfile"]
+        .iter()
+        .any(|name| dir.join(name).symlink_metadata().is_ok())
 }
 
 async fn read_ws_url_from_stderr(

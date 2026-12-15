@@ -25,6 +25,13 @@ pub enum PoolError {
     PoolClosed,
     #[error("failed to acquire browser capacity: {0}")]
     Capacity(String),
+    #[error(
+        "profile directory `{}` is already in use by another browser; close that session first",
+        .0.display()
+    )]
+    ProfileDirInUse(PathBuf),
+    #[error("profile directory `{}` cannot be used: {reason}", .path.display())]
+    ProfileDirUnusable { path: PathBuf, reason: String },
     #[error("session setup task ended abnormally: {0}")]
     SetupAborted(String),
 }

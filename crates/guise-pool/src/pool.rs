@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -85,8 +85,11 @@ pub struct SessionRequest {
     /// Optional per-session domain blocking / timeout policy.
     pub proxy_policy: Option<ProxyPolicy>,
     /// Optional persistent `--user-data-dir` for long-lived cookie/storage retention.
-    /// When set, the session always runs in a dedicated Chromium process and does NOT delete
-    /// the directory upon session close.
+    ///
+    /// When set, the session gets a Chromium process of its own and runs in that browser's
+    /// default context, so cookies and site storage are written to the directory and are
+    /// there again the next time it is used. The directory is created if missing, is never
+    /// deleted, and can back only one session at a time (`PoolError::ProfileDirInUse`).
     pub profile_dir: Option<PathBuf>,
 }
 
@@ -104,12 +107,53 @@ pub struct PoolStats {
     pub total_sessions_created: u64,
 }
 
+/// Profile directories that currently back a browser, shared with the leases on them.
+type ProfileDirSet = Arc<std::sync::Mutex<HashSet<PathBuf>>>;
+
+/// Exclusive claim on a persistent profile directory. Chromium allows one browser process
+/// per directory, so the claim is held from before the launch until that process is gone.
+struct ProfileDirLease {
+    dirs: ProfileDirSet,
+    path: PathBuf,
+}
+
+impl ProfileDirLease {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ProfileDirLease {
+    fn drop(&mut self) {
+        self.dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.path);
+    }
+}
+
 struct ManagedBrowser {
     id: Uuid,
     platform: Platform,
     dedicated: bool,
+    // Declared before `dir_lease`: if this is ever dropped without `shutdown`, the browser
+    // is killed before its profile directory is offered to someone else.
     instance: BrowserInstance,
+    dir_lease: Option<ProfileDirLease>,
     active_contexts: usize,
+}
+
+impl ManagedBrowser {
+    /// Stops the browser, and only then gives up its profile directory.
+    async fn shutdown(self) {
+        let Self {
+            instance,
+            dir_lease,
+            ..
+        } = self;
+        instance.shutdown().await;
+        drop(dir_lease);
+    }
 }
 
 struct PoolState {
@@ -132,6 +176,7 @@ struct PoolInner {
     changed: Notify,
     waiting_requests: AtomicUsize,
     total_sessions_created: AtomicU64,
+    profile_dirs: ProfileDirSet,
 }
 
 /// A browser worker chosen for a new session, with one context slot already counted on it.
@@ -140,6 +185,7 @@ struct PickedBrowser {
     cdp: StealthCdpClient,
     kind: BrowserKind,
     worker_seed: u32,
+    persistent: bool,
 }
 
 enum Placement {
@@ -199,6 +245,7 @@ impl BrowserPool {
                 changed: Notify::new(),
                 waiting_requests: AtomicUsize::new(0),
                 total_sessions_created: AtomicU64::new(0),
+                profile_dirs: ProfileDirSet::default(),
             }),
         }
     }
@@ -303,6 +350,14 @@ impl BrowserPool {
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<SessionHandle, PoolError> {
+        // Claimed first, before anything is started, so a second session on the same
+        // directory is refused instead of launching a browser that cannot open it.
+        let dir_lease = match &profile_dir {
+            Some(dir) => Some(self.lease_profile_dir(dir)?),
+            None => None,
+        };
+        let persistent = dir_lease.is_some();
+
         let policy =
             proxy_policy.unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
         let need_bridge = upstream_proxy.is_some() || !policy.blocked_domains.is_empty();
@@ -312,37 +367,51 @@ impl BrowserPool {
         } else {
             None
         };
+        let bridge_url = proxy_bridge.as_ref().map(LocalProxyBridge::chromium_proxy_url);
 
         let force_dedicated =
-            self.inner.config.isolation_mode == IsolationMode::Dedicated || profile_dir.is_some();
+            self.inner.config.isolation_mode == IsolationMode::Dedicated || persistent;
+
+        // A persistent session lives in the browser's default context, which takes its
+        // proxy from the command line. Every other session gets a context with its own.
+        let (launch_proxy, context_proxy) = if persistent {
+            (bridge_url, None)
+        } else {
+            (None, bridge_url)
+        };
 
         let picked = self
-            .pick_or_spawn_browser(&profile, force_dedicated, profile_dir, deadline)
+            .pick_or_spawn_browser(&profile, force_dedicated, dir_lease, launch_proxy, deadline)
             .await?;
         let cdp = picked.cdp;
 
-        let context_proxy = proxy_bridge.as_ref().map(LocalProxyBridge::chromium_proxy_url);
+        // Set as soon as an isolated context exists, so a failure later in the setup can
+        // still dispose it.
         let mut created_context: Option<String> = None;
-        let setup_res: Result<TargetSession, PoolError> = async {
-            let ctx_id = cdp
-                .create_browser_context(context_proxy.as_deref())
-                .await?;
-            created_context = Some(ctx_id.clone());
-            let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
-            let target = cdp.attach_flat(&target_id, Some(ctx_id)).await?;
+        let setup_res: Result<(String, TargetSession), PoolError> = async {
+            let (target_id, ctx_id) = if persistent {
+                default_context_page(&cdp).await?
+            } else {
+                let ctx_id = cdp
+                    .create_browser_context(context_proxy.as_deref())
+                    .await?;
+                created_context = Some(ctx_id.clone());
+                let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
+                (target_id, ctx_id)
+            };
+            let target = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
             target.enable_page().await?;
             target
                 .apply_context_override(&to_context_override(&profile))
                 .await?;
-            Ok(target)
+            Ok((ctx_id, target))
         }
         .await;
 
-        let (browser_context_id, target) = match (setup_res, created_context) {
-            (Ok(target), Some(ctx_id)) => (ctx_id, target),
-            (Ok(_), None) => unreachable!("a target is only returned after its context exists"),
-            (Err(err), created) => {
-                if let Some(ctx_id) = created {
+        let (browser_context_id, target) = match setup_res {
+            Ok(done) => done,
+            Err(err) => {
+                if let Some(ctx_id) = created_context {
                     let _ = cdp.dispose_browser_context(&ctx_id).await;
                 }
                 self.release_browser_slot(picked.id).await;
@@ -365,6 +434,7 @@ impl BrowserPool {
                 IsolationMode::Shared
             },
             worker_seed: picked.worker_seed,
+            persistent,
             profile,
             cdp,
             target,
@@ -375,9 +445,32 @@ impl BrowserPool {
         })
     }
 
+    /// Claims `dir` for one browser, creating it if needed.
+    fn lease_profile_dir(&self, dir: &Path) -> Result<ProfileDirLease, PoolError> {
+        let unusable = |err: std::io::Error| PoolError::ProfileDirUnusable {
+            path: dir.to_path_buf(),
+            reason: err.to_string(),
+        };
+        std::fs::create_dir_all(dir).map_err(unusable)?;
+        // Resolved so that two spellings of one directory count as the same directory.
+        let path = dir.canonicalize().map_err(unusable)?;
+        let mut dirs = self
+            .inner
+            .profile_dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !dirs.insert(path.clone()) {
+            return Err(PoolError::ProfileDirInUse(path));
+        }
+        Ok(ProfileDirLease {
+            dirs: Arc::clone(&self.inner.profile_dirs),
+            path,
+        })
+    }
+
     /// Moves dead browsers and idle browsers past `max_browser_age` out of the pool.
     /// The caller shuts the returned instances down after releasing the state lock.
-    fn prune_locked(&self, state: &mut PoolState, stale: &mut Vec<BrowserInstance>) {
+    fn prune_locked(&self, state: &mut PoolState, stale: &mut Vec<ManagedBrowser>) {
         let max_age = self.inner.config.max_browser_age;
         let expired_ids: Vec<Uuid> = state
             .browsers
@@ -390,13 +483,13 @@ impl BrowserPool {
             .collect();
         for id in expired_ids {
             if let Some(removed) = state.browsers.remove(&id) {
-                stale.push(removed.instance);
+                stale.push(removed);
             }
         }
     }
 
     /// Shuts down browsers that were removed from the pool and wakes queued requests.
-    async fn retire(&self, stale: Vec<BrowserInstance>) {
+    async fn retire(&self, stale: Vec<ManagedBrowser>) {
         if stale.is_empty() {
             return;
         }
@@ -414,7 +507,8 @@ impl BrowserPool {
         &self,
         profile: &FingerprintProfile,
         dedicated: bool,
-        persistent_profile_dir: Option<PathBuf>,
+        dir_lease: Option<ProfileDirLease>,
+        launch_proxy: Option<String>,
         deadline: Instant,
     ) -> Result<PickedBrowser, PoolError> {
         loop {
@@ -424,7 +518,7 @@ impl BrowserPool {
             tokio::pin!(changed);
             changed.as_mut().enable();
 
-            let mut stale: Vec<BrowserInstance> = Vec::new();
+            let mut stale: Vec<ManagedBrowser> = Vec::new();
             let placement = {
                 let mut state = self.inner.state.lock().await;
                 if state.closed {
@@ -454,7 +548,8 @@ impl BrowserPool {
             headless: self.inner.config.headless,
             low_memory_mode: self.inner.config.low_memory_mode,
             no_sandbox: self.inner.config.no_sandbox,
-            persistent_profile_dir,
+            persistent_profile_dir: dir_lease.as_ref().map(|lease| lease.path().to_path_buf()),
+            proxy_server: launch_proxy,
             ..Default::default()
         };
         let launch_res = BrowserInstance::launch(profile.clone(), &launch_cfg).await;
@@ -490,6 +585,7 @@ impl BrowserPool {
             cdp: instance.cdp().clone(),
             kind: instance.capabilities().kind,
             worker_seed: instance.base_profile().seed,
+            persistent: instance.is_persistent(),
         };
         state.browsers.insert(
             picked.id,
@@ -498,12 +594,14 @@ impl BrowserPool {
                 platform: profile.platform,
                 dedicated,
                 instance,
+                dir_lease,
                 active_contexts: 1,
             },
         );
         info!(
             browser_id = %picked.id,
             dedicated,
+            persistent = picked.persistent,
             total_browsers = state.browsers.len(),
             "registered browser worker in pool"
         );
@@ -519,7 +617,7 @@ impl BrowserPool {
         state: &mut PoolState,
         profile: &FingerprintProfile,
         dedicated: bool,
-        stale: &mut Vec<BrowserInstance>,
+        stale: &mut Vec<ManagedBrowser>,
     ) -> Placement {
         let config = &self.inner.config;
 
@@ -545,6 +643,7 @@ impl BrowserPool {
                     cdp: worker.instance.cdp().clone(),
                     kind: worker.instance.capabilities().kind,
                     worker_seed: worker.instance.base_profile().seed,
+                    persistent: false,
                 });
             }
 
@@ -563,7 +662,7 @@ impl BrowserPool {
                 .find(|(_, b)| b.active_contexts == 0)
                 .map(|(id, _)| *id);
             match idle_id.and_then(|id| state.browsers.remove(&id)) {
-                Some(removed) => stale.push(removed.instance),
+                Some(removed) => stale.push(removed),
                 None => return Placement::Wait,
             }
         }
@@ -589,7 +688,7 @@ impl BrowserPool {
                 if (dead || (idle && (worker.dedicated || expired)))
                     && let Some(removed) = state.browsers.remove(&browser_id)
                 {
-                    to_shutdown = Some(removed.instance);
+                    to_shutdown = Some(removed);
                 }
             }
         }
@@ -610,11 +709,38 @@ impl BrowserPool {
         };
         self.inner.concurrency_sem.close();
         self.inner.changed.notify_waiters();
-        for worker in drained {
-            info!(browser_id = %worker.id, "shutting down browser worker");
-            worker.instance.shutdown().await;
+        // Side by side: a browser with a persistent profile takes a moment to exit cleanly,
+        // and that should not add up across workers.
+        let stops: Vec<_> = drained
+            .into_iter()
+            .map(|worker| {
+                info!(browser_id = %worker.id, "shutting down browser worker");
+                tokio::spawn(worker.shutdown())
+            })
+            .collect();
+        for stop in stops {
+            let _ = stop.await;
         }
     }
+}
+
+/// Finds the page to drive in the browser's default context, opening one if there is none.
+/// Returns its target id and the id of the default context.
+async fn default_context_page(cdp: &StealthCdpClient) -> Result<(String, String), PoolError> {
+    // A freshly launched browser has not always opened its first tab yet.
+    let mut pages = cdp.page_targets().await?;
+    if pages.is_empty() {
+        let created = cdp.create_target("about:blank", None).await?;
+        pages = cdp.page_targets().await?;
+        pages.retain(|page| page.target_id == created);
+    }
+    let page = pages.into_iter().next().ok_or_else(|| {
+        PoolError::Cdp(guise_cdp::CdpError::UnexpectedResponse(
+            "browser reported no page in its default context".to_string(),
+        ))
+    })?;
+    let context_id = page.browser_context_id.unwrap_or_default();
+    Ok((page.target_id, context_id))
 }
 
 /// Owned handle to a single isolated browser session (`BrowserContext` + page target).
@@ -625,6 +751,8 @@ pub struct SessionHandle {
     browser_kind: BrowserKind,
     isolation_mode: IsolationMode,
     worker_seed: u32,
+    /// Runs in the default context of a browser on a caller-supplied profile directory.
+    persistent: bool,
     profile: FingerprintProfile,
     cdp: StealthCdpClient,
     target: TargetSession,
@@ -667,6 +795,11 @@ impl SessionHandle {
         self.worker_seed
     }
 
+    /// `true` when cookies and site storage of this session are kept in its `profile_dir`.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
     pub fn proxy_bridge(&self) -> Option<&LocalProxyBridge> {
         self.proxy_bridge.as_ref()
     }
@@ -680,15 +813,20 @@ impl SessionHandle {
     /// Explicitly disposes the `BrowserContext`, stops its proxy bridge, and returns capacity to the pool.
     pub async fn close(mut self) {
         self.closed = true;
-        let _ = self.cdp.close_target(self.target.target_id()).await;
-        let _ = self
-            .cdp
-            .dispose_browser_context(&self.browser_context_id)
-            .await;
+        // A persistent session owns neither its page nor its context: both belong to the
+        // browser's own profile and are saved when that browser exits just below. Its
+        // proxy bridge has to stay up until then.
+        if !self.persistent {
+            let _ = self.cdp.close_target(self.target.target_id()).await;
+            let _ = self
+                .cdp
+                .dispose_browser_context(&self.browser_context_id)
+                .await;
+        }
+        self.pool.release_browser_slot(self.browser_id).await;
         if let Some(bridge) = self.proxy_bridge.take() {
             bridge.shutdown().await;
         }
-        self.pool.release_browser_slot(self.browser_id).await;
         drop(self.permit.take());
     }
 }
@@ -705,14 +843,17 @@ impl Drop for SessionHandle {
         let target_id = self.target.target_id().to_string();
         let proxy_bridge = self.proxy_bridge.take();
         let permit = self.permit.take();
+        let persistent = self.persistent;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = cdp.close_target(&target_id).await;
-                let _ = cdp.dispose_browser_context(&ctx_id).await;
+                if !persistent {
+                    let _ = cdp.close_target(&target_id).await;
+                    let _ = cdp.dispose_browser_context(&ctx_id).await;
+                }
+                pool.release_browser_slot(browser_id).await;
                 if let Some(bridge) = proxy_bridge {
                     bridge.shutdown().await;
                 }
-                pool.release_browser_slot(browser_id).await;
                 drop(permit);
             });
         }
@@ -723,6 +864,52 @@ impl Drop for SessionHandle {
 mod tests {
     use super::*;
     use guise_profile::WebGlMode;
+
+    #[test]
+    fn profile_dir_can_back_only_one_browser_at_a_time() {
+        let pool = BrowserPool::new(PoolConfig::default());
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nested").join("profile");
+
+        let lease = pool.lease_profile_dir(&dir).expect("first claim succeeds");
+        assert!(dir.is_dir(), "missing directories are created");
+
+        // The same directory under another spelling is still the same directory.
+        let other_spelling = root.path().join("nested").join(".").join("profile");
+        for taken in [&dir, &other_spelling] {
+            assert!(matches!(
+                pool.lease_profile_dir(taken),
+                Err(PoolError::ProfileDirInUse(_))
+            ));
+        }
+
+        // A different directory is unaffected.
+        let _other = pool
+            .lease_profile_dir(&root.path().join("other"))
+            .expect("another directory is free");
+
+        drop(lease);
+        let _again = pool
+            .lease_profile_dir(&dir)
+            .expect("free again once the claim is dropped");
+        assert!(dir.is_dir(), "releasing a claim never deletes the directory");
+    }
+
+    #[test]
+    fn unusable_profile_dir_is_reported_as_such() {
+        let pool = BrowserPool::new(PoolConfig::default());
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(matches!(
+            pool.lease_profile_dir(&file),
+            Err(PoolError::ProfileDirUnusable { .. })
+        ));
+        // A failed claim must not leave the path reserved.
+        std::fs::remove_file(&file).unwrap();
+        assert!(pool.lease_profile_dir(&file).is_ok());
+    }
 
     #[tokio::test]
     async fn dedicated_mode_caps_contexts_per_browser_to_one() {

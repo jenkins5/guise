@@ -42,13 +42,30 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, and proxy metrics. |
-| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`). |
+| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Persistent profiles](#persistent-profiles)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait for `Page.loadEventFired`. |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | Dispatch `move` (Bezier path), `click`, or `wheel` input events. |
 | `POST /v1/sessions/{id}/keyboard` | Dispatch `type` (with DOM `key`/`code`/`virtualKeyCode`) or named `press`. |
 | `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. |
+
+## Persistent Profiles
+
+Pass `profile_dir` to `POST /v1/sessions` to keep an identity's cookies, `localStorage` and IndexedDB between sessions:
+
+```bash
+curl -X POST http://127.0.0.1:8787/v1/sessions \
+  -H 'content-type: application/json' \
+  -d '{"generate_options": {"seed": 1000}, "profile_dir": "/var/lib/guise/profiles/account-1"}'
+```
+
+- The session gets a browser process of its own (also in `shared` mode) and runs in that browser's default context, so its data is written to the directory. The response and `GET /v1/sessions` report `"persistent": true`.
+- The directory is created if missing and is never deleted. Reuse the same seed with it, so the stored identity keeps the same fingerprint.
+- One session per directory: a second request for a directory that is in use answers `409`, as does a directory that another browser process has open. A path that cannot be created or is not a directory answers `400`.
+- Data is saved when the session is closed (`DELETE`, idle TTL or server shutdown): the browser is asked to exit normally and is given 10 seconds before it is killed. If the browser crashes or is killed, cookies and `localStorage` written in the last moments can be lost.
+- Cookies without an expiry date (session cookies) are not kept, the same as when a regular browser is restarted.
+- A `proxy` or `blocked_domains` setting applies to the whole browser process of that session.
 
 ## Operational Behaviour
 
