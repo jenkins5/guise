@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::devices::{
+    expected_webgl_renderer, plausible_hardware_concurrency, seed_fits_a_real_device,
+};
 use crate::locale::{is_plausible_timezone, is_valid_language_tag, language_tags};
 use crate::model::{
     FingerprintProfile, NoisePolicy, Platform, SpoofFeature, WebGlMode, expected_device_memory_gb,
@@ -120,6 +123,41 @@ pub fn validate_coherence(
         }
     }
 
+    // The browser picks the GPU from the seed as well; the rest of the hardware has to be
+    // something that GPU is found in.
+    if profile.seed != 0 && profile.webgl_mode == WebGlMode::BrowserSeedDerived {
+        let gpu = expected_webgl_renderer(profile.seed, profile.platform).map(short_gpu_name);
+        if let Some(gpu) = gpu
+            && let Some(cores) = plausible_hardware_concurrency(profile.seed, profile.platform)
+            && !cores.contains(&profile.hardware_concurrency)
+        {
+            let cores: Vec<String> = cores.iter().map(u8::to_string).collect();
+            issues.push(CoherenceIssue {
+                code: "hardware_concurrency_gpu_mismatch",
+                severity: CoherenceSeverity::Warning,
+                message: format!(
+                    "profile specifies hardware_concurrency={}, but fingerprint-chromium 148 will report the GPU `{gpu}` for seed={}, and machines with it have {} logical cores",
+                    profile.hardware_concurrency,
+                    profile.seed,
+                    cores.join(" or ")
+                ),
+            });
+        }
+        if let Some(gpu) = gpu
+            && !seed_fits_a_real_device(profile.seed, profile.platform)
+        {
+            issues.push(CoherenceIssue {
+                code: "seed_gpu_memory_mismatch",
+                severity: CoherenceSeverity::Warning,
+                message: format!(
+                    "for seed={} fingerprint-chromium 148 will report the GPU `{gpu}` together with {} GB of memory, which no real machine has; another seed avoids this",
+                    profile.seed,
+                    expected_device_memory_gb(profile.seed)
+                ),
+            });
+        }
+    }
+
     // 4. Screen bounds & scale factor sanity.
     if profile.screen.avail_width > profile.screen.width
         || profile.screen.avail_height > profile.screen.height
@@ -198,10 +236,89 @@ pub fn validate_coherence(
     issues
 }
 
+/// The model name inside a WebGL renderer string, e.g. `Apple M4` or
+/// `Intel(R) Iris(R) Xe Graphics (0x00009A49)`.
+fn short_gpu_name(renderer: &str) -> &str {
+    let name = renderer
+        .strip_prefix("ANGLE (")
+        .and_then(|rest| rest.split_once(", "))
+        .map_or(renderer, |(_, name)| name);
+    let name = name.strip_prefix("ANGLE Metal Renderer: ").unwrap_or(name);
+    let end = name
+        .find(" Direct3D11")
+        .or_else(|| name.find(", "))
+        .unwrap_or(name.len());
+    &name[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presets::{GenerateOptions, ProfileGenerator};
+
+    #[test]
+    fn warns_when_the_hardware_cannot_have_the_gpu_the_seed_selects() {
+        let issue = |p: &FingerprintProfile, code: &str| {
+            validate_coherence(p, Platform::MacOs)
+                .into_iter()
+                .find(|i| i.code == code)
+        };
+        let generate = |seed: u32, platform: Platform| {
+            ProfileGenerator::generate(GenerateOptions {
+                seed: Some(seed),
+                platform: Some(platform),
+                ..Default::default()
+            })
+        };
+
+        // Seed 2 on macOS is an Apple M4, which has 8 or 10 cores.
+        let mut p = generate(2, Platform::MacOs);
+        assert!(validate_coherence(&p, Platform::MacOs).is_empty());
+        p.hardware_concurrency = 12;
+        let found = issue(&p, "hardware_concurrency_gpu_mismatch").expect("warning");
+        assert_eq!(found.severity, CoherenceSeverity::Warning);
+        assert!(found.message.contains("`Apple M4`"), "{}", found.message);
+        assert!(
+            found.message.contains("8 or 10 logical cores"),
+            "{}",
+            found.message
+        );
+
+        // Seed 8 on Windows is Meteor Lake's Arc graphics: 18 or 22 threads.
+        let mut p = generate(8, Platform::Windows);
+        p.hardware_concurrency = 8;
+        let found = issue(&p, "hardware_concurrency_gpu_mismatch").expect("warning");
+        assert!(
+            found
+                .message
+                .contains("`Intel(R) Arc(TM) Graphics (0x00007D55)`"),
+            "{}",
+            found.message
+        );
+
+        // With the GPU left to the host, the seed says nothing about the hardware.
+        let mut p = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(8),
+            platform: Some(Platform::Windows),
+            noise_policy: Some(NoisePolicy::DeterministicSeeded {
+                disabled: vec![SpoofFeature::Gpu],
+            }),
+            ..Default::default()
+        });
+        p.hardware_concurrency = 2;
+        assert!(issue(&p, "hardware_concurrency_gpu_mismatch").is_none());
+
+        // Seed 6 on macOS is an M4 (6 % 2 == 0) with 8 GB (6 % 3 == 0); the M4 starts at 16.
+        let p = generate(6, Platform::MacOs);
+        let found = issue(&p, "seed_gpu_memory_mismatch").expect("warning");
+        assert_eq!(found.severity, CoherenceSeverity::Warning);
+        assert!(
+            found.message.contains("`Apple M4` together with 8 GB"),
+            "{}",
+            found.message
+        );
+        assert!(issue(&generate(6, Platform::Windows), "seed_gpu_memory_mismatch").is_none());
+    }
 
     #[test]
     fn rejects_linux_browser_seed_derived_webgl() {

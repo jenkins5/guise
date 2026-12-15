@@ -133,13 +133,19 @@ impl ScreenProfile {
             Platform::Windows => (0, reserved),
             Platform::Linux => (reserved, 0),
             Platform::MacOs => {
-                // Notched displays have a taller menu bar.
-                let menu_bar = if self.height > 900 { 38 } else { 25 };
-                let top = reserved.min(menu_bar);
+                let top = reserved.min(macos_menu_bar_height(self.width, self.height));
                 (top, reserved - top)
             }
         }
     }
+}
+
+/// Height in CSS pixels of the macOS menu bar on a display of this size. Displays with a
+/// camera notch have a taller one; they are the only ones with an aspect ratio near
+/// 1.54:1 (1512x982, 1470x956, 1710x1112, 1728x1117), between 16:10 and 3:2.
+pub(crate) fn macos_menu_bar_height(width: u32, height: u32) -> u32 {
+    let notched = height > 0 && (1530..=1550).contains(&(width * 1000 / height));
+    if notched { 38 } else { 25 }
 }
 
 /// Honest representation of how WebGL vendor/renderer/parameters are determined.

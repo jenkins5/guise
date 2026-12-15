@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::devices::{SplitMix64, pick_device, seed_fits_a_real_device};
 use crate::locale::{
     accept_language_header, default_language_tags, is_valid_language_tag, language_tags,
 };
@@ -12,29 +13,6 @@ use crate::model::{
 /// Default Chromium version aligned with the bundled `fingerprint-chromium` tag.
 pub const DEFAULT_CHROMIUM_MAJOR: u16 = 148;
 pub const DEFAULT_CHROMIUM_FULL_VERSION: &str = "148.0.7778.215";
-
-/// Deterministic SplitMix64 PRNG so a seed produces identical profiles across OS/arch.
-#[derive(Debug, Clone)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        let idx = (self.next_u64() as usize) % items.len();
-        &items[idx]
-    }
-}
 
 /// Options controlling fingerprint profile synthesis.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,127 +37,18 @@ pub struct GenerateOptions {
     pub chromium_version: Option<String>,
 }
 
-struct DevicePreset {
-    platform_version: &'static str,
-    width: u32,
-    height: u32,
-    taskbar_h: u32,
-    scale: f64,
-    cores: u8,
-}
-
-// Sizes are CSS pixels, as `screen.width` reports them: a 1920x1080 panel at 125% scaling
-// is 1536x864. The Windows 11 taskbar is 48 px tall, the Windows 10 one 40 px.
-const WINDOWS_PRESETS: &[DevicePreset] = &[
-    DevicePreset {
-        platform_version: "15.0.0",
-        width: 1920,
-        height: 1080,
-        taskbar_h: 48,
-        scale: 1.0,
-        cores: 8,
-    },
-    DevicePreset {
-        platform_version: "15.0.0",
-        width: 2048,
-        height: 1152,
-        taskbar_h: 48,
-        scale: 1.25,
-        cores: 16,
-    },
-    DevicePreset {
-        platform_version: "10.0.0",
-        width: 1920,
-        height: 1080,
-        taskbar_h: 40,
-        scale: 1.0,
-        cores: 8,
-    },
-    DevicePreset {
-        platform_version: "15.0.0",
-        width: 1536,
-        height: 864,
-        taskbar_h: 48,
-        scale: 1.25,
-        cores: 12,
-    },
-];
-
-const MACOS_PRESETS: &[DevicePreset] = &[
-    DevicePreset {
-        platform_version: "15.2.0",
-        width: 1440,
-        height: 900,
-        taskbar_h: 65,
-        scale: 2.0,
-        cores: 8,
-    },
-    DevicePreset {
-        platform_version: "15.3.0",
-        width: 1512,
-        height: 982,
-        taskbar_h: 68,
-        scale: 2.0,
-        cores: 10,
-    },
-    DevicePreset {
-        platform_version: "14.7.0",
-        width: 1728,
-        height: 1117,
-        taskbar_h: 68,
-        scale: 2.0,
-        cores: 12,
-    },
-];
-
-const LINUX_PRESETS: &[DevicePreset] = &[
-    DevicePreset {
-        platform_version: "6.8.0",
-        width: 1920,
-        height: 1080,
-        taskbar_h: 32,
-        scale: 1.0,
-        cores: 8,
-    },
-    DevicePreset {
-        platform_version: "6.11.0",
-        width: 2560,
-        height: 1440,
-        taskbar_h: 32,
-        scale: 1.0,
-        cores: 16,
-    },
-    DevicePreset {
-        platform_version: "6.8.0",
-        width: 1920,
-        height: 1080,
-        taskbar_h: 32,
-        scale: 1.0,
-        cores: 12,
-    },
-];
-
 /// Synthesizes internally consistent Chromium device identities.
 pub struct ProfileGenerator;
 
 impl ProfileGenerator {
     pub fn generate(opts: GenerateOptions) -> FingerprintProfile {
         let id = Uuid::new_v4();
-        let seed = opts.seed.unwrap_or_else(|| {
-            let bytes = id.as_bytes();
-            let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if raw == 0 { 1 } else { raw }
-        });
-
-        let mut rng = SplitMix64::new(seed as u64);
         let platform = opts.platform.unwrap_or_else(Platform::current_host);
         let brand = opts.brand.unwrap_or(BrowserBrand::Chrome);
+        let seed = opts.seed.unwrap_or_else(|| random_seed(&id, platform));
 
-        let preset = match platform {
-            Platform::Windows => rng.pick(WINDOWS_PRESETS),
-            Platform::MacOs => rng.pick(MACOS_PRESETS),
-            Platform::Linux => rng.pick(LINUX_PRESETS),
-        };
+        let mut rng = SplitMix64::new(seed as u64);
+        let device = pick_device(platform, seed, &mut rng);
 
         let (chromium_major, chromium_full_version) = opts
             .chromium_version
@@ -233,19 +102,19 @@ impl ProfileGenerator {
             id,
             seed,
             platform,
-            platform_version: preset.platform_version.to_string(),
+            platform_version: device.platform_version,
             brand,
             chromium_major,
             chromium_full_version,
             user_agent,
-            hardware_concurrency: preset.cores,
+            hardware_concurrency: device.cores,
             device_memory_gb: expected_device_memory_gb(seed),
             screen: ScreenProfile {
-                width: preset.width,
-                height: preset.height,
-                avail_width: preset.width,
-                avail_height: preset.height.saturating_sub(preset.taskbar_h),
-                device_scale_factor: preset.scale,
+                width: device.display.width,
+                height: device.display.height,
+                avail_width: device.display.width,
+                avail_height: device.display.height.saturating_sub(device.reserved_height),
+                device_scale_factor: device.display.scale,
                 color_depth: 24,
             },
             webgl_mode,
@@ -259,6 +128,22 @@ impl ProfileGenerator {
             webrtc_public_ip: None,
         }
     }
+}
+
+/// Draws a seed for a profile that was not given one. The browser derives both the GPU and
+/// the amount of memory it reports from the seed, and some seeds pair them in a way no real
+/// machine does; those are passed over.
+fn random_seed(id: &Uuid, platform: Platform) -> u32 {
+    let (high, low) = id.as_u64_pair();
+    let mut rng = SplitMix64::new(high ^ low);
+    let mut seed = 1;
+    for _ in 0..64 {
+        seed = (rng.next_u64() >> 32) as u32;
+        if seed != 0 && seed_fits_a_real_device(seed, platform) {
+            break;
+        }
+    }
+    seed.max(1)
 }
 
 /// Reads a full Chromium version such as `148.0.7778.215` into (major, full version).
@@ -328,22 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_presets_use_css_pixel_sizes_that_exist() {
-        for preset in WINDOWS_PRESETS {
-            // The physical panel behind each preset is a standard one.
-            let physical = (
-                (preset.width as f64 * preset.scale).round() as u32,
-                (preset.height as f64 * preset.scale).round() as u32,
-            );
-            assert!(
-                [(1920, 1080), (2560, 1440)].contains(&physical),
-                "{}x{} @{} is a {physical:?} panel",
-                preset.width, preset.height, preset.scale
-            );
-        }
-    }
-
-    #[test]
     fn accept_language_is_stored_as_the_header_the_browser_sends() {
         let generate = |locale: &str, accept_language: Option<&str>| {
             ProfileGenerator::generate(GenerateOptions {
@@ -397,21 +266,130 @@ mod tests {
     }
 
     #[test]
-    fn generated_presets_have_no_coherence_errors() {
+    fn generated_profiles_are_coherent() {
         for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
-            for seed in 1..=8 {
+            for seed in 1..=3000 {
                 let p = ProfileGenerator::generate(GenerateOptions {
                     seed: Some(seed),
                     platform: Some(platform),
                     ..Default::default()
                 });
+                // Run where the profile can run: Linux profiles need a Linux host.
                 let issues = validate_coherence(&p, platform);
                 let errors: Vec<_> = issues
                     .iter()
                     .filter(|i| i.severity == CoherenceSeverity::Error)
                     .collect();
-                assert!(errors.is_empty(), "platform={platform:?}, errors={errors:?}");
+                assert!(errors.is_empty(), "{platform:?} seed {seed}: {errors:?}");
+                // The one thing generation cannot make right is a seed whose GPU and
+                // memory, both fixed by the browser, belong to no real machine.
+                let codes: Vec<_> = issues.iter().map(|i| i.code).collect();
+                if seed_fits_a_real_device(seed, platform) {
+                    assert!(codes.is_empty(), "{platform:?} seed {seed}: {issues:?}");
+                } else {
+                    assert_eq!(
+                        codes,
+                        ["seed_gpu_memory_mismatch"],
+                        "{platform:?} seed {seed}"
+                    );
+                }
+
+                assert!(
+                    p.screen.avail_height < p.screen.height,
+                    "{platform:?} seed {seed}"
+                );
+                assert!(
+                    p.screen.avail_height >= 600,
+                    "{platform:?} seed {seed}: {:?}",
+                    p.screen
+                );
             }
+        }
+    }
+
+    #[test]
+    fn a_seed_always_gives_the_same_device() {
+        for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            for seed in [1, 2, 3, 77, 424_242, u32::MAX] {
+                let generate = || {
+                    let mut p = ProfileGenerator::generate(GenerateOptions {
+                        seed: Some(seed),
+                        platform: Some(platform),
+                        ..Default::default()
+                    });
+                    p.id = Uuid::nil();
+                    p
+                };
+                assert_eq!(
+                    serde_json::to_value(generate()).unwrap(),
+                    serde_json::to_value(generate()).unwrap(),
+                    "{platform:?} seed {seed}"
+                );
+            }
+        }
+    }
+
+    /// Fails when the device tables or the order of the draws change. Do that knowingly:
+    /// every identity that is kept by its seed alone then turns into another machine.
+    #[test]
+    fn the_device_behind_a_seed_is_pinned() {
+        let device = |platform: Platform| {
+            let p = ProfileGenerator::generate(GenerateOptions {
+                seed: Some(1000),
+                platform: Some(platform),
+                ..Default::default()
+            });
+            (
+                p.platform_version,
+                p.hardware_concurrency,
+                p.device_memory_gb,
+                (p.screen.width, p.screen.height, p.screen.avail_height),
+                p.screen.device_scale_factor,
+            )
+        };
+        // Raptor Lake HX graphics: a gaming laptop on a 2560x1440 panel at 125%.
+        assert_eq!(
+            device(Platform::Windows),
+            ("15.0.0".to_string(), 16, 16, (2048, 1152, 1104), 1.25)
+        );
+        // Apple M4 with 16 GB: a Mac mini on a 1920x1080 monitor, menu bar 25 + Dock 57.
+        assert_eq!(
+            device(Platform::MacOs),
+            ("15.7.1".to_string(), 10, 16, (1920, 1080, 998), 1.0)
+        );
+        assert_eq!(
+            device(Platform::Linux),
+            ("5.15.0".to_string(), 12, 16, (1920, 1080, 1048), 1.0)
+        );
+    }
+
+    #[test]
+    fn seeds_drawn_at_random_fit_a_real_device() {
+        for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            let mut seeds = std::collections::BTreeSet::new();
+            for _ in 0..600 {
+                let p = ProfileGenerator::generate(GenerateOptions {
+                    platform: Some(platform),
+                    ..Default::default()
+                });
+                assert_ne!(p.seed, 0);
+                assert!(
+                    seed_fits_a_real_device(p.seed, platform),
+                    "{platform:?} seed {}",
+                    p.seed
+                );
+                assert!(
+                    validate_coherence(&p, platform).is_empty(),
+                    "{platform:?} seed {}",
+                    p.seed
+                );
+                seeds.insert(p.seed);
+            }
+            assert!(
+                seeds.len() > 590,
+                "{platform:?}: only {} distinct seeds",
+                seeds.len()
+            );
         }
     }
 }

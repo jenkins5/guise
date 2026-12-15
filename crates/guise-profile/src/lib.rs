@@ -2,12 +2,16 @@
 //! cross-dimension coherence checking, and Chromium launch/context flag generation.
 
 pub mod coherence;
+mod devices;
 pub mod launch_args;
 pub mod locale;
 pub mod model;
 pub mod presets;
 
 pub use coherence::{CoherenceIssue, CoherenceSeverity, validate_coherence};
+pub use devices::{
+    expected_webgl_renderer, plausible_hardware_concurrency, seed_fits_a_real_device,
+};
 pub use launch_args::{
     BrandVersion, ContextOverride, LaunchArgOptions, UserAgentMetadata, screen_info_switch,
     to_chromium_args, to_context_override, user_agent_metadata,

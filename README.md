@@ -8,7 +8,7 @@ A cross-platform, low-memory, high-concurrency stealth Chromium runtime written 
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `crates/guise-profile` | Deterministic device profile synthesis aligned with `fingerprint-chromium` 148 (`deviceMemory` `{8, 16, 32}`, WebGL seed mode, coherence checks, effective Chromium CLI flags). |
+| `crates/guise-profile` | Deterministic device profile synthesis aligned with `fingerprint-chromium` 148 (a device catalogue built around the GPU and `deviceMemory` the browser derives from the seed, coherence checks, effective Chromium CLI flags). |
 | `crates/guise-proxy` | Embedded async local HTTP/CONNECT proxy bridge supporting authenticated HTTP and SOCKS5 (`ATYP=0x03` remote DNS) upstreams, domain blocking, traffic counters, and explained failures. |
 | `crates/guise-cdp` | Multiplexed stealth CDP client over a single WebSocket (`flatten: true`), blocking `Runtime.enable` at the transport boundary, evaluating scripts in isolated worlds, and dispatching realistic mouse/keyboard input. |
 | `crates/guise-pool` | Cross-platform Chromium process pool with binary capability probing, `Dedicated` vs `Shared` isolation modes, ephemeral or persistent `profile_dir`, zero-race `--remote-debugging-port=0` stderr discovery, and OS process-tree cleanup. |
@@ -71,6 +71,22 @@ Limits that apply to both modes:
 - **On a macOS host the browser's own UI language follows the system**, so workers and popups report the system locale through `Intl` even though the page itself is overridden.
 - **The claimed version follows the browser.** Generated profiles take their Chromium version from the binary being launched (`generate_options.chromium_version` overrides it); a profile claiming another major version only gets a warning in the log.
 - **All spoofing features are on by default**, also for profiles that claim the host's own OS. Turning canvas or audio noise off (`noise_policy`) makes every such session on one machine report the same canvas and audio fingerprint.
+
+## Generated Devices
+
+A profile generated from a seed describes one plausible machine. `fingerprint-chromium` derives two of its properties from the seed on its own, and nothing on the command line changes them: the GPU that WebGL reports (one of thirteen Windows laptop GPUs, `seed % 13`, or the Apple M4 and M2, `seed % 2`) and `navigator.deviceMemory` (8, 16 or 32 GB, `seed % 3`). guise chooses the rest to fit that GPU:
+
+- **Windows**: the logical core count of the CPUs the GPU is built into or sold with (8 for Tiger Lake's Iris Xe, 18 or 22 for Meteor Lake's Arc graphics), Windows 10 or 11 as the age of the hardware allows, and one of 15 displays, from 1366x768 to a 4K monitor at 150% scaling.
+- **macOS**: a Mac that was sold with the plain M2 or M4 (MacBook Air 13" and 15", MacBook Pro 13" and 14", iMac 24", Mac mini on a desk monitor), with its core count, its display at the default or a scaled resolution, a macOS release it can run, and a Dock size.
+- **Linux**: the browser reports the host's GPU, so core count, display and kernel are drawn independently of it.
+
+Common configurations are drawn more often than rare ones. Counting display, core count and OS release, 100000 seeds give 185 different Windows machines, 270 Macs and 343 Linux machines.
+
+- **A seed keeps its device only within one guise version.** The same seed and platform always produce the same profile, but the tables change between versions (OS releases age fastest). To keep an identity, store the `profile` object that `POST /v1/sessions` returned and send it back as `profile` instead of `generate_options`.
+- **On macOS a third of all seeds are best avoided**: the browser pairs the chip with an amount of memory it was never sold with (an M4 with 8 GB, an M2 with 32 GB). Seeds that guise draws itself skip them; a seed you pass is used as given, and `POST /v1/profiles/generate` and the server log report it as `seed_gpu_memory_mismatch`.
+- A profile of your own whose `hardware_concurrency` does not occur with the seed's GPU gets a `hardware_concurrency_gpu_mismatch` warning the same way.
+- In `shared` mode the GPU, memory and OS release that a page sees are those of the worker's first profile, so they need not fit the session's own core count and display.
+- The Windows display list leaves out settings whose size in CSS pixels is not a whole number, such as a 2560x1600 panel at 150%.
 
 ## Navigation
 
@@ -153,7 +169,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions \
 - `profile_dir` is a name or relative path (`team-a/account-1`) under `--profile-root`. An absolute path, `..`, or a symbolic link that leads out of the root answers `400`, and so does any `profile_dir` when the server has no `--profile-root`. Clients therefore cannot open other directories of the host as a browser profile, your own Chrome profile for one.
 
 - The session gets a browser process of its own (also in `shared` mode) and runs in that browser's default context, so its data is written to the directory. The response and `GET /v1/sessions` report `"persistent": true`.
-- The directory is created if missing and is never deleted. Reuse the same seed with it, so the stored identity keeps the same fingerprint.
+- The directory is created if missing and is never deleted. Use it with the same identity every time, so that the stored cookies keep meeting the same fingerprint: send back the `profile` the first session returned (see [Generated Devices](#generated-devices)), or at least the same seed.
 - One session per directory: a second request for a directory that is in use answers `409`, as does a directory that another browser process has open. A path that cannot be created or is not a directory answers `400`.
 - Data is saved when the session is closed (`DELETE`, idle TTL or server shutdown): the browser is asked to exit normally and is given 10 seconds before it is killed. If the browser crashes or is killed, cookies and `localStorage` written in the last moments can be lost.
 - Cookies without an expiry date (session cookies) are not kept, the same as when a regular browser is restarted.
