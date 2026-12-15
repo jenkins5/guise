@@ -178,7 +178,7 @@ impl CdpTransport {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
-        if FORBIDDEN_METHODS.iter().any(|&m| m == method) {
+        if FORBIDDEN_METHODS.contains(&method) {
             return Err(CdpError::ForbiddenStealthMethod(method.to_string()));
         }
 

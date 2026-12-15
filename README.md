@@ -225,6 +225,20 @@ What this does not cover: each browser's DevTools port and each session's proxy 
 - **Browser inspection**: telling `fingerprint-chromium` from stock Chromium means reading the whole binary, so the result is kept and reused for every later launch. A browser that is updated or replaced while the server runs (its size or modification time changes) is inspected again at the next launch.
 - **Large CDP messages**: responses up to 256 MiB are accepted (for example big `eval` results). Chromium does not deliver anything larger; such a call times out with `502` and the session stays usable.
 
+## Development
+
+```bash
+cargo test --workspace                     # unit tests, and the CLI and API tests that need no browser
+cargo clippy --workspace --all-targets
+cargo fmt --all --check
+
+# End-to-end tests that drive a real browser through the HTTP API
+GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
+  cargo test -p guise-cli --test browser -- --ignored
+```
+
+The end-to-end tests are ignored by default because they need a Chromium on the machine. Without `GUISE_BROWSER_PATH` they use the first installed Chrome or Chromium; what only the patched browser can do (the claimed platform, GPU and memory) is then not checked. Each test starts a `guise serve` of its own on a free loopback port, with local stand-ins for the web site and the proxy, and stops it when it ends.
+
 ## License
 
 SPDX-License-Identifier: BSD-3-Clause. See [LICENSE](LICENSE).

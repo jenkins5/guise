@@ -343,6 +343,9 @@ pub async fn run_server(
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("failed to bind {bind}: {e}"))?;
+    // The address actually bound: with port 0 the system picked one, and this line is
+    // the only place to learn which.
+    let bind = listener.local_addr().unwrap_or(bind);
     info!(
         %bind,
         idle_ttl_secs = session_idle_ttl.as_secs(),

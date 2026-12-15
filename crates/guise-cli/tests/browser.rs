@@ -1,0 +1,501 @@
+//! End-to-end tests that drive a real browser through the HTTP API.
+//!
+//! They are ignored by default, because they need a Chromium on the machine:
+//!
+//! ```text
+//! GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
+//!   cargo test -p guise-cli --test browser -- --ignored
+//! ```
+//!
+//! Without `GUISE_BROWSER_PATH` the first installed Chrome or Chromium is used. What only
+//! the patched browser can do (the claimed platform, GPU and memory) is checked only when
+//! the server reports that it is running one.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{FakeProxy, Origin, Server, dead_end, eventually, png_size};
+use serde_json::{Value, json};
+
+fn windows(seed: u32) -> Value {
+    json!({ "generate_options": { "seed": seed, "platform": "windows" } })
+}
+
+fn patched(created: &Value) -> bool {
+    created["browser_kind"] == "fingerprint_chromium"
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_session_navigates_evaluates_captures_and_closes() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+
+    let (id, created) = server.open(windows(1));
+    assert_eq!(created["isolation_mode"], "dedicated");
+    assert_eq!(created["persistent"], false);
+    assert_eq!(created["profile"]["seed"], 1);
+
+    let listed = server.request("GET", "/v1/sessions", None).json();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed[0]["session_id"], id.as_str());
+    assert_eq!(server.profile_dirs().len(), 1);
+
+    let navigated = server.navigate(&id, &origin.url("/hello"));
+    assert_eq!(navigated.status, 200, "{}", navigated.text());
+    assert_eq!(navigated.json()["outcome"], "document");
+    assert_eq!(server.eval(&id, "document.title"), "/hello");
+    // A promise is awaited, and structured values come back as JSON.
+    assert_eq!(
+        server.eval(
+            &id,
+            "new Promise(done => setTimeout(() => done({ n: 6 * 7 }), 20))"
+        ),
+        json!({ "n": 42 })
+    );
+
+    let shot = server.request("GET", &format!("/v1/sessions/{id}/screenshot"), None);
+    assert_eq!(shot.status, 200);
+    assert_eq!(
+        shot.headers.get("content-type").map(String::as_str),
+        Some("image/png")
+    );
+    let (width, height) = png_size(&shot.body).expect("a PNG image");
+    let scale = created["profile"]["screen"]["device_scale_factor"]
+        .as_f64()
+        .unwrap();
+    let inner = server.eval(&id, "[innerWidth, innerHeight]");
+    let expected = |css: &Value| css.as_f64().unwrap() * scale;
+    assert!(
+        (f64::from(width) - expected(&inner[0])).abs() <= 1.0,
+        "{width} for {inner}"
+    );
+    assert!(
+        (f64::from(height) - expected(&inner[1])).abs() <= 1.0,
+        "{height} for {inner}"
+    );
+
+    assert_eq!(server.close(&id).status, 204);
+    assert_eq!(
+        server.request("GET", "/v1/sessions", None).json(),
+        json!([])
+    );
+    assert_eq!(server.navigate(&id, &origin.url("/hello")).status, 404);
+    assert_eq!(server.close(&id).status, 404);
+    // The browser is gone, and so is the profile directory it ran in.
+    assert!(
+        eventually(Duration::from_secs(10), || server.profile_dirs().is_empty()),
+        "{:?}",
+        server.profile_dirs()
+    );
+    let health = server.request("GET", "/health", None).json();
+    assert_eq!(health["pool"]["active_browsers"], 0);
+}
+
+/// What a page, and a worker it starts, can read about the machine.
+const IDENTITY: &str = r#"(async () => {
+  const worker = await new Promise(done => {
+    const source = 'postMessage({ua: navigator.userAgent, cores: navigator.hardwareConcurrency, languages: navigator.languages})';
+    const w = new Worker(URL.createObjectURL(new Blob([source])));
+    w.onmessage = e => done(e.data);
+    w.onerror = () => done(null);
+  });
+  const gl = document.createElement('canvas').getContext('webgl');
+  const info = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  return {
+    ua: navigator.userAgent, platform: navigator.platform, languages: navigator.languages,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    cores: navigator.hardwareConcurrency, memory: navigator.deviceMemory,
+    screen: [screen.width, screen.height, screen.availWidth, screen.availHeight],
+    dpr: devicePixelRatio, focused: document.hasFocus(), webdriver: navigator.webdriver,
+    window: [innerWidth, innerHeight, outerWidth, outerHeight],
+    renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null,
+    worker,
+  };
+})()"#;
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_dedicated_page_reports_what_its_profile_says() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, created) = server.open(json!({
+        "generate_options": {
+            "seed": 2, "platform": "windows", "locale": "de-DE", "timezone": "Europe/Berlin"
+        }
+    }));
+    let profile = &created["profile"];
+    assert_eq!(server.navigate(&id, &origin.url("/identity")).status, 200);
+    let seen = server.eval(&id, IDENTITY);
+
+    assert_eq!(seen["ua"], profile["user_agent"]);
+    assert_eq!(seen["languages"][0], "de-DE");
+    assert_eq!(seen["timezone"], "Europe/Berlin");
+    assert_eq!(seen["cores"], profile["hardware_concurrency"]);
+    let screen = &profile["screen"];
+    assert_eq!(
+        seen["screen"],
+        json!([
+            screen["width"],
+            screen["height"],
+            screen["avail_width"],
+            screen["avail_height"]
+        ])
+    );
+    assert_eq!(seen["dpr"].as_f64(), screen["device_scale_factor"].as_f64());
+    assert_eq!(seen["focused"], true);
+    assert_eq!(seen["webdriver"], false);
+    // A window with browser chrome, inside the usable part of the screen.
+    let window: Vec<f64> = seen["window"]
+        .as_array()
+        .expect("window sizes")
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    assert!(window[1] < window[3], "no browser chrome: {window:?}");
+    assert!(
+        window[2] <= screen["avail_width"].as_f64().unwrap(),
+        "{window:?}"
+    );
+    assert!(
+        window[3] <= screen["avail_height"].as_f64().unwrap(),
+        "{window:?}"
+    );
+
+    // The server saw the same identity in the request headers.
+    let headers = origin.headers_of("/identity").expect("the page request");
+    assert_eq!(
+        headers.get("user-agent").map(String::as_str),
+        profile["user_agent"].as_str()
+    );
+    assert_eq!(
+        headers.get("accept-language").map(String::as_str),
+        profile["locale_tz"]["accept_language"].as_str()
+    );
+
+    if patched(&created) {
+        assert_eq!(seen["platform"], "Win32");
+        assert_eq!(seen["memory"], profile["device_memory_gb"]);
+        // Seed 2 selects the third entry of the browser's Windows GPU table.
+        let renderer = seen["renderer"].as_str().unwrap_or_default();
+        assert!(renderer.contains("RTX 3060 Laptop GPU"), "{renderer}");
+        assert_eq!(
+            headers.get("sec-ch-ua-platform").map(String::as_str),
+            Some("\"Windows\"")
+        );
+        // Workers are not reached by per-page overrides; the command line covers them.
+        assert_eq!(seen["worker"]["ua"], profile["user_agent"]);
+        assert_eq!(seen["worker"]["cores"], profile["hardware_concurrency"]);
+        assert_eq!(seen["worker"]["languages"], seen["languages"]);
+    }
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn shared_sessions_keep_their_own_storage_and_display() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+
+    // One generated profile, stored and sent back three times with a display of its own.
+    let (first, created) = server.open(windows(1));
+    assert_eq!(server.close(&first).status, 204);
+    let with_display = |width: u32, height: u32, scale: f64| {
+        let mut profile = created["profile"].clone();
+        profile["screen"] = json!({
+            "width": width, "height": height, "avail_width": width, "avail_height": height - 48,
+            "device_scale_factor": scale, "color_depth": 24
+        });
+        profile
+    };
+    let displays = [
+        (1536, 864, 1.25),
+        (1920, 1080, 1.0),
+        (1280, 720, 1.5),
+        (1440, 900, 2.0),
+    ];
+    let sessions: Vec<(String, Value)> = displays
+        .iter()
+        .map(|&(width, height, scale)| {
+            server.open(json!({ "profile": with_display(width, height, scale) }))
+        })
+        .collect();
+    let browsers: Vec<&Value> = sessions
+        .iter()
+        .map(|(_, made)| &made["browser_id"])
+        .collect();
+    assert!(browsers.iter().all(|id| *id == browsers[0]), "{browsers:?}");
+    assert_eq!(
+        server.request("GET", "/health", None).json()["pool"]["active_browsers"],
+        1
+    );
+
+    for ((id, made), &(width, height, scale)) in sessions.iter().zip(&displays) {
+        assert_eq!(made["isolation_mode"], "shared");
+        assert_eq!(server.navigate(id, &origin.url("/shared")).status, 200);
+        let seen = server.eval(
+            id,
+            "({ dpr: devicePixelRatio, screen: [screen.width, screen.height], \
+             focused: document.hasFocus(), ua: navigator.userAgent })",
+        );
+        // Exactly the scale, not a value that went through a single-precision division.
+        assert_eq!(seen["dpr"].as_f64(), Some(scale), "{width}x{height}");
+        assert_eq!(seen["screen"], json!([width, height]));
+        assert_eq!(seen["focused"], true);
+        assert_eq!(seen["ua"], made["profile"]["user_agent"]);
+    }
+
+    // Cookies and storage written in one session are not there in the next.
+    let (writer, reader) = (&sessions[0].0, &sessions[1].0);
+    server.eval(
+        writer,
+        "(localStorage.setItem('k', 'secret'), document.cookie = 'c=secret; path=/', 1)",
+    );
+    let read = "[localStorage.getItem('k'), document.cookie]";
+    assert_eq!(server.eval(writer, read), json!(["secret", "c=secret"]));
+    assert_eq!(server.eval(reader, read), json!([null, ""]));
+
+    for (id, _) in &sessions {
+        assert_eq!(server.close(id).status, 204);
+    }
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn navigation_reports_how_it_ended() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+
+    // An error page is still a document.
+    let missing = server.navigate(&id, &origin.url("/missing"));
+    assert_eq!(missing.status, 200, "{}", missing.text());
+    assert_eq!(server.eval(&id, "document.title"), "/missing");
+
+    assert_eq!(server.navigate(&id, &origin.url("/page")).status, 200);
+    let fragment = server.navigate(&id, &origin.url("/page#part"));
+    assert_eq!(fragment.status, 200);
+    assert_eq!(fragment.json()["outcome"], "same_document");
+
+    let started = Instant::now();
+    let slow = server.navigate_with(
+        &id,
+        json!({ "url": origin.url("/slow?ms=8000"), "timeout_ms": 500 }),
+    );
+    assert_eq!(slow.status, 504, "{}", slow.text());
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    // The navigation was cancelled: the session is still on its page and takes the next.
+    assert_eq!(
+        server.eval(&id, "location.pathname + location.hash"),
+        "/page#part"
+    );
+    assert_eq!(server.navigate(&id, &origin.url("/after")).status, 200);
+    assert_eq!(server.eval(&id, "document.title"), "/after");
+
+    assert_eq!(server.navigate(&id, "not a url").status, 400);
+    // Local files are out of reach unless the server was started with --allow-local-urls.
+    assert_eq!(server.navigate(&id, "file:///etc/hosts").status, 403);
+    assert_eq!(server.eval(&id, "document.title"), "/after");
+
+    // A server that gives no answer leaves the browser on its own error page.
+    let failed = server.navigate(&id, &format!("http://{}/", dead_end()));
+    assert_eq!(failed.status, 502);
+    assert!(
+        failed.error().contains("ERR_EMPTY_RESPONSE"),
+        "{}",
+        failed.error()
+    );
+    assert_eq!(server.eval(&id, "location.protocol"), "chrome-error:");
+
+    // Another site needs a new renderer process, which is started on demand.
+    assert_eq!(
+        server
+            .navigate(&id, &origin.url_on_localhost("/other-site"))
+            .status,
+        200
+    );
+    assert_eq!(
+        server.eval(&id, "location.hostname + document.title"),
+        "localhost/other-site"
+    );
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn closing_a_session_interrupts_what_it_is_doing() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/start")).status, 200);
+
+    std::thread::scope(|scope| {
+        let navigation = scope.spawn(|| {
+            server.navigate_with(
+                &id,
+                json!({ "url": origin.url("/slow?ms=20000"), "timeout_ms": 60000 }),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        let started = Instant::now();
+        assert_eq!(server.close(&id).status, 204);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let interrupted = navigation.join().expect("navigation thread");
+        assert_eq!(interrupted.status, 410, "{}", interrupted.text());
+    });
+    assert_eq!(
+        server.request("GET", "/v1/sessions", None).json(),
+        json!([])
+    );
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn mouse_and_keyboard_reach_the_page() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
+
+    let input = |device: &str, body: Value| {
+        let sent = server.request("POST", &format!("/v1/sessions/{id}/{device}"), Some(&body));
+        assert!(
+            sent.status == 200 || sent.status == 204,
+            "{device}: {}",
+            sent.text()
+        );
+    };
+    input(
+        "mouse",
+        json!({ "action": "move", "from_x": 400, "from_y": 300, "to_x": 60, "to_y": 40 }),
+    );
+    input("mouse", json!({ "action": "click", "x": 60, "y": 40 }));
+    input(
+        "keyboard",
+        json!({ "action": "type", "text": "Hello, guise", "delay_ms": 5 }),
+    );
+
+    let seen = server.eval(
+        &id,
+        "({ clicks: document.documentElement.dataset.clicks, \
+         active: document.activeElement.id, value: document.getElementById('q').value, \
+         focused: document.getElementById('q').matches(':focus') })",
+    );
+    assert_eq!(
+        seen,
+        json!({ "clicks": "1", "active": "q", "value": "Hello, guise", "focused": true })
+    );
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_persistent_profile_keeps_its_storage_between_sessions() {
+    let origin = Origin::start();
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::with_browser(&["--profile-root", root.path().to_str().unwrap()]);
+    let request = json!({
+        "generate_options": { "seed": 5, "platform": "windows" },
+        "profile_dir": "team/account-1"
+    });
+
+    let (first, created) = server.open(request.clone());
+    assert_eq!(created["persistent"], true);
+    assert_eq!(server.navigate(&first, &origin.url("/account")).status, 200);
+    server.eval(&first, "(localStorage.setItem('login', 'kept'), 1)");
+
+    // The directory is in use: a second session on it is turned away.
+    let second = server.request("POST", "/v1/sessions", Some(&request));
+    assert_eq!(second.status, 409, "{}", second.text());
+
+    assert_eq!(server.close(&first).status, 204);
+    assert!(root.path().join("team/account-1").is_dir());
+
+    let (again, _) = server.open(request);
+    assert_eq!(server.navigate(&again, &origin.url("/account")).status, 200);
+    assert_eq!(server.eval(&again, "localStorage.getItem('login')"), "kept");
+    assert_eq!(server.close(&again).status, 204);
+    // A persistent profile is never deleted by the server.
+    assert!(root.path().join("team/account-1").is_dir());
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_proxy_gets_decoded_credentials_and_failures_are_explained() {
+    let proxy = FakeProxy::start();
+    let server = Server::with_browser(&[]);
+
+    // `p@ss:w%rd`, percent-encoded as a URL requires.
+    let (id, _) = server.open(json!({
+        "generate_options": { "seed": 1, "platform": "windows" },
+        "proxy": format!("http://user:p%40ss%3Aw%25rd@{}", proxy.addr)
+    }));
+    // A name that resolves nowhere: only the proxy can answer for it.
+    let through = server.navigate(&id, "http://guise-e2e.test:8080/hello");
+    assert_eq!(through.status, 200, "{}", through.text());
+    assert_eq!(server.eval(&id, "document.title"), "via proxy");
+    let request = proxy
+        .request_for("guise-e2e.test:8080/hello")
+        .expect("request at the proxy");
+    assert_eq!(
+        request
+            .headers
+            .get("proxy-authorization")
+            .map(String::as_str),
+        Some("Basic dXNlcjpwQHNzOnclcmQ="), // base64 of `user:p@ss:w%rd`
+    );
+    let listed = server.request("GET", "/v1/sessions", None).json();
+    assert!(
+        listed[0]["proxy_metrics"]["bytes_rx"].as_u64() > Some(0),
+        "{listed}"
+    );
+    assert_eq!(server.close(&id).status, 204);
+
+    // A proxy that hangs up on every connection.
+    let (id, _) = server.open(json!({
+        "generate_options": { "seed": 1, "platform": "windows" },
+        "proxy": format!("http://{}", dead_end())
+    }));
+    let failed = server.navigate(&id, "http://guise-e2e.test:8080/hello");
+    assert_eq!(failed.status, 502, "{}", failed.text());
+    let reason = failed.json()["proxy_error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!reason.is_empty(), "no proxy_error in {}", failed.text());
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_full_pool_turns_requests_away_and_shutdown_leaves_nothing_behind() {
+    let mut server = Server::with_browser(&["--max-browsers", "1", "--acquire-timeout-secs", "1"]);
+    let (first, _) = server.open(windows(1));
+
+    let started = Instant::now();
+    let turned_away = server.request("POST", "/v1/sessions", Some(&windows(2)));
+    assert_eq!(turned_away.status, 503, "{}", turned_away.text());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(server.close(&first).status, 204);
+    // Left open on purpose: shutting down has to close it.
+    let (_left_open, _) = server.open(windows(3));
+    assert_eq!(server.profile_dirs().len(), 1);
+
+    assert_eq!(server.stop(), Some(0), "{}", server.log());
+    assert!(
+        server.profile_dirs().is_empty(),
+        "{:?}",
+        server.profile_dirs()
+    );
+}
