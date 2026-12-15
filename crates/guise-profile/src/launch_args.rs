@@ -70,7 +70,11 @@ pub fn user_agent_metadata(profile: &FingerprintProfile) -> UserAgentMetadata {
             .iter()
             .map(|(brand, major, full)| BrandVersion {
                 brand: brand.to_string(),
-                version: if full_version { full.clone() } else { major.clone() },
+                version: if full_version {
+                    full.clone()
+                } else {
+                    major.clone()
+                },
             })
             .collect()
     };
@@ -198,7 +202,10 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
         // Switches actively consumed by `fingerprint-chromium` 148 patches:
         format!("--fingerprint={}", profile.seed),
         format!("--fingerprint-platform={}", profile.platform.as_cli_value()),
-        format!("--fingerprint-platform-version={}", profile.platform_version),
+        format!(
+            "--fingerprint-platform-version={}",
+            profile.platform_version
+        ),
         format!("--fingerprint-brand={}", profile.brand.as_cli_value()),
         format!(
             "--fingerprint-brand-version={}",
@@ -324,9 +331,15 @@ mod tests {
         assert!(args.iter().all(|a| !a.contains("AutomationControlled")));
         assert!(args.iter().any(|a| a == "--fingerprint=1000"));
         assert!(args.iter().any(|a| a == "--fingerprint-platform=linux"));
-        assert!(args.iter().any(|a| a.starts_with("--force-device-scale-factor=")));
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("--force-device-scale-factor="))
+        );
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-screen-")));
-        assert!(args.iter().all(|a| !a.starts_with("--fingerprint-device-scale-factor")));
+        assert!(
+            args.iter()
+                .all(|a| !a.starts_with("--fingerprint-device-scale-factor"))
+        );
     }
 
     #[test]
@@ -397,7 +410,11 @@ mod tests {
         assert!(disabled(false).is_empty());
     }
 
-    fn args_for(profile: &FingerprintProfile, single_identity: bool, headless: bool) -> Vec<String> {
+    fn args_for(
+        profile: &FingerprintProfile,
+        single_identity: bool,
+        headless: bool,
+    ) -> Vec<String> {
         to_chromium_args(
             profile,
             &LaunchArgOptions {
@@ -437,7 +454,12 @@ mod tests {
         // A shared worker must not pin these for all of its contexts.
         let shared = args_for(&profile, false, true);
         assert!(shared.contains(&"--disable-blink-features=AutomationControlled".to_string()));
-        for switch in ["--timezone=", "--user-agent=", "--screen-info=", "--window-position="] {
+        for switch in [
+            "--timezone=",
+            "--user-agent=",
+            "--screen-info=",
+            "--window-position=",
+        ] {
             assert!(shared.iter().all(|a| !a.starts_with(switch)), "{switch}");
         }
     }
@@ -487,7 +509,9 @@ mod tests {
         });
         let meta = user_agent_metadata(&profile);
         let names = |list: &[BrandVersion]| -> Vec<(String, String)> {
-            list.iter().map(|b| (b.brand.clone(), b.version.clone())).collect()
+            list.iter()
+                .map(|b| (b.brand.clone(), b.version.clone()))
+                .collect()
         };
         assert_eq!(
             names(&meta.brands),
@@ -497,8 +521,14 @@ mod tests {
                 ("Not/A)Brand".to_string(), "99".to_string()),
             ]
         );
-        assert_eq!(meta.full_version_list[1].version, profile.chromium_full_version);
-        assert_eq!((meta.platform.as_str(), meta.architecture.as_str()), ("Windows", "x86"));
+        assert_eq!(
+            meta.full_version_list[1].version,
+            profile.chromium_full_version
+        );
+        assert_eq!(
+            (meta.platform.as_str(), meta.architecture.as_str()),
+            ("Windows", "x86")
+        );
         assert_eq!(meta.platform_version, profile.platform_version);
 
         // The CDP field names are camelCase.

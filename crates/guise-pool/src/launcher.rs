@@ -129,7 +129,9 @@ impl BrowserInstance {
                 ProfileStorage::Persistent(dir.clone())
             }
             None => ProfileStorage::Ephemeral(
-                tempfile::Builder::new().prefix("guise-profile-").tempdir()?,
+                tempfile::Builder::new()
+                    .prefix("guise-profile-")
+                    .tempdir()?,
             ),
         };
         let user_data_dir_str = storage.path().to_string_lossy().to_string();

@@ -201,7 +201,9 @@ impl AppState {
 
     async fn snapshot(&self) -> Vec<(Uuid, Arc<SessionSlot>)> {
         let map = self.sessions.lock().await;
-        map.iter().map(|(id, slot)| (*id, Arc::clone(slot))).collect()
+        map.iter()
+            .map(|(id, slot)| (*id, Arc::clone(slot)))
+            .collect()
     }
 
     /// Closes sessions whose browser is gone, and sessions idle longer than
@@ -219,8 +221,7 @@ impl AppState {
                 continue;
             };
             let dead = !handle.is_alive();
-            let idle =
-                !self.session_idle_ttl.is_zero() && slot.idle_for() >= self.session_idle_ttl;
+            let idle = !self.session_idle_ttl.is_zero() && slot.idle_for() >= self.session_idle_ttl;
             if !dead && !idle {
                 continue;
             }
@@ -274,7 +275,10 @@ async fn require_access(State(state): State<AppState>, request: Request, next: N
     // A Host header that is not text names no host this server answers to.
     let host = match headers.get(header::HOST) {
         Some(value) => Some(value.to_str().unwrap_or("")),
-        None => request.uri().authority().map(|authority| authority.as_str()),
+        None => request
+            .uri()
+            .authority()
+            .map(|authority| authority.as_str()),
     };
 
     match state.access.authorize(authorization, host) {
@@ -316,14 +320,21 @@ pub async fn run_server(
         .profile_root()
         .map(|root| root.display().to_string())
         .unwrap_or_else(|| "none (persistent profiles disabled)".to_string());
-    if access.token_len().is_some_and(|len| len < MIN_RECOMMENDED_TOKEN_LEN) {
-        warn!("the API token is shorter than {MIN_RECOMMENDED_TOKEN_LEN} characters and may be guessable");
+    if access
+        .token_len()
+        .is_some_and(|len| len < MIN_RECOMMENDED_TOKEN_LEN)
+    {
+        warn!(
+            "the API token is shorter than {MIN_RECOMMENDED_TOKEN_LEN} characters and may be guessable"
+        );
     }
     if !access.requires_token() && !bind.ip().is_loopback() {
         warn!(%bind, "serving WITHOUT authentication on a non-loopback address: anyone who can reach it can drive browsers on this machine");
     }
     if access.allows_local_urls() {
-        warn!("local URLs are allowed: API clients can read this machine's files through file:// pages");
+        warn!(
+            "local URLs are allowed: API clients can read this machine's files through file:// pages"
+        );
     }
 
     let state = AppState::new(pool, session_idle_ttl, access);
@@ -353,7 +364,10 @@ pub async fn run_server(
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let signal = shutdown_signal().await;
-            info!(signal, "received shutdown signal, closing browser sessions...");
+            info!(
+                signal,
+                "received shutdown signal, closing browser sessions..."
+            );
             shutdown_state.shutdown_all().await;
         })
         .await
@@ -545,12 +559,10 @@ async fn create_session(
     Json(body): Json<CreateSessionBody>,
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
     let upstream_proxy = match body.proxy {
-        Some(raw) => Some(UpstreamProxy::parse(&raw).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorBody::new(e)),
-            )
-        })?),
+        Some(raw) => Some(
+            UpstreamProxy::parse(&raw)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorBody::new(e))))?,
+        ),
         None => None,
     };
 
@@ -598,10 +610,7 @@ async fn create_session(
                 guise_pool::PoolError::ProfileDirInUse(_) => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (
-                status,
-                Json(ErrorBody::new(e.to_string())),
-            )
+            (status, Json(ErrorBody::new(e.to_string())))
         })?;
 
     let resp = CreateSessionResponse {

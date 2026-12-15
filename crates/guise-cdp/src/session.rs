@@ -613,10 +613,7 @@ impl TargetSession {
 
     pub async fn screenshot_png(&self) -> Result<Vec<u8>, CdpError> {
         let res = self
-            .send(
-                "Page.captureScreenshot",
-                Some(json!({ "format": "png" })),
-            )
+            .send("Page.captureScreenshot", Some(json!({ "format": "png" })))
             .await?;
         let data = res
             .get("data")
@@ -808,7 +805,8 @@ impl TargetSession {
                 '\n' | '\t' => {
                     self.release_shift(shift_held).await?;
                     let name = if ch == '\n' { "Enter" } else { "Tab" };
-                    self.press_named(named_key(name).expect("built-in key")).await?;
+                    self.press_named(named_key(name).expect("built-in key"))
+                        .await?;
                 }
                 _ => match us_layout_key(ch) {
                     Some(key) => self.type_layout_key(ch, key, shift_held).await?,
@@ -1069,7 +1067,10 @@ mod tests {
     #[test]
     fn knows_named_keys_and_rejects_unknown_names() {
         let enter = named_key("Enter").unwrap();
-        assert_eq!((enter.key, enter.code, enter.vk, enter.text), ("Enter", "Enter", 13, Some("\r")));
+        assert_eq!(
+            (enter.key, enter.code, enter.vk, enter.text),
+            ("Enter", "Enter", 13, Some("\r"))
+        );
         assert_eq!(named_key("F5").map(|k| k.vk), Some(116));
         assert_eq!(named_key("Space").map(|k| k.code), Some("Space"));
         assert_eq!(named_key("NoSuchKey"), None);
@@ -1088,7 +1089,10 @@ mod tests {
         );
         assert!(matches!(
             refused,
-            CdpError::InvalidOverride { field: "timezone", .. }
+            CdpError::InvalidOverride {
+                field: "timezone",
+                ..
+            }
         ));
         assert!(matches!(
             rejected_override("timezone", "UTC", CdpError::Closed),

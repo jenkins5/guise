@@ -193,7 +193,11 @@ impl CdpTransport {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
 
-        if self.outgoing_tx.send(Message::Text(payload.into())).is_err() {
+        if self
+            .outgoing_tx
+            .send(Message::Text(payload.into()))
+            .is_err()
+        {
             self.pending.lock().await.remove(&id);
             return Err(CdpError::Closed);
         }

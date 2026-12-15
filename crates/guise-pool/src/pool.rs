@@ -316,7 +316,10 @@ impl BrowserPool {
             .iter()
             .filter(|i| i.severity == CoherenceSeverity::Warning)
         {
-            warn!(code = warning.code, "profile coherence warning: {}", warning.message);
+            warn!(
+                code = warning.code,
+                "profile coherence warning: {}", warning.message
+            );
         }
 
         if claimed_explicitly
@@ -339,8 +342,15 @@ impl BrowserPool {
         // an HTTP client disconnecting, cannot abandon it half-way.
         let pool = self.clone();
         let setup = tokio::spawn(async move {
-            pool.open_session(profile, upstream_proxy, proxy_policy, profile_dir, permit, deadline)
-                .await
+            pool.open_session(
+                profile,
+                upstream_proxy,
+                proxy_policy,
+                profile_dir,
+                permit,
+                deadline,
+            )
+            .await
         });
         match setup.await {
             Ok(result) => result,
@@ -415,11 +425,9 @@ impl BrowserPool {
             None => None,
         };
         let persistent = dir_lease.is_some();
-        let dedicated =
-            self.inner.config.isolation_mode == IsolationMode::Dedicated || persistent;
+        let dedicated = self.inner.config.isolation_mode == IsolationMode::Dedicated || persistent;
 
-        let policy =
-            proxy_policy.unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
+        let policy = proxy_policy.unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
         let need_bridge = upstream_proxy.is_some() || !policy.blocked_domains.is_empty();
         let proxy_bridge = if need_bridge {
             let upstream = upstream_proxy.unwrap_or(UpstreamProxy::Direct);
@@ -427,7 +435,9 @@ impl BrowserPool {
         } else {
             None
         };
-        let bridge_url = proxy_bridge.as_ref().map(LocalProxyBridge::chromium_proxy_url);
+        let bridge_url = proxy_bridge
+            .as_ref()
+            .map(LocalProxyBridge::chromium_proxy_url);
 
         // A dedicated session has a browser process and profile directory to itself, so it
         // runs in that browser's own default context like an ordinary browser window.
@@ -465,9 +475,7 @@ impl BrowserPool {
                 cdp.deny_downloads(None).await?;
                 default_context_page(&cdp).await?
             } else {
-                let ctx_id = cdp
-                    .create_browser_context(context_proxy.as_deref())
-                    .await?;
+                let ctx_id = cdp.create_browser_context(context_proxy.as_deref()).await?;
                 created_context = Some(ctx_id.clone());
                 cdp.deny_downloads(Some(&ctx_id)).await?;
                 let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
@@ -718,7 +726,10 @@ impl BrowserPool {
                 .map(|(id, _)| *id);
 
             if let Some(id) = selected_id {
-                let worker = state.browsers.get_mut(&id).expect("selected browser exists");
+                let worker = state
+                    .browsers
+                    .get_mut(&id)
+                    .expect("selected browser exists");
                 worker.active_contexts += 1;
                 return Placement::Reuse(PickedBrowser {
                     id,
@@ -977,7 +988,10 @@ mod tests {
         let _again = pool
             .lease_profile_dir(&dir)
             .expect("free again once the claim is dropped");
-        assert!(dir.is_dir(), "releasing a claim never deletes the directory");
+        assert!(
+            dir.is_dir(),
+            "releasing a claim never deletes the directory"
+        );
     }
 
     #[test]
@@ -1093,7 +1107,10 @@ mod tests {
 
         pool.shutdown().await;
         let queued_err = queued.await.unwrap().err().expect("queued acquire fails");
-        assert!(matches!(queued_err, PoolError::PoolClosed), "got {queued_err:?}");
+        assert!(
+            matches!(queued_err, PoolError::PoolClosed),
+            "got {queued_err:?}"
+        );
 
         drop(held);
         let later_err = pool
@@ -1101,6 +1118,9 @@ mod tests {
             .await
             .err()
             .expect("acquire after shutdown fails");
-        assert!(matches!(later_err, PoolError::PoolClosed), "got {later_err:?}");
+        assert!(
+            matches!(later_err, PoolError::PoolClosed),
+            "got {later_err:?}"
+        );
     }
 }

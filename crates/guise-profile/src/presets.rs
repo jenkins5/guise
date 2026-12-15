@@ -90,13 +90,12 @@ impl ProfileGenerator {
 
         // Align honestly with `fingerprint-chromium` 148's `011-gpu-info.patch`:
         // Windows & macOS select WebGL params by seed; Linux falls back to host GPU.
-        let webgl_mode = if platform == Platform::Linux
-            || noise_policy.is_feature_disabled(SpoofFeature::Gpu)
-        {
-            WebGlMode::HostNative
-        } else {
-            WebGlMode::BrowserSeedDerived
-        };
+        let webgl_mode =
+            if platform == Platform::Linux || noise_policy.is_feature_disabled(SpoofFeature::Gpu) {
+                WebGlMode::HostNative
+            } else {
+                WebGlMode::BrowserSeedDerived
+            };
 
         FingerprintProfile {
             id,
@@ -150,7 +149,11 @@ fn random_seed(id: &Uuid, platform: Platform) -> u32 {
 pub fn parse_chromium_version(version: &str) -> Option<(u16, String)> {
     let version = version.trim();
     let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+    if parts.len() != 4
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
         return None;
     }
     let major: u16 = parts[0].parse().ok()?;
@@ -183,7 +186,9 @@ mod tests {
             });
             assert_eq!(
                 p.noise_policy,
-                NoisePolicy::DeterministicSeeded { disabled: Vec::new() },
+                NoisePolicy::DeterministicSeeded {
+                    disabled: Vec::new()
+                },
                 "{platform:?}"
             );
         }
@@ -201,8 +206,13 @@ mod tests {
             })
         };
         let p = generate(Some("150.0.7871.186"));
-        assert_eq!((p.chromium_major, p.chromium_full_version.as_str()), (150, "150.0.7871.186"));
-        assert!(p.user_agent.contains("Chrome/150.0.0.0") && p.user_agent.ends_with("Edg/150.0.0.0"));
+        assert_eq!(
+            (p.chromium_major, p.chromium_full_version.as_str()),
+            (150, "150.0.7871.186")
+        );
+        assert!(
+            p.user_agent.contains("Chrome/150.0.0.0") && p.user_agent.ends_with("Edg/150.0.0.0")
+        );
 
         // No version, or one that is not a version, falls back to the bundled default.
         for fallback in [None, Some("Chromium"), Some("150.0"), Some("")] {
@@ -225,7 +235,10 @@ mod tests {
             .accept_language
         };
         assert_eq!(generate("en-US", None), "en-US,en;q=0.9");
-        assert_eq!(generate("ja-JP", None), "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7");
+        assert_eq!(
+            generate("ja-JP", None),
+            "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
+        );
         // A bare list and a header with other weights both end up as what is really sent.
         assert_eq!(generate("de-DE", Some("de-DE,de")), "de-DE,de;q=0.9");
         assert_eq!(generate("de-DE", Some("de-DE,de;q=0.5")), "de-DE,de;q=0.9");

@@ -95,7 +95,10 @@ pub fn is_plausible_timezone(timezone: &str) -> bool {
     let segments: Vec<&str> = timezone.split('/').collect();
     segments.len() <= 3
         && segments.iter().all(|segment| {
-            segment.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            segment
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
                 && segment
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
@@ -135,7 +138,10 @@ mod tests {
     fn default_languages_follow_the_locale() {
         assert_eq!(default_language_tags("en-US"), ["en-US", "en"]);
         assert_eq!(default_language_tags("en-GB"), ["en-GB", "en"]);
-        assert_eq!(default_language_tags("ja-JP"), ["ja-JP", "ja", "en-US", "en"]);
+        assert_eq!(
+            default_language_tags("ja-JP"),
+            ["ja-JP", "ja", "en-US", "en"]
+        );
         assert_eq!(default_language_tags("de"), ["de", "en-US", "en"]);
     }
 
@@ -147,10 +153,23 @@ mod tests {
         for bad in ["", "!!!", "e", "en_US", "en-", "en;q=0.9", "1234"] {
             assert!(!is_valid_language_tag(bad), "{bad}");
         }
-        for ok in ["UTC", "Europe/Berlin", "America/Argentina/Buenos_Aires", "Etc/GMT+5"] {
+        for ok in [
+            "UTC",
+            "Europe/Berlin",
+            "America/Argentina/Buenos_Aires",
+            "Etc/GMT+5",
+        ] {
             assert!(is_plausible_timezone(ok), "{ok}");
         }
-        for bad in ["", "!!!", "Europe/", "/Berlin", "Europe Berlin", "+0800", "a/b/c/d"] {
+        for bad in [
+            "",
+            "!!!",
+            "Europe/",
+            "/Berlin",
+            "Europe Berlin",
+            "+0800",
+            "a/b/c/d",
+        ] {
             assert!(!is_plausible_timezone(bad), "{bad}");
         }
     }

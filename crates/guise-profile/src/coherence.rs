@@ -26,10 +26,7 @@ pub struct CoherenceIssue {
 
 /// Validates cross-dimension coherence of a `FingerprintProfile` against
 /// `fingerprint-chromium` 148 behavior and the host OS executing the browser.
-pub fn validate_coherence(
-    profile: &FingerprintProfile,
-    host_os: Platform,
-) -> Vec<CoherenceIssue> {
+pub fn validate_coherence(profile: &FingerprintProfile, host_os: Platform) -> Vec<CoherenceIssue> {
     let mut issues = Vec::new();
 
     if profile.seed == 0 {
@@ -84,7 +81,8 @@ pub fn validate_coherence(
         issues.push(CoherenceIssue {
             code: "gpu_spoofing_disabled_conflict",
             severity: CoherenceSeverity::Error,
-            message: "WebGlMode::BrowserSeedDerived conflicts with SpoofFeature::Gpu disabled".to_string(),
+            message: "WebGlMode::BrowserSeedDerived conflicts with SpoofFeature::Gpu disabled"
+                .to_string(),
         });
     }
 
@@ -361,8 +359,10 @@ mod tests {
         for host in [Platform::MacOs, Platform::Windows] {
             let issues = validate_coherence(&p, host);
             assert!(
-                issues.iter().any(|i| i.code == "linux_profile_on_foreign_host"
-                    && i.severity == CoherenceSeverity::Error),
+                issues
+                    .iter()
+                    .any(|i| i.code == "linux_profile_on_foreign_host"
+                        && i.severity == CoherenceSeverity::Error),
                 "{host:?}"
             );
         }
@@ -373,7 +373,10 @@ mod tests {
                 platform: Some(platform),
                 ..Default::default()
             });
-            assert!(validate_coherence(&p, Platform::Linux).is_empty(), "{platform:?}");
+            assert!(
+                validate_coherence(&p, Platform::Linux).is_empty(),
+                "{platform:?}"
+            );
         }
     }
 

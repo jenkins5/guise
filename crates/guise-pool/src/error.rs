@@ -7,7 +7,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PoolError {
-    #[error("no Chromium or fingerprint-chromium binary found; set GUISE_BROWSER_PATH or pass --browser-path")]
+    #[error(
+        "no Chromium or fingerprint-chromium binary found; set GUISE_BROWSER_PATH or pass --browser-path"
+    )]
     BrowserNotFound,
     #[error(
         "browser path `{}` cannot be used: {reason}. It was set explicitly (--browser-path or GUISE_BROWSER_PATH), so no other browser is tried",
