@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,12 +7,25 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use guise_profile::ContextOverride;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::error::CdpError;
-use crate::transport::CdpTransport;
+use crate::navigation::{
+    self, LoadProgress, LoadTracker, Navigation, NavigationOutcome, WaitUntil,
+};
+use crate::transport::{CdpEvent, CdpTransport};
 
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Most page events kept while `Page.navigate` is still waiting for the server. They are
+/// only needed for a handful of events around the commit; the cap bounds memory when a
+/// busy page keeps producing events during a slow response.
+const MAX_NAVIGATION_BACKLOG: usize = 256;
+
+/// How long cancelling a navigation that ran out of time may take itself.
+const STOP_LOADING_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -213,6 +227,39 @@ pub struct TargetSession {
     browser_context_id: Option<String>,
 }
 
+/// Cancels a navigation whose `Page.navigate` request is still unanswered if the caller
+/// stops waiting for it (its future is dropped), so that the page is not left with
+/// commands held back behind a navigation nobody is waiting for.
+struct PendingNavigation<'a> {
+    target: Option<&'a TargetSession>,
+}
+
+impl<'a> PendingNavigation<'a> {
+    fn new(target: &'a TargetSession) -> Self {
+        Self {
+            target: Some(target),
+        }
+    }
+
+    /// The request was answered (or timed out and is dealt with by the caller).
+    fn disarm(&mut self) {
+        self.target = None;
+    }
+}
+
+impl Drop for PendingNavigation<'_> {
+    fn drop(&mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        // Dropped outside a runtime (the runtime itself is going away): nothing to do.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let target = target.clone();
+            runtime.spawn(async move { target.stop_loading().await });
+        }
+    }
+}
+
 impl TargetSession {
     pub fn session_id(&self) -> &str {
         &self.session_id
@@ -232,9 +279,16 @@ impl TargetSession {
             .await
     }
 
-    /// Enables only the `Page` domain (never `Runtime.enable`).
+    /// Enables only the `Page` domain (never `Runtime.enable`), with lifecycle events so
+    /// that `navigate` can tell which document a `load` belongs to.
     pub async fn enable_page(&self) -> Result<(), CdpError> {
         let _ = self.send("Page.enable", None).await?;
+        let _ = self
+            .send(
+                "Page.setLifecycleEventsEnabled",
+                Some(json!({ "enabled": true })),
+            )
+            .await?;
         Ok(())
     }
 
@@ -309,29 +363,179 @@ impl TargetSession {
         Ok(())
     }
 
-    /// Navigates to `url` and waits for `Page.loadEventFired` up to `wait_timeout`.
-    pub async fn navigate(&self, url: &str, wait_timeout: Duration) -> Result<Value, CdpError> {
-        let mut events = self.transport.subscribe();
-        let nav_res = self
-            .send("Page.navigate", Some(json!({ "url": url })))
-            .await?;
+    /// Navigates to `url` and waits until the new document reaches `wait_until`.
+    ///
+    /// `timeout` bounds the whole call, from sending the request to the awaited event,
+    /// and the call fails with [`CdpError::NavigationTimeout`] when it expires. What the
+    /// page is left showing depends on how far the navigation got:
+    ///
+    /// - The server had not answered yet: the navigation is cancelled and the page stays
+    ///   on its document. Chromium holds back every command for a page (script
+    ///   evaluation, input) while such a navigation is pending, so leaving it running
+    ///   would stall the session until the server answers. The same happens when the
+    ///   returned future is dropped at that stage.
+    /// - The new document was already showing: it is left to finish loading.
+    ///
+    /// Navigations that load no document return as soon as the browser reports them:
+    /// fragment changes, downloads and `javascript:` URLs (see [`NavigationOutcome`]).
+    /// One the browser could not carry out fails with [`CdpError::NavigationFailed`].
+    pub async fn navigate(
+        &self,
+        url: &str,
+        wait_until: WaitUntil,
+        timeout: Duration,
+    ) -> Result<Navigation, CdpError> {
+        let started = Instant::now();
+        let timed_out = |waiting_for: &'static str| CdpError::NavigationTimeout {
+            url: navigation::url_for_error(url),
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            waiting_for,
+        };
 
-        let deadline = tokio::time::Instant::now() + wait_timeout;
-        while tokio::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(remaining, events.recv()).await {
-                Ok(Ok(ev))
-                    if ev.session_id.as_deref() == Some(&self.session_id)
-                        && ev.method == "Page.loadEventFired" =>
-                {
-                    return Ok(nav_res);
-                }
-                Ok(Ok(_)) => continue,
-                Ok(Err(_)) | Err(_) => break,
+        // Subscribed before the request is sent, so no event of this navigation is missed.
+        // Events are collected while the request is pending: the browser answers only once
+        // the server did, and the channel would overflow if nobody read it meanwhile.
+        let mut events = self.transport.subscribe();
+        let mut backlog: VecDeque<CdpEvent> = VecDeque::new();
+        let mut events_lost = false;
+
+        let request = self.transport.send_command(
+            Some(&self.session_id),
+            "Page.navigate",
+            Some(json!({ "url": url })),
+            timeout,
+        );
+        tokio::pin!(request);
+        let mut pending = PendingNavigation::new(self);
+        let response = loop {
+            tokio::select! {
+                response = &mut request => break response,
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if self.owns(&event) && LoadTracker::is_relevant(&event.method) {
+                            if backlog.len() == MAX_NAVIGATION_BACKLOG {
+                                backlog.pop_front();
+                                events_lost = true;
+                            }
+                            backlog.push_back(event);
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => events_lost = true,
+                    Err(RecvError::Closed) => return Err(CdpError::Closed),
+                },
+            }
+        };
+
+        pending.disarm();
+
+        let result = match response {
+            Ok(result) => result,
+            Err(CdpError::Timeout(_)) => {
+                self.stop_loading().await;
+                return Err(timed_out(WaitUntil::Commit.description()));
+            }
+            Err(CdpError::Protocol { message, .. }) if message.contains("invalid URL") => {
+                return Err(CdpError::InvalidUrl(navigation::url_for_error(url)));
+            }
+            Err(err) => return Err(err),
+        };
+
+        let navigation = navigation::classify(url, &result)?;
+        let tracker = match (&navigation.outcome, &navigation.loader_id) {
+            (NavigationOutcome::Document, Some(loader_id)) => {
+                LoadTracker::new(&navigation.frame_id, loader_id, wait_until)
+            }
+            _ => None,
+        };
+        let Some(mut tracker) = tracker else {
+            return Ok(navigation);
+        };
+
+        let failed = |unreachable: String| CdpError::NavigationFailed {
+            url: navigation::url_for_error(url),
+            reason: format!(
+                "the page redirected to `{}`, which could not be loaded",
+                navigation::url_for_error(&unreachable)
+            ),
+        };
+
+        for event in backlog {
+            match tracker.observe(&event.method, &event.params) {
+                LoadProgress::Waiting => {}
+                LoadProgress::Reached => return Ok(navigation),
+                LoadProgress::Failed { url } => return Err(failed(url)),
             }
         }
 
-        Ok(nav_res)
+        // `timeout` is a duration the caller chose; one too large to add to a clock means
+        // "no limit in practice".
+        let deadline = started.checked_add(timeout);
+        loop {
+            if events_lost {
+                // The awaited event may be among the lost ones, so ask the page directly,
+                // and from here on accept whichever document the frame is showing.
+                events_lost = false;
+                tracker.accept_any_document();
+                if self.document_reached(wait_until, deadline).await {
+                    return Ok(navigation);
+                }
+            }
+
+            let received = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, events.recv())
+                    .await
+                    .map_err(|_| timed_out(wait_until.description()))?,
+                None => events.recv().await,
+            };
+            match received {
+                Ok(event) if self.owns(&event) => {
+                    match tracker.observe(&event.method, &event.params) {
+                        LoadProgress::Waiting => {}
+                        LoadProgress::Reached => return Ok(navigation),
+                        LoadProgress::Failed { url } => return Err(failed(url)),
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => events_lost = true,
+                Err(RecvError::Closed) => return Err(CdpError::Closed),
+            }
+        }
+    }
+
+    /// Cancels the navigation in progress, if any. Best effort: the caller is already
+    /// reporting why it gave up.
+    async fn stop_loading(&self) {
+        let stop = self.transport.send_command(
+            Some(&self.session_id),
+            "Page.stopLoading",
+            None,
+            STOP_LOADING_TIMEOUT,
+        );
+        if let Err(err) = stop.await {
+            debug!("Page.stopLoading failed: {err}");
+        }
+    }
+
+    /// Whether `event` came from this page's CDP session.
+    fn owns(&self, event: &CdpEvent) -> bool {
+        event.session_id.as_deref() == Some(self.session_id.as_str())
+    }
+
+    /// Asks the page whether its current document has reached `wait_until`. Any failure
+    /// counts as "not yet": while a document is being replaced there is nothing to ask.
+    async fn document_reached(&self, wait_until: WaitUntil, deadline: Option<Instant>) -> bool {
+        let ready_state = self.eval_isolated("document.readyState");
+        let ready_state = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, ready_state).await {
+                Ok(ready_state) => ready_state,
+                Err(_) => return false,
+            },
+            None => ready_state.await,
+        };
+        ready_state
+            .ok()
+            .and_then(|value| value.as_str().map(|state| wait_until.reached_by(state)))
+            .unwrap_or(false)
     }
 
     /// Evaluates JavaScript inside a dedicated isolated world (`Page.createIsolatedWorld`),

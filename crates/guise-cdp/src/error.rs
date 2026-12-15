@@ -24,6 +24,16 @@ pub enum CdpError {
     },
     #[error("unsupported key `{0}`")]
     UnsupportedKey(String),
+    #[error("cannot navigate to `{0}`: not a valid URL")]
+    InvalidUrl(String),
+    #[error("navigation to `{url}` failed: {reason}")]
+    NavigationFailed { url: String, reason: String },
+    #[error("navigation to `{url}` timed out after {timeout_ms} ms waiting for {waiting_for}")]
+    NavigationTimeout {
+        url: String,
+        timeout_ms: u64,
+        waiting_for: &'static str,
+    },
     #[error("unexpected CDP response shape: {0}")]
     UnexpectedResponse(String),
 }

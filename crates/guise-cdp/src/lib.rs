@@ -7,9 +7,11 @@
 //! - Evaluates page scripts inside an isolated world via `Page.createIsolatedWorld`.
 
 pub mod error;
+pub mod navigation;
 pub mod session;
 pub mod transport;
 
 pub use error::CdpError;
+pub use navigation::{Navigation, NavigationOutcome, WaitUntil};
 pub use session::{MouseButton, OverrideScope, PageTarget, StealthCdpClient, TargetSession};
 pub use transport::{CdpEvent, CdpTransport, fetch_browser_ws_url};

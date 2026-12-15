@@ -9,7 +9,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use guise_cdp::{CdpError, MouseButton};
+use guise_cdp::{CdpError, MouseButton, Navigation, WaitUntil};
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
 };
@@ -17,7 +17,7 @@ use guise_profile::{
     CoherenceIssue, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     validate_coherence,
 };
-use guise_proxy::{ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
+use guise_proxy::{ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info, warn};
@@ -26,28 +26,102 @@ use uuid::Uuid;
 /// How often idle and dead sessions are looked for.
 const REAP_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Longest navigation a request may ask for. A session is busy for the whole wait.
+const MAX_NAV_TIMEOUT_MS: u64 = 600_000;
+
 type ApiError = (StatusCode, Json<ErrorBody>);
 
-struct TrackedSession {
-    handle: Option<SessionHandle>,
+/// A session as the server tracks it.
+///
+/// The browser handle sits behind `op`, which a request holds for as long as its browser
+/// operation runs. Everything needed to describe the session is kept outside that lock,
+/// so listing sessions never waits for a slow navigation.
+struct SessionSlot {
+    info: SessionInfo,
     created_at: Instant,
-    last_active: Instant,
+    last_active: std::sync::Mutex<Instant>,
+    /// `None` once the session has been closed.
+    op: Arc<Mutex<Option<SessionHandle>>>,
 }
 
-impl TrackedSession {
-    /// The live handle. Only called on sessions obtained through `lock_session`,
-    /// which rejects closed ones.
+/// The facts about a session that never change while it is open.
+struct SessionInfo {
+    browser_id: Uuid,
+    browser_context_id: String,
+    browser_kind: BrowserKind,
+    isolation_mode: IsolationMode,
+    persistent: bool,
+    worker_seed: u32,
+    profile_seed: u32,
+    platform: Platform,
+    proxy_metrics: Option<Arc<ProxyMetrics>>,
+}
+
+impl SessionSlot {
+    fn new(handle: SessionHandle) -> Self {
+        let now = Instant::now();
+        Self {
+            info: SessionInfo {
+                browser_id: handle.browser_id(),
+                browser_context_id: handle.browser_context_id().to_string(),
+                browser_kind: handle.browser_kind(),
+                isolation_mode: handle.isolation_mode(),
+                persistent: handle.is_persistent(),
+                worker_seed: handle.worker_seed(),
+                profile_seed: handle.profile().seed,
+                platform: handle.profile().platform,
+                proxy_metrics: handle.proxy_bridge().map(|bridge| bridge.metrics()),
+            },
+            created_at: now,
+            last_active: std::sync::Mutex::new(now),
+            op: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+}
+
+/// Exclusive use of an open session for one browser operation.
+///
+/// The session counts as active when the operation starts and again when it ends, so a
+/// long operation does not leave the session looking idle the moment it finishes.
+struct SessionGuard {
+    slot: Arc<SessionSlot>,
+    op: OwnedMutexGuard<Option<SessionHandle>>,
+}
+
+impl SessionGuard {
     fn handle(&self) -> &SessionHandle {
-        self.handle
+        self.op
             .as_ref()
             .expect("lock_session only returns sessions that are still open")
+    }
+
+    /// Takes the handle out, which marks the session as closed.
+    fn take_handle(&mut self) -> Option<SessionHandle> {
+        self.op.take()
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.slot.touch();
     }
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pool: BrowserPool,
-    sessions: Arc<Mutex<HashMap<Uuid, Arc<Mutex<TrackedSession>>>>>,
+    sessions: Arc<Mutex<HashMap<Uuid, Arc<SessionSlot>>>>,
     session_idle_ttl: Duration,
 }
 
@@ -65,42 +139,45 @@ impl AppState {
         // so in-flight operations return instead of holding their session until they finish.
         self.pool.shutdown().await;
 
-        let entries: Vec<Arc<Mutex<TrackedSession>>> = {
+        let entries: Vec<Arc<SessionSlot>> = {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, v)| v).collect()
         };
         for slot in entries {
-            if let Some(handle) = slot.lock().await.handle.take() {
+            let handle = slot.op.lock().await.take();
+            if let Some(handle) = handle {
                 handle.close().await;
             }
         }
+    }
+
+    async fn snapshot(&self) -> Vec<(Uuid, Arc<SessionSlot>)> {
+        let map = self.sessions.lock().await;
+        map.iter().map(|(id, slot)| (*id, Arc::clone(slot))).collect()
     }
 
     /// Closes sessions whose browser is gone, and sessions idle longer than
     /// `session_idle_ttl` (when it is non-zero). A session that is busy with a request is
     /// skipped; a dead one is then closed by that request when it fails.
     pub async fn reap_sessions(&self) -> usize {
-        let snapshot: Vec<(Uuid, Arc<Mutex<TrackedSession>>)> = {
-            let map = self.sessions.lock().await;
-            map.iter().map(|(id, slot)| (*id, Arc::clone(slot))).collect()
-        };
+        let snapshot = self.snapshot().await;
 
         let mut reaped = 0usize;
         for (id, slot) in snapshot {
-            let Ok(mut guard) = slot.try_lock() else {
+            let Ok(mut guard) = slot.op.try_lock() else {
                 continue;
             };
-            let Some(handle) = guard.handle.as_ref() else {
+            let Some(handle) = guard.as_ref() else {
                 continue;
             };
             let dead = !handle.is_alive();
-            let idle = !self.session_idle_ttl.is_zero()
-                && guard.last_active.elapsed() >= self.session_idle_ttl;
+            let idle =
+                !self.session_idle_ttl.is_zero() && slot.idle_for() >= self.session_idle_ttl;
             if !dead && !idle {
                 continue;
             }
 
-            let handle = guard.handle.take();
+            let handle = guard.take();
             drop(guard);
             self.sessions.lock().await.remove(&id);
             if dead {
@@ -257,35 +334,43 @@ struct SessionSummary {
     profile_seed: u32,
     platform: Platform,
     age_secs: u64,
+    /// Time since the last operation started or ended; `0` while one is running.
     idle_secs: u64,
+    /// `true` while a browser operation (a navigation, say) is running on the session.
+    busy: bool,
     proxy_metrics: Option<ProxyMetricsSnapshot>,
 }
 
+/// Answers from what is tracked outside the operation lock, so it returns at once even
+/// while sessions are busy.
 async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSummary>> {
-    let entries: Vec<(Uuid, Arc<Mutex<TrackedSession>>)> = {
-        let map = state.sessions.lock().await;
-        map.iter().map(|(id, slot)| (*id, Arc::clone(slot))).collect()
-    };
+    let mut sessions = state.snapshot().await;
+    sessions.sort_by_key(|(_, slot)| slot.created_at);
 
-    let mut out = Vec::with_capacity(entries.len());
-    for (id, slot) in entries {
-        let guard = slot.lock().await;
-        if let Some(handle) = guard.handle.as_ref() {
-            out.push(SessionSummary {
-                session_id: id,
-                browser_id: handle.browser_id(),
-                browser_context_id: handle.browser_context_id().to_string(),
-                browser_kind: handle.browser_kind(),
-                isolation_mode: handle.isolation_mode(),
-                persistent: handle.is_persistent(),
-                worker_seed: handle.worker_seed(),
-                profile_seed: handle.profile().seed,
-                platform: handle.profile().platform,
-                age_secs: guard.created_at.elapsed().as_secs(),
-                idle_secs: guard.last_active.elapsed().as_secs(),
-                proxy_metrics: handle.proxy_bridge().map(|b| b.metrics().snapshot()),
-            });
-        }
+    let mut out = Vec::with_capacity(sessions.len());
+    for (id, slot) in sessions {
+        let busy = match slot.op.try_lock() {
+            // Closed, and about to leave the map.
+            Ok(guard) if guard.is_none() => continue,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let info = &slot.info;
+        out.push(SessionSummary {
+            session_id: id,
+            browser_id: info.browser_id,
+            browser_context_id: info.browser_context_id.clone(),
+            browser_kind: info.browser_kind,
+            isolation_mode: info.isolation_mode,
+            persistent: info.persistent,
+            worker_seed: info.worker_seed,
+            profile_seed: info.profile_seed,
+            platform: info.platform,
+            age_secs: slot.created_at.elapsed().as_secs(),
+            idle_secs: if busy { 0 } else { slot.idle_for().as_secs() },
+            busy,
+            proxy_metrics: info.proxy_metrics.as_ref().map(|m| m.snapshot()),
+        });
     }
     Json(out)
 }
@@ -393,15 +478,11 @@ async fn create_session(
         profile: handle.profile().clone(),
     };
 
-    let now = Instant::now();
-    state.sessions.lock().await.insert(
-        handle.id,
-        Arc::new(Mutex::new(TrackedSession {
-            handle: Some(handle),
-            created_at: now,
-            last_active: now,
-        })),
-    );
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(handle.id, Arc::new(SessionSlot::new(handle)));
 
     Ok((StatusCode::CREATED, Json(resp)))
 }
@@ -411,10 +492,7 @@ fn api_error(status: StatusCode, error: String) -> ApiError {
 }
 
 /// Locks an open session for one browser operation and marks it as active.
-async fn lock_session(
-    state: &AppState,
-    id: Uuid,
-) -> Result<OwnedMutexGuard<TrackedSession>, ApiError> {
+async fn lock_session(state: &AppState, id: Uuid) -> Result<SessionGuard, ApiError> {
     let slot = state
         .sessions
         .lock()
@@ -423,42 +501,47 @@ async fn lock_session(
         .cloned()
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
 
-    let mut guard = slot.lock_owned().await;
-    if guard.handle.is_none() {
+    let op = Arc::clone(&slot.op).lock_owned().await;
+    if op.is_none() {
         return Err(api_error(
             StatusCode::GONE,
             format!("session {id} already closed"),
         ));
     }
-    guard.last_active = Instant::now();
-    Ok(guard)
+    slot.touch();
+    Ok(SessionGuard { slot, op })
 }
 
 /// Turns the outcome of a browser operation into an HTTP result.
 ///
 /// A failure on a session whose browser is gone cannot be retried, so that session is
-/// closed here (freeing its pool slot) and reported as `410 Gone`; a request the browser
-/// was never asked to carry out is `400 Bad Request`; other failures are `502 Bad Gateway`
-/// and leave the session open.
+/// closed here (freeing its pool slot) and reported as `410 Gone`. Otherwise the session
+/// stays open: a request the browser could not be asked to carry out is `400 Bad Request`,
+/// a navigation that ran out of time is `504 Gateway Timeout`, and any other failure is
+/// `502 Bad Gateway`.
 async fn settle<T>(
     state: &AppState,
     id: Uuid,
-    mut guard: OwnedMutexGuard<TrackedSession>,
+    mut guard: SessionGuard,
     result: Result<T, CdpError>,
 ) -> Result<T, ApiError> {
     let err = match result {
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
-    // The request itself was wrong; nothing was sent to the browser.
-    if matches!(err, CdpError::UnsupportedKey(_)) {
+    // The request itself was wrong; the browser did nothing.
+    if matches!(err, CdpError::UnsupportedKey(_) | CdpError::InvalidUrl(_)) {
         return Err(api_error(StatusCode::BAD_REQUEST, err.to_string()));
     }
     if guard.handle().is_alive() {
-        return Err(api_error(StatusCode::BAD_GATEWAY, err.to_string()));
+        let status = match err {
+            CdpError::NavigationTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        return Err(api_error(status, err.to_string()));
     }
 
-    let handle = guard.handle.take();
+    let handle = guard.take_handle();
     drop(guard);
     state.sessions.lock().await.remove(&id);
     warn!(session_id = %id, "closing session whose browser is gone: {err}");
@@ -474,8 +557,12 @@ async fn settle<T>(
 #[derive(Deserialize)]
 struct NavigateBody {
     url: String,
+    /// Upper bound for the whole navigation, from the request to the `wait_until` point.
     #[serde(default = "default_nav_timeout_ms")]
     timeout_ms: u64,
+    /// `commit`, `domcontentloaded` or `load` (the default).
+    #[serde(default)]
+    wait_until: WaitUntil,
 }
 
 fn default_nav_timeout_ms() -> u64 {
@@ -486,12 +573,26 @@ async fn navigate_session(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(body): Json<NavigateBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Navigation>, ApiError> {
+    if !(1..=MAX_NAV_TIMEOUT_MS).contains(&body.timeout_ms) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "timeout_ms must be between 1 and {MAX_NAV_TIMEOUT_MS}, got {}",
+                body.timeout_ms
+            ),
+        ));
+    }
+
     let guard = lock_session(&state, id).await?;
     let result = guard
         .handle()
         .target()
-        .navigate(&body.url, Duration::from_millis(body.timeout_ms))
+        .navigate(
+            &body.url,
+            body.wait_until,
+            Duration::from_millis(body.timeout_ms),
+        )
         .await;
     Ok(Json(settle(&state, id, guard, result).await?))
 }
@@ -641,7 +742,8 @@ async fn delete_session(
         .remove(&id)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
 
-    if let Some(handle) = slot.lock().await.handle.take() {
+    let handle = slot.op.lock().await.take();
+    if let Some(handle) = handle {
         handle.close().await;
     }
 

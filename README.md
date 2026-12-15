@@ -40,9 +40,9 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | :--- | :--- |
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. |
-| `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, and proxy metrics. |
+| `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), and proxy metrics. Never waits for a busy session. |
 | `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Persistent profiles](#persistent-profiles)). |
-| `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait for `Page.loadEventFired`. |
+| `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | Dispatch `move` (Bezier path), `click`, or `wheel` input events. |
@@ -67,6 +67,30 @@ Limits that apply to both modes:
 - **On a macOS host the browser's own UI language follows the system**, so workers and popups report the system locale through `Intl` even though the page itself is overridden.
 - **The claimed version follows the browser.** Generated profiles take their Chromium version from the binary being launched (`generate_options.chromium_version` overrides it); a profile claiming another major version only gets a warning in the log.
 - **All spoofing features are on by default**, also for profiles that claim the host's own OS. Turning canvas or audio noise off (`noise_policy`) makes every such session on one machine report the same canvas and audio fingerprint.
+
+## Navigation
+
+```bash
+curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://example.com", "wait_until": "load", "timeout_ms": 30000}'
+```
+
+- `wait_until` says how far the page has to get: `commit` (the server answered and the new document is showing), `domcontentloaded` (parsed; images and frames may still be loading) or `load` (the default).
+- `timeout_ms` (default 30000, 1 to 600000) bounds the whole call, from the request to the `wait_until` point.
+- The answer is `{"frameId", "loaderId", "isDownload", "outcome"}`. `outcome` tells what the navigation was: `document` (a new document, loaded up to `wait_until`), `same_document` (only the `#fragment` changed), `download` (the page stays where it was) or `script` (a `javascript:` URL ran in the page). The last three load no document and return at once.
+
+| Status | Meaning |
+| :--- | :--- |
+| `200` | The navigation did what was asked. An HTTP error page (404, 500) is still a loaded document. |
+| `400` | The URL is not valid (no scheme, say), or `timeout_ms` is out of range. |
+| `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. |
+| `504` | `timeout_ms` ran out; the message says whether the server had answered. |
+| `410` | The browser is gone; the session has been closed. |
+
+After a `504` the session stays open and usable. If the server had **not answered yet**, the navigation is cancelled and the page stays on the document it was showing; Chromium holds back script evaluation and input for a page while such a navigation is pending, so leaving it running would stall the session. The same happens when the client drops the request at that stage. If the new document was **already showing** (the message says it was waiting for `DOMContentLoaded` or the load event), it is left to finish loading.
+
+The wait follows the main frame: a page that redirects from script before it has loaded is followed to the page it ends up on, while a redirect that fires after the load event (`<meta http-equiv="refresh">`, a timer) happens after the call has returned. A `load` event of the page that was showing before never ends the wait for the next one.
 
 ## Input and Locale Fidelity
 
