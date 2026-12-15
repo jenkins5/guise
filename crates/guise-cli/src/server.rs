@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use guise_cdp::navigation::url_for_error;
 use guise_cdp::{CdpError, MouseButton, Navigation, WaitUntil};
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
@@ -22,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+use crate::access::{AccessPolicy, Denied, MIN_RECOMMENDED_TOKEN_LEN, UrlRefusal};
 
 /// How often idle and dead sessions are looked for.
 const REAP_INTERVAL: Duration = Duration::from_secs(2);
@@ -123,14 +127,16 @@ pub struct AppState {
     pool: BrowserPool,
     sessions: Arc<Mutex<HashMap<Uuid, Arc<SessionSlot>>>>,
     session_idle_ttl: Duration,
+    access: Arc<AccessPolicy>,
 }
 
 impl AppState {
-    pub fn new(pool: BrowserPool, session_idle_ttl: Duration) -> Self {
+    pub fn new(pool: BrowserPool, session_idle_ttl: Duration, access: AccessPolicy) -> Self {
         Self {
             pool,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_idle_ttl,
+            access: Arc::new(access),
         }
     }
 
@@ -195,8 +201,9 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    // Everything that touches a browser goes through the access check. `/health` stays
+    // open so that a liveness probe needs no credentials.
+    let api = Router::new()
         .route("/v1/profiles/generate", post(generate_profile))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/{id}/navigate", post(navigate_session))
@@ -205,15 +212,80 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/mouse", post(mouse_session))
         .route("/v1/sessions/{id}/keyboard", post(keyboard_session))
         .route("/v1/sessions/{id}", delete(delete_session))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_access,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(api)
         .with_state(state)
+}
+
+/// Lets a request through to the API only if the access policy allows it.
+async fn require_access(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    // A Host header that is not text names no host this server answers to.
+    let host = match headers.get(header::HOST) {
+        Some(value) => Some(value.to_str().unwrap_or("")),
+        None => request.uri().authority().map(|authority| authority.as_str()),
+    };
+
+    match state.access.authorize(authorization, host) {
+        Ok(()) => next.run(request).await,
+        Err(Denied::Unauthorized) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+            Json(ErrorBody {
+                error: "missing or invalid API token: send `Authorization: Bearer <token>`"
+                    .to_string(),
+            }),
+        )
+            .into_response(),
+        Err(Denied::HostNotAllowed(host)) => api_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "requests addressed to host `{host}` are not accepted: without an API token \
+                 this server only answers to localhost. Set --api-token to reach it under \
+                 another name"
+            ),
+        )
+        .into_response(),
+    }
 }
 
 pub async fn run_server(
     bind: SocketAddr,
     pool: BrowserPool,
     session_idle_ttl: Duration,
+    access: AccessPolicy,
 ) -> Result<(), String> {
-    let state = AppState::new(pool, session_idle_ttl);
+    let auth = if access.requires_token() {
+        "bearer token"
+    } else if bind.ip().is_loopback() {
+        "none (loopback only)"
+    } else {
+        "none"
+    };
+    let profile_root = access
+        .profile_root()
+        .map(|root| root.display().to_string())
+        .unwrap_or_else(|| "none (persistent profiles disabled)".to_string());
+    if access.token_len().is_some_and(|len| len < MIN_RECOMMENDED_TOKEN_LEN) {
+        warn!("the API token is shorter than {MIN_RECOMMENDED_TOKEN_LEN} characters and may be guessable");
+    }
+    if !access.requires_token() && !bind.ip().is_loopback() {
+        warn!(%bind, "serving WITHOUT authentication on a non-loopback address: anyone who can reach it can drive browsers on this machine");
+    }
+    if access.allows_local_urls() {
+        warn!("local URLs are allowed: API clients can read this machine's files through file:// pages");
+    }
+
+    let state = AppState::new(pool, session_idle_ttl, access);
     let app = router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -222,6 +294,8 @@ pub async fn run_server(
     info!(
         %bind,
         idle_ttl_secs = session_idle_ttl.as_secs(),
+        auth,
+        profile_root,
         "guise control server listening"
     );
 
@@ -387,9 +461,10 @@ struct CreateSessionBody {
     /// Optional domain suffixes to block for RAM/bandwidth savings.
     #[serde(default)]
     blocked_domains: Vec<String>,
-    /// Optional persistent Chromium user-data-dir. The session gets a browser process of its
-    /// own, and its cookies and site storage are kept in this directory across sessions.
-    /// Only one session can use a directory at a time (`409` otherwise).
+    /// Optional name of a persistent profile under the server's `--profile-root`. The
+    /// session gets a browser process of its own, and its cookies and site storage are
+    /// kept in that directory across sessions. Only one session can use a profile at a
+    /// time (`409` otherwise).
     #[serde(default)]
     profile_dir: Option<PathBuf>,
 }
@@ -425,6 +500,16 @@ async fn create_session(
         None => None,
     };
 
+    let profile_dir = match &body.profile_dir {
+        Some(requested) => Some(
+            state
+                .access
+                .resolve_profile_dir(requested)
+                .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?,
+        ),
+        None => None,
+    };
+
     let proxy_policy = if body.blocked_domains.is_empty() {
         None
     } else {
@@ -441,7 +526,7 @@ async fn create_session(
             generate_options: body.generate_options,
             upstream_proxy,
             proxy_policy,
-            profile_dir: body.profile_dir,
+            profile_dir,
         })
         .await
         .map_err(|e| {
@@ -582,6 +667,25 @@ async fn navigate_session(
                 body.timeout_ms
             ),
         ));
+    }
+
+    match state.access.check_navigation_url(&body.url) {
+        Ok(()) => {}
+        Err(UrlRefusal::Invalid) => {
+            let err = CdpError::InvalidUrl(url_for_error(&body.url));
+            return Err(api_error(StatusCode::BAD_REQUEST, err.to_string()));
+        }
+        Err(UrlRefusal::NonWebScheme(scheme)) => {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "navigating to `{scheme}:` URLs is disabled: only web URLs (http, https, \
+                     data, blob, javascript, about:blank) are allowed, because other schemes \
+                     can reach this machine's files, browser internals or installed \
+                     applications. Start the server with --allow-local-urls to lift this"
+                ),
+            ));
+        }
     }
 
     let guard = lock_session(&state, id).await?;

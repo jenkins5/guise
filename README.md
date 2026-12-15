@@ -34,11 +34,13 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 
 > Note: Launching stock Chrome/Chromium is refused by default because `--fingerprint` flags would be silently ignored. Pass `--allow-stock-chromium` only for non-stealth local testing.
 
+> Note: The server only starts on a non-loopback address when an API token is set. See [Security](#security) before exposing it.
+
 ## HTTP API (Phase 1)
 
 | Endpoint | Description |
 | :--- | :--- |
-| `GET /health` | Host OS, idle TTL, and live browser pool statistics. |
+| `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), and proxy metrics. Never waits for a busy session. |
 | `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Persistent profiles](#persistent-profiles)). |
@@ -78,12 +80,13 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 
 - `wait_until` says how far the page has to get: `commit` (the server answered and the new document is showing), `domcontentloaded` (parsed; images and frames may still be loading) or `load` (the default).
 - `timeout_ms` (default 30000, 1 to 600000) bounds the whole call, from the request to the `wait_until` point.
-- The answer is `{"frameId", "loaderId", "isDownload", "outcome"}`. `outcome` tells what the navigation was: `document` (a new document, loaded up to `wait_until`), `same_document` (only the `#fragment` changed), `download` (the page stays where it was) or `script` (a `javascript:` URL ran in the page). The last three load no document and return at once.
+- The answer is `{"frameId", "loaderId", "isDownload", "outcome"}`. `outcome` tells what the navigation was: `document` (a new document, loaded up to `wait_until`), `same_document` (only the `#fragment` changed), `download` (the page stays where it was, and the file is not saved: see [Security](#security)) or `script` (a `javascript:` URL ran in the page). The last three load no document and return at once.
 
 | Status | Meaning |
 | :--- | :--- |
 | `200` | The navigation did what was asked. An HTTP error page (404, 500) is still a loaded document. |
 | `400` | The URL is not valid (no scheme, say), or `timeout_ms` is out of range. |
+| `403` | The URL is not a web URL (`file://`, `chrome://`, a custom protocol) and the server was not started with `--allow-local-urls`. |
 | `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. |
 | `504` | `timeout_ms` ran out; the message says whether the server had answered. |
 | `410` | The browser is gone; the session has been closed. |
@@ -101,13 +104,17 @@ The wait follows the main frame: a page that redirects from script before it has
 
 ## Persistent Profiles
 
-Pass `profile_dir` to `POST /v1/sessions` to keep an identity's cookies, `localStorage` and IndexedDB between sessions:
+Start the server with a directory to keep profiles in, then pass a name inside it as `profile_dir` to `POST /v1/sessions` to keep an identity's cookies, `localStorage` and IndexedDB between sessions:
 
 ```bash
+guise serve --profile-root /var/lib/guise/profiles   # or GUISE_PROFILE_ROOT
+
 curl -X POST http://127.0.0.1:8787/v1/sessions \
   -H 'content-type: application/json' \
-  -d '{"generate_options": {"seed": 1000}, "profile_dir": "/var/lib/guise/profiles/account-1"}'
+  -d '{"generate_options": {"seed": 1000}, "profile_dir": "account-1"}'
 ```
+
+- `profile_dir` is a name or relative path (`team-a/account-1`) under `--profile-root`. An absolute path, `..`, or a symbolic link that leads out of the root answers `400`, and so does any `profile_dir` when the server has no `--profile-root`. Clients therefore cannot open other directories of the host as a browser profile, your own Chrome profile for one.
 
 - The session gets a browser process of its own (also in `shared` mode) and runs in that browser's default context, so its data is written to the directory. The response and `GET /v1/sessions` report `"persistent": true`.
 - The directory is created if missing and is never deleted. Reuse the same seed with it, so the stored identity keeps the same fingerprint.
@@ -115,6 +122,19 @@ curl -X POST http://127.0.0.1:8787/v1/sessions \
 - Data is saved when the session is closed (`DELETE`, idle TTL or server shutdown): the browser is asked to exit normally and is given 10 seconds before it is killed. If the browser crashes or is killed, cookies and `localStorage` written in the last moments can be lost.
 - Cookies without an expiry date (session cookies) are not kept, the same as when a regular browser is restarted.
 - A `proxy` or `blocked_domains` setting applies to the whole browser process of that session.
+
+## Security
+
+A session is a browser running on the host with the rights of the user who started `guise`, so the control API is as sensitive as a shell on that machine.
+
+- **Authentication.** `--api-token <TOKEN>` (or `GUISE_API_TOKEN`) makes every `/v1` request require `Authorization: Bearer <TOKEN>`; anything else answers `401`. `GET /health` stays open for liveness probes. Use a long random token (`openssl rand -hex 32`); prefer the environment variable, since command-line arguments are visible to other users of the machine. Traffic is plain HTTP: put a TLS-terminating proxy in front when the token crosses a network.
+- **Non-loopback addresses need a token.** `guise serve --bind 0.0.0.0:8787` without one refuses to start. `--allow-unauthenticated` overrides that for networks you fully trust.
+- **Loopback without a token** (the default) answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`; another `Host` answers `403`. That stops a web page open in a browser on the same machine from reaching the API through DNS rebinding. Behind a reverse proxy or port forward that sends another host name, set a token.
+- **Web URLs only.** Sessions navigate to `http`, `https`, `data`, `blob` and `javascript` URLs and `about:blank`. `file://`, `view-source:`, `chrome://` and custom protocols answer `403`, because they read the host's files, expose browser internals or launch installed applications. `--allow-local-urls` lifts this and lets API clients read local files.
+- **Downloads are not saved.** The browser is told to refuse them; otherwise they would land in the downloads folder of the user running `guise`.
+- **Profiles stay under `--profile-root`** (see [Persistent profiles](#persistent-profiles)).
+
+What this does not cover: each browser's DevTools port and each session's proxy bridge listen on `127.0.0.1` without credentials, so other local users of a shared machine can reach them. Run `guise` on a host, container or VM that only you can log in to.
 
 ## Operational Behaviour
 

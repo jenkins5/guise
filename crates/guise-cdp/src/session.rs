@@ -96,6 +96,20 @@ impl StealthCdpClient {
             .ok_or_else(|| CdpError::UnexpectedResponse("missing browserContextId".to_string()))
     }
 
+    /// Makes the browser refuse downloads in one browser context, or in the default
+    /// context when `browser_context_id` is `None`. Without this, a download a page or a
+    /// client starts is written to the downloads folder of the user running the browser.
+    pub async fn deny_downloads(&self, browser_context_id: Option<&str>) -> Result<(), CdpError> {
+        let mut params = json!({ "behavior": "deny" });
+        if let Some(id) = browser_context_id {
+            params["browserContextId"] = Value::String(id.to_string());
+        }
+        let _ = self
+            .browser_command("Browser.setDownloadBehavior", Some(params))
+            .await?;
+        Ok(())
+    }
+
     pub async fn dispose_browser_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
         let _ = self
             .browser_command(

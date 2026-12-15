@@ -82,7 +82,7 @@ pub struct Navigation {
 }
 
 /// Shortens a URL for use in an error message.
-pub(crate) fn url_for_error(url: &str) -> String {
+pub fn url_for_error(url: &str) -> String {
     if url.len() <= MAX_URL_IN_ERROR {
         return url.to_string();
     }

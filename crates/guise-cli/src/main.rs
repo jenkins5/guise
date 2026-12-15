@@ -1,3 +1,4 @@
+mod access;
 mod server;
 
 use std::net::SocketAddr;
@@ -15,6 +16,8 @@ use guise_profile::{
 };
 use guise_proxy::ProxyPolicy;
 use tracing_subscriber::EnvFilter;
+
+use crate::access::{AccessOptions, AccessPolicy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -88,6 +91,22 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
+        /// Require `Authorization: Bearer <TOKEN>` on every `/v1` request. Needed to serve
+        /// on anything but loopback.
+        #[arg(long, env = "GUISE_API_TOKEN", hide_env_values = true)]
+        api_token: Option<String>,
+        /// Serve on a non-loopback address without a token. Anyone who can reach the
+        /// port can then drive browsers on this machine.
+        #[arg(long)]
+        allow_unauthenticated: bool,
+        /// Directory that holds persistent profiles. A session's `profile_dir` is a name
+        /// inside it; without this option persistent profiles are disabled.
+        #[arg(long, env = "GUISE_PROFILE_ROOT")]
+        profile_root: Option<PathBuf>,
+        /// Let sessions navigate to URLs that reach this machine (`file://`, `chrome://`,
+        /// `view-source:`). API clients can then read local files.
+        #[arg(long)]
+        allow_local_urls: bool,
         #[arg(long, env = "GUISE_BROWSER_PATH")]
         browser_path: Option<PathBuf>,
         /// Allow launching stock Chrome/Chromium when fingerprint-chromium is unavailable (spoofing will NOT take effect).
@@ -202,6 +221,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         Commands::Serve {
             bind,
+            api_token,
+            allow_unauthenticated,
+            profile_root,
+            allow_local_urls,
             browser_path,
             allow_stock_chromium,
             isolation,
@@ -214,6 +237,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_sandbox,
             block_domains,
         } => {
+            // Checked before any browser is started: an unsafe setup should not run at all.
+            let access = match AccessPolicy::new(
+                bind,
+                AccessOptions {
+                    api_token,
+                    allow_unauthenticated,
+                    profile_root,
+                    allow_local_urls,
+                },
+            ) {
+                Ok(access) => access,
+                Err(reason) => {
+                    eprintln!("error: {reason}");
+                    std::process::exit(2);
+                }
+            };
+
             let pool = BrowserPool::new(PoolConfig {
                 executable_path: browser_path,
                 allow_stock_chromium,
@@ -230,7 +270,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 },
             });
-            server::run_server(bind, pool, Duration::from_secs(session_idle_ttl_secs)).await?;
+            server::run_server(
+                bind,
+                pool,
+                Duration::from_secs(session_idle_ttl_secs),
+                access,
+            )
+            .await?;
         }
     }
 

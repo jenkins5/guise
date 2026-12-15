@@ -458,13 +458,17 @@ impl BrowserPool {
         // still dispose it.
         let mut created_context: Option<String> = None;
         let setup_res: Result<(String, TargetSession), PoolError> = async {
+            // Downloads are refused before any page can start one: they would be written
+            // to the downloads folder of whoever runs this process.
             let (target_id, ctx_id) = if dedicated {
+                cdp.deny_downloads(None).await?;
                 default_context_page(&cdp).await?
             } else {
                 let ctx_id = cdp
                     .create_browser_context(context_proxy.as_deref())
                     .await?;
                 created_context = Some(ctx_id.clone());
+                cdp.deny_downloads(Some(&ctx_id)).await?;
                 let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
                 (target_id, ctx_id)
             };
