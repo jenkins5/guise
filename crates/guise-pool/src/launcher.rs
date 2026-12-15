@@ -106,10 +106,7 @@ impl BrowserInstance {
         base_profile: FingerprintProfile,
         config: &LaunchConfig,
     ) -> Result<Self, PoolError> {
-        let capabilities = match &config.executable_path {
-            Some(path) if path.exists() => probe_browser_binary(path),
-            _ => discover_chromium_binary().ok_or(PoolError::BrowserNotFound)?,
-        };
+        let capabilities = resolve_browser_binary(config.executable_path.as_deref())?;
 
         if !capabilities.supports_fingerprint_switches {
             if !config.allow_stock_chromium {
@@ -462,16 +459,93 @@ fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
     }
 }
 
-/// Discovers a Chromium binary across macOS, Linux, and Windows, preferring any
-/// detected `fingerprint-chromium` build over stock Chrome/Chromium.
-pub fn discover_chromium_binary() -> Option<BrowserCapabilities> {
-    if let Ok(env_path) = std::env::var("GUISE_BROWSER_PATH") {
-        let p = PathBuf::from(env_path);
-        if p.exists() {
-            return Some(probe_browser_binary(&p));
+/// Environment variable that names the browser binary to launch.
+pub const BROWSER_PATH_ENV: &str = "GUISE_BROWSER_PATH";
+
+/// The browser binary that was asked for by name, if any: `explicit` (a `--browser-path`,
+/// say), or else the `GUISE_BROWSER_PATH` environment variable. An empty path counts as
+/// not given.
+///
+/// Such a path is either usable or an error. Another browser is never used in its place:
+/// whoever names a browser expects that browser, and a different one would report a
+/// different fingerprint without any sign that something is off.
+///
+/// The returned path is absolute, so it launches the same file from any directory.
+pub fn requested_browser_path(explicit: Option<&Path>) -> Result<Option<PathBuf>, PoolError> {
+    let from_env = std::env::var_os(BROWSER_PATH_ENV).map(PathBuf::from);
+    let requested = explicit
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            from_env
+                .as_deref()
+                .filter(|path| !path.as_os_str().is_empty())
+        });
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+
+    let unusable = |reason: String| PoolError::BrowserPathUnusable {
+        path: requested.to_path_buf(),
+        reason,
+    };
+    check_browser_path(requested).map_err(unusable)?;
+    std::path::absolute(requested)
+        .map(Some)
+        .map_err(|err| unusable(err.to_string()))
+}
+
+/// Says why `path` cannot be launched as a browser, if it cannot.
+fn check_browser_path(path: &Path) -> Result<(), String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("it does not exist".to_string());
         }
+        Err(err) => return Err(err.to_string()),
+    };
+
+    if metadata.is_dir() {
+        // The usual slip on macOS: naming the application instead of the program in it.
+        let inside_bundle = std::fs::read_dir(path.join("Contents").join("MacOS"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|inner| inner.is_file())
+            });
+        return Err(match inside_bundle {
+            Some(inner) => format!(
+                "it is an application bundle, not an executable; use `{}`",
+                inner.display()
+            ),
+            None => "it is a directory, not an executable".to_string(),
+        });
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err("it is not executable".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Picks the browser binary to launch and inspects it: the one that was asked for (see
+/// [`requested_browser_path`]), or, when none was, the first usable one among the usual
+/// install locations.
+pub fn resolve_browser_binary(explicit: Option<&Path>) -> Result<BrowserCapabilities, PoolError> {
+    match requested_browser_path(explicit)? {
+        Some(path) => Ok(probe_browser_binary(&path)),
+        None => discover_installed_browser().ok_or(PoolError::BrowserNotFound),
+    }
+}
+
+/// Searches the usual install locations on macOS, Linux, and Windows, preferring any
+/// detected `fingerprint-chromium` build over stock Chrome/Chromium.
+fn discover_installed_browser() -> Option<BrowserCapabilities> {
     let candidates: &[&str] = {
         #[cfg(target_os = "macos")]
         {
@@ -552,6 +626,95 @@ mod tests {
             Some("ws://127.0.0.1:54321/devtools/browser/abc-123")
         );
         assert_eq!(extract_devtools_ws_url("unrelated log"), None);
+    }
+
+    /// An executable file in `dir`.
+    fn fake_browser(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        File::create(&path)
+            .unwrap()
+            .write_all(b"#!/bin/sh\n")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    fn refusal(path: &Path) -> String {
+        match requested_browser_path(Some(path)) {
+            Err(err @ PoolError::BrowserPathUnusable { .. }) => err.to_string(),
+            other => panic!("expected {} to be refused, got {other:?}", path.display()),
+        }
+    }
+
+    #[test]
+    fn a_requested_browser_path_that_exists_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(dir.path(), "chromium");
+        assert_eq!(
+            requested_browser_path(Some(&browser)).unwrap(),
+            Some(browser.clone())
+        );
+        let resolved = resolve_browser_binary(Some(&browser)).unwrap();
+        assert_eq!(resolved.path, browser);
+        assert_eq!(resolved.kind, BrowserKind::StockChromium);
+    }
+
+    #[test]
+    fn a_requested_browser_path_that_cannot_be_used_is_an_error_not_a_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("no-such-browser");
+        let message = refusal(&missing);
+        assert!(message.contains("it does not exist"), "{message}");
+        assert!(message.contains("no other browser is tried"), "{message}");
+        assert!(
+            message.contains(&missing.display().to_string()),
+            "{message}"
+        );
+        // Launching and inspecting refuse it the same way instead of discovering another.
+        assert!(matches!(
+            resolve_browser_binary(Some(&missing)),
+            Err(PoolError::BrowserPathUnusable { .. })
+        ));
+
+        let message = refusal(dir.path());
+        assert!(message.contains("it is a directory"), "{message}");
+
+        let bundle = dir.path().join("Chromium.app");
+        std::fs::create_dir_all(bundle.join("Contents").join("MacOS")).unwrap();
+        let inner = fake_browser(&bundle.join("Contents").join("MacOS"), "Chromium");
+        let message = refusal(&bundle);
+        assert!(message.contains("application bundle"), "{message}");
+        assert!(message.contains(&inner.display().to_string()), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_requested_browser_path_that_is_not_executable_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = fake_browser(dir.path(), "notes.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let message = refusal(&file);
+        assert!(message.contains("it is not executable"), "{message}");
+    }
+
+    #[test]
+    fn a_relative_browser_path_is_made_absolute() {
+        // The test binary itself: a file that surely exists, named relative to here.
+        let exe = std::env::current_exe().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let Ok(relative) = exe.strip_prefix(&cwd) else {
+            return; // built outside the working directory
+        };
+        assert_eq!(
+            requested_browser_path(Some(relative)).unwrap(),
+            Some(cwd.join(relative))
+        );
     }
 
     #[test]

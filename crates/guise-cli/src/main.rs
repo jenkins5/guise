@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use guise_pool::{
-    BrowserKind, BrowserPool, IsolationMode, PoolConfig, discover_chromium_binary,
-    probe_browser_binary,
+    BrowserKind, BrowserPool, IsolationMode, PoolConfig, PoolError, requested_browser_path,
+    resolve_browser_binary,
 };
 use guise_profile::{
     GenerateOptions, LaunchArgOptions, Platform, ProfileGenerator, to_chromium_args,
@@ -68,7 +68,9 @@ impl From<CliIsolation> for IsolationMode {
 enum Commands {
     /// Inspect host environment and verify whether a patched `fingerprint-chromium` binary is installed.
     Doctor {
-        #[arg(long, env = "GUISE_BROWSER_PATH")]
+        /// Browser binary to inspect. A path that cannot be used is reported as such;
+        /// no other browser is looked for.
+        #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = browser_path_arg())]
         browser_path: Option<PathBuf>,
     },
 
@@ -107,7 +109,9 @@ enum Commands {
         /// `view-source:`). API clients can then read local files.
         #[arg(long)]
         allow_local_urls: bool,
-        #[arg(long, env = "GUISE_BROWSER_PATH")]
+        /// Browser binary to launch. The server refuses to start if it cannot be used;
+        /// without this option the usual install locations are searched.
+        #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = browser_path_arg())]
         browser_path: Option<PathBuf>,
         /// Allow launching stock Chrome/Chromium when fingerprint-chromium is unavailable (spoofing will NOT take effect).
         #[arg(long)]
@@ -140,6 +144,14 @@ enum Commands {
     },
 }
 
+/// Accepts any browser path, the empty one included: an environment variable that is set
+/// but empty means "not given", which the default path parser would reject as a missing
+/// value.
+fn browser_path_arg() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser;
+    clap::builder::OsStringValueParser::new().map(PathBuf::from)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -153,21 +165,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Doctor { browser_path } => {
             let host = Platform::current_host();
-            let detected = match browser_path {
-                Some(p) if p.exists() => Some(probe_browser_binary(&p)),
-                _ => discover_chromium_binary(),
+            // The same choice `serve` makes: a browser that was named is the one reported
+            // on, and a path that cannot be used is the finding, not a reason to go and
+            // look for another browser.
+            let resolved = resolve_browser_binary(browser_path.as_deref());
+            let hint = match &resolved {
+                Err(PoolError::BrowserNotFound) => "No Chromium binary found. Install fingerprint-chromium and set GUISE_BROWSER_PATH.".to_string(),
+                Err(err) => err.to_string(),
+                Ok(c) if c.kind == BrowserKind::StockChromium => {
+                    "Stock Chrome/Chromium detected: `--fingerprint` switches will be ignored! Install fingerprint-chromium (recommended) or pass `--allow-stock-chromium` for non-stealth testing.".to_string()
+                }
+                Ok(_) => "Patched fingerprint-chromium binary verified and ready.".to_string(),
             };
-
+            let detected = resolved.ok();
             let ready = detected
                 .as_ref()
                 .is_some_and(|c| c.supports_fingerprint_switches);
-            let hint = match &detected {
-                None => "No Chromium binary found. Install fingerprint-chromium and set GUISE_BROWSER_PATH.",
-                Some(c) if c.kind == BrowserKind::StockChromium => {
-                    "Stock Chrome/Chromium detected: `--fingerprint` switches will be ignored! Install fingerprint-chromium (recommended) or pass `--allow-stock-chromium` for non-stealth testing."
-                }
-                Some(_) => "Patched fingerprint-chromium binary verified and ready.",
-            };
 
             let report = serde_json::json!({
                 "host_os": host,
@@ -250,6 +263,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(access) => access,
                 Err(reason) => {
                     eprintln!("error: {reason}");
+                    std::process::exit(2);
+                }
+            };
+
+            // A browser that was named has to be there. Finding that out only when the
+            // first session is created, or quietly running some other browser, would be
+            // worse than not starting.
+            let browser_path = match requested_browser_path(browser_path.as_deref()) {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("error: {err}");
                     std::process::exit(2);
                 }
             };

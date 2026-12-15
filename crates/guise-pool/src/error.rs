@@ -10,6 +10,11 @@ pub enum PoolError {
     #[error("no Chromium or fingerprint-chromium binary found; set GUISE_BROWSER_PATH or pass --browser-path")]
     BrowserNotFound,
     #[error(
+        "browser path `{}` cannot be used: {reason}. It was set explicitly (--browser-path or GUISE_BROWSER_PATH), so no other browser is tried",
+        .path.display()
+    )]
+    BrowserPathUnusable { path: PathBuf, reason: String },
+    #[error(
         "binary `{path}` is stock Chromium/Chrome without `--fingerprint` patch support; install fingerprint-chromium or opt in explicitly with --allow-stock-chromium"
     )]
     UnsupportedBrowser { path: PathBuf },

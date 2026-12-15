@@ -34,6 +34,8 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 
 > Note: Launching stock Chrome/Chromium is refused by default because `--fingerprint` flags would be silently ignored. Pass `--allow-stock-chromium` only for non-stealth local testing.
 
+> Note: A browser named with `--browser-path` or `GUISE_BROWSER_PATH` is the only one used. If that path does not exist, is a directory (such as a macOS `.app` bundle rather than the executable inside it) or is not executable, `serve` refuses to start and `doctor` reports the problem; no other browser is tried. Only without a path are the usual install locations searched.
+
 > Note: The server only starts on a non-loopback address when an API token is set. See [Security](#security) before exposing it.
 
 ## HTTP API (Phase 1)
@@ -49,7 +51,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | Dispatch `move` (Bezier path), `click`, or `wheel` input events. |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
-| `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. |
+| `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. Does not wait for an operation running on the session (see [Operational Behaviour](#operational-behaviour)). |
 
 ## Isolation Modes and Fidelity
 
@@ -174,6 +176,7 @@ What this does not cover: each browser's DevTools port and each session's proxy 
 
 - **Capacity and queueing**: when every slot is taken, `POST /v1/sessions` waits up to `--acquire-timeout-secs` (default 30, `0` fails immediately) for one to free up, then answers `503`. `GET /health` reports the queue length as `pool.waiting_requests`. Concurrent requests that arrive while a shared worker is still starting wait for it instead of failing.
 - **Abandoned requests**: session setup keeps running if the client disconnects mid-request; the half-built session is torn down and its slot returned to the pool.
+- **Deleting a busy session**: `DELETE /v1/sessions/{id}` takes effect at once, even in the middle of a navigation. The request that was running on the session, and any queued behind it, answer `410 Gone`.
 - **Browser crashes**: a session whose browser has died is closed automatically (within about 2 seconds, or on its next request). Requests against it answer `410 Gone`, after that `404`. Its capacity is released, so a replacement can be created right away.
 - **Shutdown**: `SIGINT`, `SIGTERM` and `SIGHUP` all stop the server gracefully: queued requests get `503`, every browser process tree is killed and ephemeral profile directories are removed. A `SIGKILL` of `guise` itself cannot be intercepted; on macOS and Windows the browsers it started keep running in that case.
 - **Large CDP messages**: responses up to 256 MiB are accepted (for example big `eval` results). Chromium does not deliver anything larger; such a call times out with `502` and the session stays usable.

@@ -22,7 +22,7 @@ use guise_profile::{
 };
 use guise_proxy::{ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -47,6 +47,9 @@ struct SessionSlot {
     last_active: std::sync::Mutex<Instant>,
     /// `None` once the session has been closed.
     op: Arc<Mutex<Option<SessionHandle>>>,
+    /// Turns `true` when the session is about to be closed. An operation running on it
+    /// gives up at that point, so closing never waits for a navigation to finish.
+    closing: watch::Sender<bool>,
 }
 
 /// The facts about a session that never change while it is open.
@@ -80,7 +83,24 @@ impl SessionSlot {
             created_at: now,
             last_active: std::sync::Mutex::new(now),
             op: Arc::new(Mutex::new(Some(handle))),
+            closing: watch::Sender::new(false),
         }
+    }
+
+    /// Tells whatever is running on the session to give up.
+    fn begin_close(&self) {
+        self.closing.send_replace(true);
+    }
+
+    fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    /// Resolves once the session is being closed.
+    async fn closing(&self) {
+        let mut closing = self.closing.subscribe();
+        // The sender lives in `self`, so this cannot fail while it is awaited.
+        let _ = closing.wait_for(|closing| *closing).await;
     }
 
     fn touch(&self) {
@@ -115,6 +135,27 @@ impl SessionGuard {
     fn take_handle(&mut self) -> Option<SessionHandle> {
         self.op.take()
     }
+
+    /// Runs one browser operation on the session, abandoning it if the session is closed
+    /// in the meantime.
+    async fn run<T>(
+        &self,
+        operation: impl Future<Output = Result<T, CdpError>>,
+    ) -> Result<T, OperationError> {
+        tokio::select! {
+            biased;
+            result = operation => result.map_err(OperationError::Browser),
+            () = self.slot.closing() => Err(OperationError::SessionClosing),
+        }
+    }
+}
+
+/// Why a browser operation on a session produced no result.
+enum OperationError {
+    /// The browser reported a failure, or could not be reached.
+    Browser(CdpError),
+    /// The session was closed while the operation ran.
+    SessionClosing,
 }
 
 impl Drop for SessionGuard {
@@ -598,7 +639,7 @@ async fn lock_session(state: &AppState, id: Uuid) -> Result<SessionGuard, ApiErr
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
 
     let op = Arc::clone(&slot.op).lock_owned().await;
-    if op.is_none() {
+    if op.is_none() || slot.is_closing() {
         return Err(api_error(
             StatusCode::GONE,
             format!("session {id} already closed"),
@@ -614,16 +655,25 @@ async fn lock_session(state: &AppState, id: Uuid) -> Result<SessionGuard, ApiErr
 /// closed here (freeing its pool slot) and reported as `410 Gone`. Otherwise the session
 /// stays open: a request the browser could not be asked to carry out is `400 Bad Request`,
 /// a navigation that ran out of time is `504 Gateway Timeout`, and any other failure is
-/// `502 Bad Gateway`.
+/// `502 Bad Gateway`. An operation cut short because the session was deleted is `410 Gone`
+/// as well.
 async fn settle<T>(
     state: &AppState,
     id: Uuid,
     mut guard: SessionGuard,
-    result: Result<T, CdpError>,
+    result: Result<T, OperationError>,
 ) -> Result<T, ApiError> {
     let err = match result {
         Ok(value) => return Ok(value),
-        Err(err) => err,
+        Err(OperationError::Browser(err)) => err,
+        Err(OperationError::SessionClosing) => {
+            // Released at once: the request closing the session is waiting for it.
+            drop(guard);
+            return Err(api_error(
+                StatusCode::GONE,
+                format!("session {id} was closed while this request was running"),
+            ));
+        }
     };
     // The request itself was wrong; the browser did nothing.
     if matches!(err, CdpError::UnsupportedKey(_) | CdpError::InvalidUrl(_)) {
@@ -700,21 +750,16 @@ async fn navigate_session(
     }
 
     let guard = lock_session(&state, id).await?;
-    let proxy_metrics = guard
-        .handle()
-        .proxy_bridge()
-        .map(|bridge| bridge.metrics());
+    let proxy_metrics = guard.handle().proxy_bridge().map(|bridge| bridge.metrics());
     let proxy_failures = |metrics: &ProxyMetrics| metrics.failed_requests.load(Ordering::Relaxed);
     let failures_before = proxy_metrics.as_deref().map(proxy_failures);
 
     let result = guard
-        .handle()
-        .target()
-        .navigate(
+        .run(guard.handle().target().navigate(
             &body.url,
             body.wait_until,
             Duration::from_millis(body.timeout_ms),
-        )
+        ))
         .await;
 
     match settle(&state, id, guard, result).await {
@@ -722,8 +767,10 @@ async fn navigate_session(
         Err((status, Json(mut error))) => {
             // A request the proxy bridge could not forward reaches the browser as a bare
             // `ERR_TUNNEL_CONNECTION_FAILED` or the like; the bridge knows the reason.
-            let navigation_failed =
-                matches!(status, StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT);
+            let navigation_failed = matches!(
+                status,
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+            );
             if let Some(metrics) = proxy_metrics.as_deref().filter(|_| navigation_failed)
                 && Some(proxy_failures(metrics)) != failures_before
             {
@@ -745,7 +792,9 @@ async fn eval_session(
     Json(body): Json<EvalBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let guard = lock_session(&state, id).await?;
-    let result = guard.handle().target().eval_isolated(&body.expression).await;
+    let result = guard
+        .run(guard.handle().target().eval_isolated(&body.expression))
+        .await;
     let value = settle(&state, id, guard, result).await?;
     Ok(Json(serde_json::json!({ "value": value })))
 }
@@ -755,7 +804,7 @@ async fn screenshot_session(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     let guard = lock_session(&state, id).await?;
-    let result = guard.handle().target().screenshot_png().await;
+    let result = guard.run(guard.handle().target().screenshot_png()).await;
     let png = settle(&state, id, guard, result).await?;
 
     Ok((
@@ -807,31 +856,34 @@ async fn mouse_session(
 ) -> Result<StatusCode, ApiError> {
     let guard = lock_session(&state, id).await?;
     let target = guard.handle().target();
-    let result = match body {
-        MouseAction::Move {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            steps,
-        } => {
-            target
-                .human_move_mouse((from_x, from_y), (to_x, to_y), steps)
-                .await
+    let operation = async {
+        match body {
+            MouseAction::Move {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                steps,
+            } => {
+                target
+                    .human_move_mouse((from_x, from_y), (to_x, to_y), steps)
+                    .await
+            }
+            MouseAction::Click {
+                x,
+                y,
+                button,
+                click_count,
+            } => target.human_click(x, y, button, click_count).await,
+            MouseAction::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => target.mouse_wheel(x, y, delta_x, delta_y).await,
         }
-        MouseAction::Click {
-            x,
-            y,
-            button,
-            click_count,
-        } => target.human_click(x, y, button, click_count).await,
-        MouseAction::Wheel {
-            x,
-            y,
-            delta_x,
-            delta_y,
-        } => target.mouse_wheel(x, y, delta_x, delta_y).await,
     };
+    let result = guard.run(operation).await;
     settle(&state, id, guard, result).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -860,10 +912,13 @@ async fn keyboard_session(
 ) -> Result<StatusCode, ApiError> {
     let guard = lock_session(&state, id).await?;
     let target = guard.handle().target();
-    let result = match body {
-        KeyboardAction::Type { text, delay_ms } => target.human_type(&text, delay_ms).await,
-        KeyboardAction::Press { key } => target.press_key(&key).await,
+    let operation = async {
+        match body {
+            KeyboardAction::Type { text, delay_ms } => target.human_type(&text, delay_ms).await,
+            KeyboardAction::Press { key } => target.press_key(&key).await,
+        }
     };
+    let result = guard.run(operation).await;
     settle(&state, id, guard, result).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -879,6 +934,9 @@ async fn delete_session(
         .remove(&id)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
 
+    // Whatever is running on the session is abandoned rather than waited for: a navigation
+    // may take minutes, and its result is of no use to a session that is going away.
+    slot.begin_close();
     let handle = slot.op.lock().await.take();
     if let Some(handle) = handle {
         handle.close().await;

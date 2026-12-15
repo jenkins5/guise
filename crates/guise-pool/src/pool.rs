@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::error::PoolError;
 use crate::launcher::{
-    BrowserInstance, BrowserKind, LaunchConfig, detect_browser_version, discover_chromium_binary,
+    BrowserInstance, BrowserKind, LaunchConfig, detect_browser_version, resolve_browser_binary,
 };
 
 /// Controls how sessions map onto underlying Chromium OS processes.
@@ -353,10 +353,11 @@ impl BrowserPool {
         self.inner
             .browser_version
             .get_or_init(|| async {
-                let path = match &self.inner.config.executable_path {
-                    Some(path) if path.exists() => path.clone(),
-                    _ => discover_chromium_binary()?.path,
-                };
+                // An unusable path is reported when a browser is launched; here it only
+                // means there is no version to read.
+                let path = resolve_browser_binary(self.inner.config.executable_path.as_deref())
+                    .ok()?
+                    .path;
                 let version = detect_browser_version(&path).await;
                 match &version {
                     Some(version) => info!(%version, "detected browser version"),
