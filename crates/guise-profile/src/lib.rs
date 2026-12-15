@@ -10,7 +10,8 @@ pub mod presets;
 
 pub use coherence::{CoherenceIssue, CoherenceSeverity, validate_coherence};
 pub use devices::{
-    expected_webgl_renderer, plausible_hardware_concurrency, seed_fits_a_real_device,
+    SMALLEST_DISPLAY_LIMIT, expected_webgl_renderer, plausible_hardware_concurrency,
+    seed_fits_a_real_device,
 };
 pub use launch_args::{
     BrandVersion, ContextOverride, LaunchArgOptions, UserAgentMetadata, screen_info_switch,

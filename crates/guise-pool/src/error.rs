@@ -20,6 +20,8 @@ pub enum PoolError {
         "binary `{path}` is stock Chromium/Chrome without `--fingerprint` patch support; install fingerprint-chromium or opt in explicitly with --allow-stock-chromium"
     )]
     UnsupportedBrowser { path: PathBuf },
+    #[error("generate_options cannot be used: {0}")]
+    InvalidGenerateOptions(String),
     #[error("profile failed coherence check: {0:?}")]
     IncoherentProfile(Vec<CoherenceIssue>),
     #[error("IO error: {0}")]

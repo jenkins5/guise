@@ -442,15 +442,17 @@ struct GenerateProfileResponse {
 async fn generate_profile(
     State(state): State<AppState>,
     Json(mut opts): Json<GenerateOptions>,
-) -> Json<GenerateProfileResponse> {
+) -> Result<Json<GenerateProfileResponse>, ApiError> {
+    opts.validate()
+        .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?;
     // Same defaults as a session would get, so the previewed profile is the one used.
     state.pool.complete_generate_options(&mut opts).await;
     let profile = ProfileGenerator::generate(opts);
     let coherence_issues = validate_coherence(&profile, Platform::current_host());
-    Json(GenerateProfileResponse {
+    Ok(Json(GenerateProfileResponse {
         profile,
         coherence_issues,
-    })
+    }))
 }
 
 #[derive(Serialize)]
@@ -602,6 +604,7 @@ async fn create_session(
             error!("failed to acquire session: {e}");
             let status = match e {
                 guise_pool::PoolError::IncoherentProfile(_)
+                | guise_pool::PoolError::InvalidGenerateOptions(_)
                 | guise_pool::PoolError::UnsupportedBrowser { .. }
                 | guise_pool::PoolError::ProfileDirUnusable { .. }
                 | guise_pool::PoolError::Cdp(CdpError::InvalidOverride { .. }) => {

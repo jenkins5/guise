@@ -298,6 +298,9 @@ impl BrowserPool {
             Some(profile) => profile,
             None => {
                 let mut options = generate_options;
+                options
+                    .validate()
+                    .map_err(PoolError::InvalidGenerateOptions)?;
                 self.complete_generate_options(&mut options).await;
                 ProfileGenerator::generate(options)
             }

@@ -43,7 +43,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | Endpoint | Description |
 | :--- | :--- |
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
-| `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. |
+| `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `chromium_version`, `max_display_pixels`, ...). |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), and proxy metrics. Never waits for a busy session. |
 | `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Proxies](#proxies) and [Persistent profiles](#persistent-profiles)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
@@ -87,6 +87,16 @@ Common configurations are drawn more often than rare ones. Counting display, cor
 - A profile of your own whose `hardware_concurrency` does not occur with the seed's GPU gets a `hardware_concurrency_gpu_mismatch` warning the same way.
 - In `shared` mode the GPU, memory and OS release that a page sees are those of the worker's first profile, so they need not fit the session's own core count and display.
 - The Windows display list leaves out settings whose size in CSS pixels is not a whole number, such as a 2560x1600 panel at 150%.
+- **`max_display_pixels` keeps large displays out**, for when memory matters more than variety (see [Memory](#memory)). It is a field of `generate_options` and counts the pixels of the panel, `screen.width * devicePixelRatio` times the same for the height:
+
+  | `max_display_pixels` | Largest display | What is left |
+  | :--- | :--- | :--- |
+  | not set | 5120x2880 | everything |
+  | `8294400` | 3840x2160 | no 5K display and so no iMac; every MacBook stays |
+  | `3686400` | 2560x1440 | no 4K or ultrawide monitor and no high-density laptop panel; on macOS only the Mac mini on a monitor |
+  | `2073600` | 1920x1080 | the lowest value accepted (`400` below it); on macOS only the Mac mini on a 1920x1080 monitor |
+
+  The limit is part of what a seed stands for: the same seed gives a different display, and on macOS a different Mac, under a different limit. Set it when an identity is created, and keep the returned `profile` afterwards. It has no effect on a `profile` you send yourself.
 
 ## Memory
 
@@ -113,7 +123,7 @@ What comes on top:
 | 2560x1440 at 150% (4K monitor) | 205 MB | 319 MB |
 | 2560x1440 at 2x (5K display) | 224 MB | 422 MB |
 
-To get by with less: use `shared` mode where its lower fidelity is acceptable, lower `--max-browsers`, or send a `profile` of your own with a smaller screen. guise already starts the browser with its caches and background services cut down and without Chromium's spare renderer process, which saves about 25 MB per browser and makes a navigation to another site take some 30 ms longer.
+To get by with less: use `shared` mode where its lower fidelity is acceptable, lower `--max-browsers`, or keep large displays out of generated profiles with `"generate_options": {"max_display_pixels": 3686400}` (see [Generated Devices](#generated-devices)). guise already starts the browser with its caches and background services cut down and without Chromium's spare renderer process, which saves about 25 MB per browser and makes a navigation to another site take some 30 ms longer.
 
 ## Navigation
 

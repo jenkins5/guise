@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::devices::{SplitMix64, pick_device, seed_fits_a_real_device};
+use crate::devices::{SMALLEST_DISPLAY_LIMIT, SplitMix64, pick_device, seed_fits_a_real_device};
 use crate::locale::{
     accept_language_header, default_language_tags, is_valid_language_tag, language_tags,
 };
@@ -35,12 +35,36 @@ pub struct GenerateOptions {
     /// claimed version matches the engine. Defaults to the bundled `fingerprint-chromium` tag.
     #[serde(default)]
     pub chromium_version: Option<String>,
+    /// Largest display to generate, in physical pixels (`screen.width * devicePixelRatio`
+    /// times the same for the height), for when memory matters more than variety: what a
+    /// browser keeps per page grows with the display. `8294400` allows up to 3840x2160,
+    /// `3686400` up to 2560x1440; nothing below `2073600` (1920x1080) is accepted. It is
+    /// part of what a seed stands for: the same seed gives another device with another
+    /// limit.
+    #[serde(default)]
+    pub max_display_pixels: Option<u64>,
+}
+
+impl GenerateOptions {
+    /// Says what is wrong with options no device can be generated from. Language, time
+    /// zone and the like are not looked at here: they end up in the profile, where
+    /// `validate_coherence` finds them.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.max_display_pixels {
+            Some(limit) if limit < SMALLEST_DISPLAY_LIMIT => Err(format!(
+                "max_display_pixels is {limit}, but must be at least {SMALLEST_DISPLAY_LIMIT} (1920x1080): not every device comes with a smaller display"
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Synthesizes internally consistent Chromium device identities.
 pub struct ProfileGenerator;
 
 impl ProfileGenerator {
+    /// Builds a profile. Options that fail [`GenerateOptions::validate`] still give one: a
+    /// display limit nothing fits gives the smallest display the device has.
     pub fn generate(opts: GenerateOptions) -> FingerprintProfile {
         let id = Uuid::new_v4();
         let platform = opts.platform.unwrap_or_else(Platform::current_host);
@@ -48,7 +72,7 @@ impl ProfileGenerator {
         let seed = opts.seed.unwrap_or_else(|| random_seed(&id, platform));
 
         let mut rng = SplitMix64::new(seed as u64);
-        let device = pick_device(platform, seed, &mut rng);
+        let device = pick_device(platform, seed, &mut rng, opts.max_display_pixels);
 
         let (chromium_major, chromium_full_version) = opts
             .chromium_version
@@ -340,6 +364,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_display_limit_reaches_the_screen_of_the_profile() {
+        for platform in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            for seed in 1..=500 {
+                let options = GenerateOptions {
+                    seed: Some(seed),
+                    platform: Some(platform),
+                    max_display_pixels: Some(2560 * 1440),
+                    ..Default::default()
+                };
+                assert_eq!(options.validate(), Ok(()));
+                let screen = ProfileGenerator::generate(options).screen;
+                let side = |css: u32| (f64::from(css) * screen.device_scale_factor).round();
+                assert!(
+                    side(screen.width) * side(screen.height) <= 2560.0 * 1440.0,
+                    "{platform:?} seed {seed}: {screen:?}"
+                );
+                assert!(screen.avail_height < screen.height);
+            }
+        }
+    }
+
+    #[test]
+    fn a_display_limit_below_1920x1080_is_refused() {
+        let with_limit = |limit| GenerateOptions {
+            max_display_pixels: limit,
+            ..Default::default()
+        };
+        assert_eq!(with_limit(None).validate(), Ok(()));
+        assert_eq!(with_limit(Some(1920 * 1080)).validate(), Ok(()));
+        let reason = with_limit(Some(1920 * 1080 - 1)).validate().unwrap_err();
+        assert!(reason.contains("max_display_pixels"), "{reason}");
+        assert!(reason.contains("2073600"), "{reason}");
+    }
+
+    #[test]
+    fn options_without_a_display_limit_still_parse() {
+        let options: GenerateOptions = serde_json::from_str(r#"{"seed": 7}"#).unwrap();
+        assert_eq!(options.max_display_pixels, None);
+        let options: GenerateOptions =
+            serde_json::from_str(r#"{"max_display_pixels": 8294400}"#).unwrap();
+        assert_eq!(options.max_display_pixels, Some(3840 * 2160));
     }
 
     /// Fails when the device tables or the order of the draws change. Do that knowingly:

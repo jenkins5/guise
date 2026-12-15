@@ -53,6 +53,44 @@ pub(crate) struct Display {
     pub scale: f64,
 }
 
+impl Display {
+    /// Pixels of the panel itself, which is what the browser has to draw and keep.
+    pub fn physical_pixels(&self) -> u64 {
+        let side = |css: u32| (f64::from(css) * self.scale).round() as u64;
+        side(self.width) * side(self.height)
+    }
+}
+
+/// The lowest `max_display_pixels` the generator takes, a 1920x1080 panel: every GPU and
+/// every Mac in the tables is found with a display that fits it.
+pub const SMALLEST_DISPLAY_LIMIT: u64 = 1920 * 1080;
+
+/// Draws a display from `pool`, leaving out those with more pixels than `max_pixels`. If
+/// none fits, the smallest one is drawn.
+fn pick_display(rng: &mut SplitMix64, pool: Weighted<Display>, max_pixels: Option<u64>) -> Display {
+    let Some(limit) = max_pixels else {
+        return *rng.weighted(pool);
+    };
+    let fitting: Vec<_> = pool
+        .iter()
+        .filter(|(display, _)| display.physical_pixels() <= limit)
+        .copied()
+        .collect();
+    if fitting.is_empty() {
+        // One draw all the same, so that what is picked after the display does not move.
+        rng.weighted(pool);
+        return smallest(pool);
+    }
+    *rng.weighted(&fitting)
+}
+
+fn smallest(pool: Weighted<Display>) -> Display {
+    pool.iter()
+        .map(|(display, _)| *display)
+        .min_by_key(Display::physical_pixels)
+        .expect("display pools are not empty")
+}
+
 const fn display(width: u32, height: u32, scale: f64) -> Display {
     Display {
         width,
@@ -501,15 +539,20 @@ const LINUX_TOP_BAR: u32 = 32;
 // Selection
 // ---------------------------------------------------------------------------------------
 
-/// Picks the device a profile with this seed claims to be. The same seed and platform
-/// always give the same device.
-pub(crate) fn pick_device(platform: Platform, seed: u32, rng: &mut SplitMix64) -> Device {
+/// Picks the device a profile with this seed claims to be. The same seed, platform and
+/// display limit always give the same device.
+pub(crate) fn pick_device(
+    platform: Platform,
+    seed: u32,
+    rng: &mut SplitMix64,
+    max_display_pixels: Option<u64>,
+) -> Device {
     match platform {
         Platform::Windows => {
             let gpu = windows_gpu(seed);
             let cores = *rng.weighted(gpu.cores);
             let release = rng.weighted(gpu.releases);
-            let display = *rng.weighted(gpu.displays);
+            let display = pick_display(rng, gpu.displays, max_display_pixels);
             Device {
                 platform_version: release.platform_version.to_string(),
                 display,
@@ -524,12 +567,20 @@ pub(crate) fn pick_device(platform: Platform, seed: u32, rng: &mut SplitMix64) -
                 // the rest of the device is still made to fit the chip.
                 models = apple_chip(seed).models.iter().collect();
             }
+            if let Some(limit) = max_display_pixels {
+                // A Mac whose displays are all larger is not offered: an iMac has no small
+                // display to fall back to. If that leaves none, the limit cannot be met.
+                let fits = |model: &&MacModel| smallest(model.displays).physical_pixels() <= limit;
+                if models.iter().any(fits) {
+                    models.retain(fits);
+                }
+            }
             let models: Vec<_> = models
                 .into_iter()
                 .map(|model| (model, model.weight))
                 .collect();
             let model = *rng.weighted(&models);
-            let display = *rng.weighted(model.displays);
+            let display = pick_display(rng, model.displays, max_display_pixels);
             let releases: Vec<_> = MACOS_RELEASES
                 .iter()
                 .filter(|(version, _)| *version >= model.first_os)
@@ -547,7 +598,7 @@ pub(crate) fn pick_device(platform: Platform, seed: u32, rng: &mut SplitMix64) -
         Platform::Linux => {
             let cores = *rng.weighted(LINUX_CORES);
             let kernel = *rng.weighted(LINUX_KERNELS);
-            let display = *rng.weighted(LINUX_DISPLAYS);
+            let display = pick_display(rng, LINUX_DISPLAYS, max_display_pixels);
             Device {
                 platform_version: kernel.to_string(),
                 display,
@@ -741,7 +792,12 @@ mod tests {
     #[test]
     fn devices_are_built_around_the_gpu_the_browser_reports() {
         for seed in 1..=3000u32 {
-            let windows = pick_device(Platform::Windows, seed, &mut SplitMix64::new(seed.into()));
+            let windows = pick_device(
+                Platform::Windows,
+                seed,
+                &mut SplitMix64::new(seed.into()),
+                None,
+            );
             let allowed = plausible_hardware_concurrency(seed, Platform::Windows).unwrap();
             assert!(allowed.contains(&windows.cores), "seed {seed}: {windows:?}");
             // Chips that came out after Windows 10 stopped being sold do not run it.
@@ -756,7 +812,12 @@ mod tests {
             };
             assert_eq!(windows.reserved_height, taskbar, "seed {seed}");
 
-            let mac = pick_device(Platform::MacOs, seed, &mut SplitMix64::new(seed.into()));
+            let mac = pick_device(
+                Platform::MacOs,
+                seed,
+                &mut SplitMix64::new(seed.into()),
+                None,
+            );
             let chip = expected_webgl_renderer(seed, Platform::MacOs).unwrap();
             if chip.contains("Apple M2") {
                 assert_eq!(mac.cores, 8, "seed {seed}");
@@ -781,7 +842,12 @@ mod tests {
     #[test]
     fn an_eight_core_m4_is_only_ever_an_imac() {
         for seed in (2..=4000u32).step_by(2) {
-            let mac = pick_device(Platform::MacOs, seed, &mut SplitMix64::new(seed.into()));
+            let mac = pick_device(
+                Platform::MacOs,
+                seed,
+                &mut SplitMix64::new(seed.into()),
+                None,
+            );
             if mac.cores == 8 {
                 assert!(
                     IMAC_24.iter().any(|(display, _)| *display == mac.display),
@@ -800,7 +866,7 @@ mod tests {
         ] {
             let mut seen = std::collections::BTreeSet::new();
             for seed in 1..=20_000u32 {
-                let d = pick_device(platform, seed, &mut SplitMix64::new(seed.into()));
+                let d = pick_device(platform, seed, &mut SplitMix64::new(seed.into()), None);
                 seen.insert((
                     d.platform_version,
                     d.display.width,
@@ -816,5 +882,98 @@ mod tests {
                 seen.len()
             );
         }
+    }
+
+    const PLATFORMS: [Platform; 3] = [Platform::Windows, Platform::MacOs, Platform::Linux];
+
+    fn device(platform: Platform, seed: u32, limit: Option<u64>) -> Device {
+        pick_device(platform, seed, &mut SplitMix64::new(seed.into()), limit)
+    }
+
+    #[test]
+    fn a_display_limit_is_kept_by_every_seed() {
+        for limit in [SMALLEST_DISPLAY_LIMIT, 2560 * 1440, 3840 * 2160] {
+            for platform in PLATFORMS {
+                for seed in 0..5_000u32 {
+                    let display = device(platform, seed, Some(limit)).display;
+                    assert!(
+                        display.physical_pixels() <= limit,
+                        "{platform:?} seed {seed}: {display:?} is over {limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_limit_that_leaves_nothing_out_changes_nothing() {
+        for platform in PLATFORMS {
+            for seed in 0..5_000u32 {
+                assert_eq!(
+                    device(platform, seed, Some(u64::MAX)),
+                    device(platform, seed, None)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_display_limit_moves_only_the_display_on_windows_and_linux() {
+        for platform in [Platform::Windows, Platform::Linux] {
+            for seed in 0..5_000u32 {
+                let free = device(platform, seed, None);
+                let capped = device(platform, seed, Some(SMALLEST_DISPLAY_LIMIT));
+                assert_eq!(capped.cores, free.cores, "{platform:?} seed {seed}");
+                assert_eq!(capped.platform_version, free.platform_version);
+            }
+        }
+    }
+
+    #[test]
+    fn a_display_limit_leaves_out_the_macs_that_cannot_meet_it() {
+        let displays = |limit: u64| {
+            let mut seen = std::collections::BTreeSet::new();
+            for seed in 0..5_000u32 {
+                let d = device(Platform::MacOs, seed, Some(limit)).display;
+                seen.insert((d.width, d.height, (d.scale * 100.0) as u32));
+            }
+            seen
+        };
+        // Up to 3840x2160 there are still MacBooks, but no iMac: its panel is larger.
+        let up_to_4k = displays(3840 * 2160);
+        assert!(up_to_4k.contains(&(1470, 956, 200)));
+        assert!(up_to_4k.contains(&(1920, 1080, 200)));
+        assert!(!up_to_4k.contains(&(2240, 1260, 200)));
+        assert!(!up_to_4k.contains(&(2560, 1440, 200)));
+        // At the lowest limit only a Mac mini on a 1920x1080 monitor is left.
+        let lowest: Vec<_> = displays(SMALLEST_DISPLAY_LIMIT).into_iter().collect();
+        assert_eq!(lowest, [(1920, 1080, 100)]);
+    }
+
+    /// Only reached by callers that skip `GenerateOptions::validate`.
+    #[test]
+    fn a_limit_no_display_meets_gives_the_smallest_one_the_device_has() {
+        for platform in [Platform::Windows, Platform::Linux] {
+            for seed in 0..500u32 {
+                let pixels = device(platform, seed, Some(1)).display.physical_pixels();
+                assert!(pixels <= SMALLEST_DISPLAY_LIMIT, "{platform:?} seed {seed}");
+            }
+        }
+        // A Mac is still one of those the seed allows, on the smallest display it has.
+        for seed in 0..500u32 {
+            let mac = device(Platform::MacOs, seed, Some(1));
+            let offered = apple_chip(seed)
+                .models
+                .iter()
+                .any(|model| model.cores == mac.cores && smallest(model.displays) == mac.display);
+            assert!(offered, "seed {seed}: {mac:?}");
+        }
+    }
+
+    #[test]
+    fn physical_pixels_are_those_of_the_panel() {
+        assert_eq!(display(1536, 864, 1.25).physical_pixels(), 1920 * 1080);
+        assert_eq!(display(1470, 956, 2.0).physical_pixels(), 2940 * 1912);
+        assert_eq!(display(2560, 1440, 1.5).physical_pixels(), 3840 * 2160);
     }
 }

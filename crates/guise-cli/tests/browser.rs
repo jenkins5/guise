@@ -193,6 +193,32 @@ fn a_dedicated_page_reports_what_its_profile_says() {
 
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_display_limit_reaches_the_page() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--max-browsers", "2"]);
+    // Without a limit seed 2 is an iMac and seed 8 a Windows laptop on a 4K monitor.
+    for (platform, seed) in [("macos", 2), ("windows", 8)] {
+        let (id, created) = server.open(json!({
+            "generate_options": {
+                "seed": seed, "platform": platform, "max_display_pixels": 2_073_600
+            }
+        }));
+        assert_eq!(server.navigate(&id, &origin.url("/screen")).status, 200);
+        let panel = server.eval(
+            &id,
+            "Math.round(screen.width * devicePixelRatio) * Math.round(screen.height * devicePixelRatio)",
+        );
+        assert_eq!(
+            panel, 2_073_600,
+            "{platform}: {}",
+            created["profile"]["screen"]
+        );
+        assert_eq!(server.close(&id).status, 204);
+    }
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn shared_sessions_keep_their_own_storage_and_display() {
     let origin = Origin::start();
     let server = Server::with_browser(&["--isolation", "shared"]);

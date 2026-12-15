@@ -84,6 +84,10 @@ enum Commands {
         timezone: Option<String>,
         #[arg(long)]
         locale: Option<String>,
+        /// Largest display to generate, in physical pixels: 8294400 allows up to
+        /// 3840x2160, 3686400 up to 2560x1440. Smaller displays take less memory.
+        #[arg(long, value_name = "PIXELS")]
+        max_display_pixels: Option<u64>,
         /// Also print the emitted fingerprint-chromium CLI flags.
         #[arg(long)]
         show_args: bool,
@@ -197,15 +201,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             platform,
             timezone,
             locale,
+            max_display_pixels,
             show_args,
         } => {
-            let profile = ProfileGenerator::generate(GenerateOptions {
+            let options = GenerateOptions {
                 seed,
                 platform: platform.map(Into::into),
                 timezone,
                 locale,
+                max_display_pixels,
                 ..Default::default()
-            });
+            };
+            if let Err(reason) = options.validate() {
+                eprintln!("error: {reason}");
+                std::process::exit(2);
+            }
+            let profile = ProfileGenerator::generate(options);
             let issues = validate_coherence(&profile, Platform::current_host());
             let mut out = serde_json::json!({
                 "profile": profile,

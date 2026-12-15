@@ -202,6 +202,67 @@ fn generate_endpoint_is_deterministic_and_flags_implausible_seeds() {
 }
 
 #[test]
+fn a_display_limit_is_kept_or_refused() {
+    let server = Server::without_browser(&[]);
+    let generate = |body: Value| server.request("POST", "/v1/profiles/generate", Some(&body));
+
+    for platform in ["windows", "macos", "linux"] {
+        for seed in 1..=40 {
+            let response = generate(json!({
+                "seed": seed,
+                "platform": platform,
+                "max_display_pixels": 2_073_600
+            }));
+            assert_eq!(response.status, 200, "{}", response.text());
+            let screen = &response.json()["profile"]["screen"];
+            let scale = screen["device_scale_factor"].as_f64().expect("scale");
+            let side = |name: &str| (screen[name].as_f64().expect(name) * scale).round();
+            assert!(
+                side("width") * side("height") <= 2_073_600.0,
+                "{platform} seed {seed}: {screen}"
+            );
+        }
+    }
+
+    // Lower than any device can go: said so, instead of quietly generating something else.
+    let too_low = json!({ "seed": 1, "max_display_pixels": 1000 });
+    let refused = generate(too_low.clone());
+    assert_eq!(refused.status, 400);
+    assert!(
+        refused.error().contains("max_display_pixels"),
+        "{}",
+        refused.error()
+    );
+    let refused = server.request(
+        "POST",
+        "/v1/sessions",
+        Some(&json!({ "generate_options": too_low })),
+    );
+    assert_eq!(refused.status, 400, "{}", refused.text());
+    assert!(
+        refused.error().contains("max_display_pixels"),
+        "{}",
+        refused.error()
+    );
+
+    let (code, _, stderr) = guise(&["profile", "--max-display-pixels", "1000"]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("max_display_pixels"), "{stderr}");
+    let (code, stdout, _) = guise(&[
+        "profile",
+        "--seed",
+        "1",
+        "--platform",
+        "linux",
+        "--max-display-pixels",
+        "2073600",
+    ]);
+    assert_eq!(code, Some(0));
+    let printed: Value = serde_json::from_str(&stdout).expect("profile JSON");
+    assert_eq!(printed["profile"]["screen"]["device_scale_factor"], 1.0);
+}
+
+#[test]
 fn bad_session_requests_are_answered_without_starting_a_browser() {
     let server = Server::without_browser(&[]);
     let create = |body: Value| server.request("POST", "/v1/sessions", Some(&body));
