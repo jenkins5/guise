@@ -57,7 +57,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 
 **Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set on the command line (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
 
-**Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory and is less convincing:
+**Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory (see [Memory](#memory)) and is less convincing:
 
 - Canvas, audio, font and WebGL fingerprints, the claimed platform and the core count come from the process, so all sessions on a worker share those of its first profile.
 - Per-page overrides do not reach popups or service workers.
@@ -87,6 +87,33 @@ Common configurations are drawn more often than rare ones. Counting display, cor
 - A profile of your own whose `hardware_concurrency` does not occur with the seed's GPU gets a `hardware_concurrency_gpu_mismatch` warning the same way.
 - In `shared` mode the GPU, memory and OS release that a page sees are those of the worker's first profile, so they need not fit the session's own core count and display.
 - The Windows display list leaves out settings whose size in CSS pixels is not a whole number, such as a 2560x1600 panel at 150%.
+
+## Memory
+
+Measured with `fingerprint-chromium` 148 on macOS (Apple silicon), headless, every session on a small static page. Linux and Windows hosts have not been measured.
+
+| Mode | Processes | Memory |
+| :--- | :--- | :--- |
+| Dedicated | 5 per session: browser, GPU, network, storage and one renderer | about 190 MB per session |
+| Shared | 4 for the browser, and one renderer per session | about 190 MB for the browser and 55 MB per session |
+
+The figures are each process's own footprint (the Memory column of Activity Monitor), added up. Adding up RSS instead counts the browser binary and other shared memory once per process and comes out three to four times too high: 2.5 GB rather than 0.75 GB for four dedicated sessions.
+
+What comes on top:
+
+- **The page.** A real site adds its own renderer memory, often several hundred MB, and every cross-site frame gets a renderer process of its own, in both modes.
+- **The display.** The GPU process holds buffers the size of the window in physical pixels, so a profile with a large or high-density screen costs more. macOS profiles are all high-density and cost more than most Windows ones.
+- **Screenshots of a page that is not changing.** The GPU process keeps the buffers of the last captures until the page draws again or navigates.
+
+| Profile display | Dedicated session | After two screenshots of a static page |
+| :--- | :--- | :--- |
+| 1366x768 | 185 MB | 199 MB |
+| 1536x864 at 125% (1920x1080 panel) | 186 MB | 214 MB |
+| 1470x956 at 2x (MacBook Air 13") | 199 MB | 266 MB |
+| 2560x1440 at 150% (4K monitor) | 205 MB | 319 MB |
+| 2560x1440 at 2x (5K display) | 224 MB | 422 MB |
+
+To get by with less: use `shared` mode where its lower fidelity is acceptable, lower `--max-browsers`, or send a `profile` of your own with a smaller screen. guise already starts the browser with its caches and background services cut down and without Chromium's spare renderer process, which saves about 25 MB per browser and makes a navigation to another site take some 30 ms longer.
 
 ## Navigation
 

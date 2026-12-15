@@ -150,6 +150,17 @@ pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
     }
 }
 
+/// Chromium features switched off by `LaunchArgOptions::low_memory_mode`.
+const LOW_MEMORY_DISABLED_FEATURES: &[&str] = &[
+    "Translate",
+    "BackForwardCache",
+    "AcceptCHFrame",
+    "MediaRouter",
+    "OptimizationHints",
+    "ProcessPerSiteUpToMainFrameThreshold",
+    "SpareRendererForSitePerProcess",
+];
+
 /// Converts a `FingerprintProfile` + `LaunchArgOptions` into command-line flags that are
 /// genuinely read by `fingerprint-chromium` 148 and stock Chromium (omitting dead switches).
 pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -> Vec<String> {
@@ -253,7 +264,15 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
     if opts.low_memory_mode {
         args.push("--disable-dev-shm-usage".to_string());
         args.push("--disable-extensions".to_string());
-        args.push("--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,ProcessPerSiteUpToMainFrameThreshold".to_string());
+        // Chromium reads only the last `--disable-features`, so everything goes in this one.
+        // `SpareRendererForSitePerProcess`: Chromium keeps one idle renderer process warm
+        // for the next cross-site navigation. Each browser pays about 26 MB for it, which a
+        // browser per session cannot afford; without it such a navigation takes some 30 ms
+        // longer.
+        args.push(format!(
+            "--disable-features={}",
+            LOW_MEMORY_DISABLED_FEATURES.join(",")
+        ));
         args.push("--disk-cache-size=1".to_string());
         args.push("--media-cache-size=1".to_string());
     }
@@ -302,6 +321,50 @@ mod tests {
         assert!(args.iter().any(|a| a.starts_with("--force-device-scale-factor=")));
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-screen-")));
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-device-scale-factor")));
+    }
+
+    #[test]
+    fn low_memory_mode_turns_features_off_in_a_single_switch() {
+        let profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(1000),
+            platform: Some(Platform::Windows),
+            ..Default::default()
+        });
+        let disabled = |low_memory_mode: bool| -> Vec<String> {
+            to_chromium_args(
+                &profile,
+                &LaunchArgOptions {
+                    headless: true,
+                    remote_debugging_port: 0,
+                    user_data_dir: "/tmp/guise-test".to_string(),
+                    proxy_server: None,
+                    low_memory_mode,
+                    no_sandbox: false,
+                    single_identity: true,
+                    automation_flag: false,
+                },
+            )
+            .into_iter()
+            .filter(|a| a.starts_with("--disable-features="))
+            .collect()
+        };
+        // Chromium honours only the last such switch, so there must be exactly one.
+        let switches = disabled(true);
+        assert_eq!(switches.len(), 1, "{switches:?}");
+        let features: Vec<&str> = switches[0]
+            .trim_start_matches("--disable-features=")
+            .split(',')
+            .collect();
+        assert!(
+            features.contains(&"SpareRendererForSitePerProcess"),
+            "{features:?}"
+        );
+        assert!(features.contains(&"Translate"), "{features:?}");
+        assert!(
+            features.iter().all(|f| !f.is_empty() && !f.contains(' ')),
+            "{features:?}"
+        );
+        assert!(disabled(false).is_empty());
     }
 
     fn args_for(profile: &FingerprintProfile, single_identity: bool, headless: bool) -> Vec<String> {
