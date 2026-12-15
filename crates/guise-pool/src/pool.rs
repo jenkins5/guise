@@ -478,6 +478,12 @@ impl BrowserPool {
             target
                 .apply_context_override(&to_context_override(&profile), scope)
                 .await?;
+            if dedicated {
+                // The tab a browser opens at launch is not focused, unlike the pages a
+                // shared worker creates. It still shows its blank start document, so no
+                // site sees the focus arrive.
+                target.bring_to_front().await?;
+            }
             Ok((ctx_id, target))
         }
         .await;

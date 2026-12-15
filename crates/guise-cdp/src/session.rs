@@ -603,6 +603,14 @@ impl TargetSession {
             .unwrap_or(Value::Null))
     }
 
+    /// Makes this page the active one of its window, with keyboard focus, as the page a
+    /// user is looking at is. Until then `document.hasFocus()` is false and `:focus`
+    /// matches nothing. Pages opened with `Target.createTarget` start out that way; the
+    /// tab a browser opens by itself at launch does not.
+    pub async fn bring_to_front(&self) -> Result<(), CdpError> {
+        self.send("Page.bringToFront", None).await.map(|_| ())
+    }
+
     pub async fn screenshot_png(&self) -> Result<Vec<u8>, CdpError> {
         let res = self
             .send(

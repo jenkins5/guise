@@ -164,6 +164,15 @@ const LOW_MEMORY_DISABLED_FEATURES: &[&str] = &[
 /// Converts a `FingerprintProfile` + `LaunchArgOptions` into command-line flags that are
 /// genuinely read by `fingerprint-chromium` 148 and stock Chromium (omitting dead switches).
 pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -> Vec<String> {
+    // A browser that hosts several profiles runs at a scale of 1 and gives each page its
+    // own through CDP. The page's scale is then applied as a factor relative to the
+    // browser's, in single precision: on a browser started at 1.25, a page asking for 1
+    // reports a `devicePixelRatio` of 1.0000000149011612, which no real display has.
+    let device_scale_factor = if opts.single_identity {
+        profile.screen.device_scale_factor
+    } else {
+        1.0
+    };
     let mut args = vec![
         format!("--remote-debugging-port={}", opts.remote_debugging_port),
         format!("--user-data-dir={}", opts.user_data_dir),
@@ -210,10 +219,7 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
             "--window-size={},{}",
             profile.screen.avail_width, profile.screen.avail_height
         ),
-        format!(
-            "--force-device-scale-factor={}",
-            profile.screen.device_scale_factor
-        ),
+        format!("--force-device-scale-factor={device_scale_factor}"),
     ];
 
     if opts.automation_flag {
@@ -321,6 +327,30 @@ mod tests {
         assert!(args.iter().any(|a| a.starts_with("--force-device-scale-factor=")));
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-screen-")));
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-device-scale-factor")));
+    }
+
+    #[test]
+    fn a_browser_shared_by_several_profiles_runs_at_scale_one() {
+        let mut profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(1000),
+            platform: Some(Platform::Windows),
+            ..Default::default()
+        });
+        profile.screen.device_scale_factor = 1.25;
+        let scale = |single_identity: bool| {
+            args_for(&profile, single_identity, true)
+                .into_iter()
+                .find(|a| a.starts_with("--force-device-scale-factor="))
+        };
+        assert_eq!(
+            scale(true).as_deref(),
+            Some("--force-device-scale-factor=1.25")
+        );
+        // Each page gets its own scale over CDP, relative to the browser's.
+        assert_eq!(
+            scale(false).as_deref(),
+            Some("--force-device-scale-factor=1")
+        );
     }
 
     #[test]

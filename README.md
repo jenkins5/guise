@@ -55,7 +55,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 
 ## Isolation Modes and Fidelity
 
-**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set on the command line (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
+**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set on the command line (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a focused window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
 
 **Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory (see [Memory](#memory)) and is less convincing:
 
