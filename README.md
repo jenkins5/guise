@@ -179,6 +179,7 @@ What this does not cover: each browser's DevTools port and each session's proxy 
 - **Deleting a busy session**: `DELETE /v1/sessions/{id}` takes effect at once, even in the middle of a navigation. The request that was running on the session, and any queued behind it, answer `410 Gone`.
 - **Browser crashes**: a session whose browser has died is closed automatically (within about 2 seconds, or on its next request). Requests against it answer `410 Gone`, after that `404`. Its capacity is released, so a replacement can be created right away.
 - **Shutdown**: `SIGINT`, `SIGTERM` and `SIGHUP` all stop the server gracefully: queued requests get `503`, every browser process tree is killed and ephemeral profile directories are removed. A `SIGKILL` of `guise` itself cannot be intercepted; on macOS and Windows the browsers it started keep running in that case.
+- **Browser inspection**: telling `fingerprint-chromium` from stock Chromium means reading the whole binary, so the result is kept and reused for every later launch. A browser that is updated or replaced while the server runs (its size or modification time changes) is inspected again at the next launch.
 - **Large CDP messages**: responses up to 256 MiB are accepted (for example big `eval` results). Chromium does not deliver anything larger; such a call times out with `502` and the session stays usable.
 
 ## License

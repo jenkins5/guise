@@ -14,6 +14,7 @@ pub use error::PoolError;
 pub use launcher::{
     BROWSER_PATH_ENV, BrowserCapabilities, BrowserInstance, BrowserKind, LaunchConfig,
     detect_browser_version, probe_browser_binary, requested_browser_path, resolve_browser_binary,
+    resolve_browser_binary_off_thread,
 };
 pub use pool::{
     BrowserPool, IsolationMode, PoolConfig, PoolStats, SessionHandle, SessionRequest,

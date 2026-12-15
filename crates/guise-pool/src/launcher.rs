@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use guise_cdp::{CdpError, StealthCdpClient};
 use guise_profile::{FingerprintProfile, LaunchArgOptions, to_chromium_args};
@@ -10,7 +12,7 @@ use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::PoolError;
 use crate::process_guard::{ChildGuard, configure_child_isolation};
@@ -106,7 +108,8 @@ impl BrowserInstance {
         base_profile: FingerprintProfile,
         config: &LaunchConfig,
     ) -> Result<Self, PoolError> {
-        let capabilities = resolve_browser_binary(config.executable_path.as_deref())?;
+        let capabilities =
+            resolve_browser_binary_off_thread(config.executable_path.clone()).await?;
 
         if !capabilities.supports_fingerprint_switches {
             if !config.allow_stock_chromium {
@@ -367,27 +370,53 @@ fn extract_devtools_ws_url(line: &str) -> Option<String> {
     }
 }
 
+/// What a browser binary turned out to be, kept with the identity of the files that were
+/// read to find out.
+struct RememberedProbe {
+    files: Vec<FileStamp>,
+    supports_fingerprint_switches: bool,
+}
+
+/// Enough about a file to tell that it has been replaced or rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+}
+
+/// Results of [`probe_browser_binary`] by browser path.
+///
+/// Finding out whether a binary is `fingerprint-chromium` means reading all of it, which
+/// is hundreds of megabytes; every browser launch asks. The lock is held while a binary is
+/// read, so launches that start together read it once between them.
+static PROBES: Mutex<BTreeMap<PathBuf, RememberedProbe>> = Mutex::new(BTreeMap::new());
+
 /// Inspects a browser binary (and macOS `.app` Framework binary when applicable)
 /// to determine whether it contains `fingerprint-chromium`'s native switches.
+///
+/// The answer is remembered for as long as the inspected files keep their size and
+/// modification time, so a browser that is updated or replaced is inspected again.
+///
+/// The first inspection reads the whole binary: call it from a blocking context.
 pub fn probe_browser_binary(path: &Path) -> BrowserCapabilities {
-    let mut scan_targets = vec![path.to_path_buf()];
+    probe_browser_binary_traced(path).0
+}
 
-    // On macOS `.app` bundles, `Contents/MacOS/Chromium` is a small launcher stub;
-    // the actual Blink/Chromium code lives inside `Contents/Frameworks/.../Chromium Framework`.
-    if let Some(macos_dir) = path.parent() {
-        if macos_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS") {
-            if let Some(contents_dir) = macos_dir.parent() {
-                let frameworks_dir = contents_dir.join("Frameworks");
-                collect_macos_framework_binaries(&frameworks_dir, &mut scan_targets);
-            }
-        }
-    }
-
-    let supports = scan_targets
-        .iter()
-        .any(|p| file_contains_bytes(p, FINGERPRINT_BINARY_MARKER));
-
-    BrowserCapabilities {
+/// [`probe_browser_binary`], also telling whether the answer was a remembered one.
+fn probe_browser_binary_traced(path: &Path) -> (BrowserCapabilities, bool) {
+    let capabilities = |supports: bool| BrowserCapabilities {
         path: path.to_path_buf(),
         kind: if supports {
             BrowserKind::FingerprintChromium
@@ -395,7 +424,74 @@ pub fn probe_browser_binary(path: &Path) -> BrowserCapabilities {
             BrowserKind::StockChromium
         },
         supports_fingerprint_switches: supports,
+    };
+
+    let targets = scan_targets(path);
+    // `None` when a file cannot even be looked at; nothing is remembered then.
+    let files: Option<Vec<FileStamp>> = targets.iter().map(|file| FileStamp::of(file)).collect();
+
+    let mut probes = PROBES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let (Some(files), Some(remembered)) = (&files, probes.get(path))
+        && remembered.files == *files
+    {
+        return (capabilities(remembered.supports_fingerprint_switches), true);
     }
+
+    let started = Instant::now();
+    let mut supports = false;
+    let mut read_everything = true;
+    for file in &targets {
+        match file_contains_bytes(file, FINGERPRINT_BINARY_MARKER) {
+            Ok(true) => {
+                supports = true;
+                break;
+            }
+            Ok(false) => {}
+            Err(_) => read_everything = false,
+        }
+    }
+    debug!(
+        executable = %path.display(),
+        supports_fingerprint_switches = supports,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "inspected browser binary"
+    );
+
+    // "The marker was not found" is only an answer if every file could be read to its end:
+    // a binary that is unreadable today must be looked at again once that is fixed.
+    match files {
+        Some(files) if supports || read_everything => {
+            probes.insert(
+                path.to_path_buf(),
+                RememberedProbe {
+                    files,
+                    supports_fingerprint_switches: supports,
+                },
+            );
+        }
+        _ => {
+            probes.remove(path);
+        }
+    }
+    (capabilities(supports), false)
+}
+
+/// The files that make up a browser binary: `path` itself and, on macOS, the framework
+/// binaries of its `.app` bundle.
+fn scan_targets(path: &Path) -> Vec<PathBuf> {
+    let mut targets = vec![path.to_path_buf()];
+
+    // On macOS `.app` bundles, `Contents/MacOS/Chromium` is a small launcher stub;
+    // the actual Blink/Chromium code lives inside `Contents/Frameworks/.../Chromium Framework`.
+    if let Some(macos_dir) = path.parent()
+        && macos_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS")
+        && let Some(contents_dir) = macos_dir.parent()
+    {
+        collect_macos_framework_binaries(&contents_dir.join("Frameworks"), &mut targets);
+    }
+    targets
 }
 
 fn collect_macos_framework_binaries(frameworks_dir: &Path, out: &mut Vec<PathBuf>) {
@@ -429,26 +525,23 @@ fn collect_macos_framework_binaries(frameworks_dir: &Path, out: &mut Vec<PathBuf
     }
 }
 
-/// SIMD-accelerated streaming byte search across a binary file with overlap across chunk boundaries.
-fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
+/// SIMD-accelerated streaming byte search across a binary file with overlap across chunk
+/// boundaries. An error means the file could not be read to its end.
+fn file_contains_bytes(path: &Path, needle: &[u8]) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
     let finder = memchr::memmem::Finder::new(needle);
     let overlap = needle.len().saturating_sub(1);
     let mut buf = vec![0u8; 1024 * 1024 + overlap];
     let mut carry = 0usize;
 
     loop {
-        let Ok(n) = file.read(&mut buf[carry..]) else {
-            return false;
-        };
+        let n = file.read(&mut buf[carry..])?;
         if n == 0 {
-            return false;
+            return Ok(false);
         }
         let total = carry + n;
         if finder.find(&buf[..total]).is_some() {
-            return true;
+            return Ok(true);
         }
         if total >= overlap && overlap > 0 {
             buf.copy_within(total - overlap..total, 0);
@@ -536,11 +629,24 @@ fn check_browser_path(path: &Path) -> Result<(), String> {
 /// Picks the browser binary to launch and inspects it: the one that was asked for (see
 /// [`requested_browser_path`]), or, when none was, the first usable one among the usual
 /// install locations.
+///
+/// Inspecting a binary for the first time reads all of it; async code uses
+/// [`resolve_browser_binary_off_thread`].
 pub fn resolve_browser_binary(explicit: Option<&Path>) -> Result<BrowserCapabilities, PoolError> {
     match requested_browser_path(explicit)? {
         Some(path) => Ok(probe_browser_binary(&path)),
         None => discover_installed_browser().ok_or(PoolError::BrowserNotFound),
     }
+}
+
+/// [`resolve_browser_binary`] on the blocking thread pool, so that reading a large binary
+/// does not stall the async workers that serve every other request.
+pub async fn resolve_browser_binary_off_thread(
+    explicit: Option<PathBuf>,
+) -> Result<BrowserCapabilities, PoolError> {
+    tokio::task::spawn_blocking(move || resolve_browser_binary(explicit.as_deref()))
+        .await
+        .unwrap_or_else(|err| Err(PoolError::SetupAborted(err.to_string())))
 }
 
 /// Searches the usual install locations on macOS, Linux, and Windows, preferring any
@@ -715,6 +821,141 @@ mod tests {
             requested_browser_path(Some(relative)).unwrap(),
             Some(cwd.join(relative))
         );
+    }
+
+    const PATCHED: &[u8] = b"ELF...fingerprint-hardware-concurrency...end";
+    const STOCK: &[u8] = b"ELF..........no such switch in here......end";
+
+    /// Probes `path`: the kind found, and whether the answer was a remembered one.
+    fn probe(path: &Path) -> (BrowserKind, bool) {
+        let (capabilities, remembered) = probe_browser_binary_traced(path);
+        (capabilities.kind, remembered)
+    }
+
+    #[test]
+    fn an_unchanged_binary_is_inspected_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        std::fs::write(&browser, PATCHED).unwrap();
+
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, false));
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, true));
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, true));
+        // What is remembered belongs to one path.
+        let other = dir.path().join("other-browser");
+        std::fs::write(&other, STOCK).unwrap();
+        assert_eq!(probe(&other), (BrowserKind::StockChromium, false));
+        assert_eq!(probe(&other), (BrowserKind::StockChromium, true));
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, true));
+    }
+
+    #[test]
+    fn a_replaced_binary_is_inspected_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        std::fs::write(&browser, STOCK).unwrap();
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, false));
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, true));
+
+        // A different size.
+        std::fs::write(&browser, [PATCHED, b"more"].concat()).unwrap();
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, false));
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, true));
+
+        // The same size, written at another time.
+        assert_eq!(PATCHED.len(), STOCK.len());
+        std::fs::write(&browser, [STOCK, b"more"].concat()).unwrap();
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&browser)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, false));
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, true));
+    }
+
+    #[test]
+    fn the_framework_binary_of_a_macos_bundle_counts_as_part_of_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Chromium.app").join("Contents");
+        let stub = contents.join("MacOS").join("Chromium");
+        let framework = contents
+            .join("Frameworks")
+            .join("Chromium Framework.framework")
+            .join("Versions")
+            .join("148.0.0.0")
+            .join("Chromium Framework");
+        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(framework.parent().unwrap()).unwrap();
+        std::fs::write(&stub, b"launcher stub").unwrap();
+        std::fs::write(&framework, STOCK).unwrap();
+        assert_eq!(probe(&stub), (BrowserKind::StockChromium, false));
+        assert_eq!(probe(&stub), (BrowserKind::StockChromium, true));
+
+        // An update replaces the framework and leaves the stub as it was.
+        std::fs::write(&framework, [PATCHED, b"v2"].concat()).unwrap();
+        assert_eq!(probe(&stub), (BrowserKind::FingerprintChromium, false));
+        assert_eq!(probe(&stub), (BrowserKind::FingerprintChromium, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_that_could_not_be_read_is_not_remembered_as_stock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        std::fs::write(&browser, PATCHED).unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&browser).is_ok() {
+            return; // running as a user that file permissions do not stop
+        }
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, false));
+
+        // Making it readable changes neither its size nor its modification time.
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, false));
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, true));
+    }
+
+    #[test]
+    fn a_missing_binary_is_reported_as_stock_and_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, false));
+        assert_eq!(probe(&browser), (BrowserKind::StockChromium, false));
+        std::fs::write(&browser, PATCHED).unwrap();
+        assert_eq!(probe(&browser), (BrowserKind::FingerprintChromium, false));
+    }
+
+    #[test]
+    fn finds_the_marker_across_read_boundaries() {
+        // The marker straddles the end of the first one-megabyte read.
+        let dir = tempfile::tempdir().unwrap();
+        let browser = dir.path().join("browser");
+        let mut content = vec![b'.'; 1024 * 1024 - 10];
+        content.extend_from_slice(FINGERPRINT_BINARY_MARKER);
+        content.extend_from_slice(&vec![b'.'; 3 * 1024 * 1024]);
+        std::fs::write(&browser, &content).unwrap();
+        assert!(file_contains_bytes(&browser, FINGERPRINT_BINARY_MARKER).unwrap());
+        assert!(!file_contains_bytes(&browser, b"not-in-the-file").unwrap());
+        assert!(file_contains_bytes(&dir.path().join("missing"), b"x").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_resolved_off_the_async_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = fake_browser(dir.path(), "chromium");
+        let resolved = resolve_browser_binary_off_thread(Some(browser.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resolved.path, browser);
+        let missing = dir.path().join("missing");
+        assert!(matches!(
+            resolve_browser_binary_off_thread(Some(missing)).await,
+            Err(PoolError::BrowserPathUnusable { .. })
+        ));
     }
 
     #[test]
