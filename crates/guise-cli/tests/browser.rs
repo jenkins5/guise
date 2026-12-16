@@ -421,6 +421,171 @@ fn mouse_and_keyboard_reach_the_page() {
     );
 }
 
+/// What the dialogs in a list were and how they were answered.
+fn answers(dialogs: &[Value]) -> Vec<(&str, &str, bool)> {
+    dialogs
+        .iter()
+        .map(|dialog| {
+            (
+                dialog["type"].as_str().expect("type"),
+                dialog["message"].as_str().expect("message"),
+                dialog["accepted"].as_bool().expect("accepted"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_dialog_does_not_hold_up_the_session() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/page")).status, 200);
+    assert!(server.dialogs(&id).is_empty());
+
+    // Opened by the page on its own, with nothing waiting for it.
+    server.eval(
+        &id,
+        "setTimeout(() => { alert('saved'); document.title = 'after alert'; }, 50); 0",
+    );
+    assert!(eventually(Duration::from_secs(5), || {
+        server.eval(&id, "document.title") == "after alert"
+    }));
+    let png = server.request("GET", &format!("/v1/sessions/{id}/screenshot"), None);
+    assert_eq!(png.status, 200);
+
+    // Each answer is OK, a prompt keeps the text it suggested, and none comes faster
+    // than a person could have clicked.
+    let seen = server.eval(
+        &id,
+        "(() => { const start = performance.now(); const sure = confirm('sure?'); \
+         const took = performance.now() - start; \
+         return [sure, prompt('name?', 'Anna'), prompt('empty?'), took]; })()",
+    );
+    assert_eq!(seen[0], true);
+    assert_eq!(seen[1], "Anna");
+    assert_eq!(seen[2], "");
+    let took = seen[3].as_f64().expect("a duration");
+    assert!((300.0..2000.0).contains(&took), "answered after {took} ms");
+
+    // "Leave site?" is only asked of a page the user has touched.
+    server.eval(
+        &id,
+        "addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = 'x'; }); 0",
+    );
+    let click = json!({ "action": "click", "x": 50, "y": 50 });
+    let clicked = server.request("POST", &format!("/v1/sessions/{id}/mouse"), Some(&click));
+    assert_eq!(clicked.status, 204, "{}", clicked.text());
+    let left = server.navigate(&id, &origin.url("/elsewhere"));
+    assert_eq!(left.status, 200, "{}", left.text());
+    assert_eq!(server.eval(&id, "document.title"), "/elsewhere");
+
+    let dialogs = server.dialogs(&id);
+    assert_eq!(
+        answers(&dialogs),
+        [
+            ("alert", "saved", true),
+            ("confirm", "sure?", true),
+            ("prompt", "name?", true),
+            ("prompt", "empty?", true),
+            ("beforeunload", "", true),
+        ]
+    );
+    assert_eq!(dialogs[0]["seq"], 1);
+    assert_eq!(dialogs[4]["seq"], 5);
+    assert_eq!(dialogs[0]["url"], origin.url("/page"));
+    assert_eq!(dialogs[2]["default_prompt"], "Anna");
+    assert_eq!(dialogs[1].get("default_prompt"), None);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_dialog_in_a_popup_does_not_hold_up_the_page_that_opened_it() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/page")).status, 200);
+
+    // In the same breath as opening it, before anything else could get to the popup.
+    let opened = server.eval(
+        &id,
+        "(() => { const popup = window.open('/popup'); popup.alert('at once'); return 'returned'; })()",
+    );
+    assert_eq!(opened, "returned");
+    // And from the popup's own script, later on.
+    server.eval(
+        &id,
+        "(() => { const popup = window.open('/popup'); \
+         popup.setTimeout(() => { popup.document.title = String(popup.confirm('later')); \
+         document.title = 'popup answered'; }, 300); return 0; })()",
+    );
+    assert!(eventually(Duration::from_secs(5), || {
+        server.eval(&id, "document.title") == "popup answered"
+    }));
+
+    assert_eq!(
+        answers(&server.dialogs(&id)),
+        [("alert", "at once", true), ("confirm", "later", true)]
+    );
+    // A page of its own again right away: opening popups did not leave it waiting.
+    assert_eq!(server.navigate(&id, &origin.url("/after")).status, 200);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn sessions_of_one_browser_answer_dialogs_each_their_own_way() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+    let mut accepting = windows(1);
+    accepting["dialogs"] = json!("accept");
+    let mut dismissing = windows(1);
+    dismissing["dialogs"] = json!("dismiss");
+    let (yes, first) = server.open(accepting);
+    let (no, second) = server.open(dismissing);
+    assert_eq!(first["browser_id"], second["browser_id"]);
+
+    let ask = "[confirm('sure?'), prompt('name?', 'Anna'), (alert('done'), 'closed')]";
+    for id in [&yes, &no] {
+        assert_eq!(server.navigate(id, &origin.url("/page")).status, 200);
+    }
+    assert_eq!(server.eval(&yes, ask), json!([true, "Anna", "closed"]));
+    assert_eq!(server.eval(&no, ask), json!([false, null, "closed"]));
+
+    // A session that says no still leaves a page it is sent away from.
+    server.eval(
+        &no,
+        "addEventListener('beforeunload', event => { event.preventDefault(); event.returnValue = 'x'; }); 0",
+    );
+    let click = json!({ "action": "click", "x": 50, "y": 50 });
+    server.request("POST", &format!("/v1/sessions/{no}/mouse"), Some(&click));
+    assert_eq!(server.navigate(&no, &origin.url("/elsewhere")).status, 200);
+
+    assert_eq!(
+        answers(&server.dialogs(&yes)),
+        [
+            ("confirm", "sure?", true),
+            ("prompt", "name?", true),
+            ("alert", "done", true)
+        ]
+    );
+    assert_eq!(
+        answers(&server.dialogs(&no)),
+        [
+            ("confirm", "sure?", false),
+            ("prompt", "name?", false),
+            ("alert", "done", false),
+            ("beforeunload", "", true)
+        ]
+    );
+
+    // A new session in the same browser starts with a list of its own.
+    assert_eq!(server.close(&yes).status, 204);
+    let (third, created) = server.open(windows(2));
+    assert_eq!(created["browser_id"], first["browser_id"]);
+    assert!(server.dialogs(&third).is_empty());
+}
+
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_persistent_profile_keeps_its_storage_between_sessions() {

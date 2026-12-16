@@ -12,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use guise_cdp::navigation::url_for_error;
-use guise_cdp::{CdpError, MouseButton, Navigation, WaitUntil};
+use guise_cdp::{
+    CdpError, DialogLog, DialogPolicy, DialogRecord, MouseButton, Navigation, WaitUntil,
+};
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
 };
@@ -63,6 +65,7 @@ struct SessionInfo {
     profile_seed: u32,
     platform: Platform,
     proxy_metrics: Option<Arc<ProxyMetrics>>,
+    dialogs: DialogLog,
 }
 
 impl SessionSlot {
@@ -79,6 +82,7 @@ impl SessionSlot {
                 profile_seed: handle.profile().seed,
                 platform: handle.profile().platform,
                 proxy_metrics: handle.proxy_bridge().map(|bridge| bridge.metrics()),
+                dialogs: handle.dialog_log(),
             },
             created_at: now,
             last_active: std::sync::Mutex::new(now),
@@ -254,6 +258,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/screenshot", get(screenshot_session))
         .route("/v1/sessions/{id}/mouse", post(mouse_session))
         .route("/v1/sessions/{id}/keyboard", post(keyboard_session))
+        .route("/v1/sessions/{id}/dialogs", get(session_dialogs))
         .route("/v1/sessions/{id}", delete(delete_session))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -527,6 +532,10 @@ struct CreateSessionBody {
     /// time (`409` otherwise).
     #[serde(default)]
     profile_dir: Option<PathBuf>,
+    /// What to answer when the page opens a dialog: `accept` (the default) presses OK,
+    /// `dismiss` presses Cancel. "Leave site?" always gets a yes.
+    #[serde(default)]
+    dialogs: DialogPolicy,
 }
 
 #[derive(Serialize)]
@@ -598,6 +607,7 @@ async fn create_session(
             upstream_proxy,
             proxy_policy,
             profile_dir,
+            dialog_policy: body.dialogs,
         })
         .await
         .map_err(|e| {
@@ -826,6 +836,29 @@ async fn screenshot_session(
         [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
         png,
     ))
+}
+
+#[derive(Serialize)]
+struct DialogsResponse {
+    dialogs: Vec<DialogRecord>,
+}
+
+/// The dialogs the session's page has opened and how each was answered. Never waits for
+/// an operation running on the session: that operation may be what opened the dialog.
+async fn session_dialogs(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DialogsResponse>, ApiError> {
+    let slot = state
+        .sessions
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
+    Ok(Json(DialogsResponse {
+        dialogs: slot.info.dialogs.snapshot(),
+    }))
 }
 
 #[derive(Deserialize)]

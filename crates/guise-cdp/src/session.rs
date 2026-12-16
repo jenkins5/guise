@@ -11,6 +11,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::dialogs::{DialogLog, DialogMinder, DialogPolicy};
 use crate::error::CdpError;
 use crate::navigation::{
     self, LoadProgress, LoadTracker, Navigation, NavigationOutcome, WaitUntil,
@@ -50,14 +51,23 @@ impl MouseButton {
 #[derive(Clone)]
 pub struct StealthCdpClient {
     transport: Arc<CdpTransport>,
+    /// Answers the dialogs of every page of the browser, for as long as a clone of this
+    /// client is kept.
+    dialogs: Arc<DialogMinder>,
 }
 
 impl StealthCdpClient {
     pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
-        let transport = CdpTransport::connect(ws_url).await?;
-        Ok(Self {
-            transport: Arc::new(transport),
-        })
+        let transport = Arc::new(CdpTransport::connect(ws_url).await?);
+        let dialogs = Arc::new(DialogMinder::start(&transport).await?);
+        Ok(Self { transport, dialogs })
+    }
+
+    /// Sets how the dialogs (`alert`, `confirm`, `prompt`) of the pages in one browser
+    /// context are answered, popups they open included, and returns the list they are
+    /// noted in. Pages of a context this was not called for get OK, and no list.
+    pub fn answer_dialogs_in(&self, browser_context_id: &str, policy: DialogPolicy) -> DialogLog {
+        self.dialogs.answer_in(browser_context_id, policy)
     }
 
     /// Returns `true` once the connection to the browser is gone; it never recovers.
@@ -111,6 +121,7 @@ impl StealthCdpClient {
     }
 
     pub async fn dispose_browser_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
+        self.dialogs.forget(browser_context_id);
         let _ = self
             .browser_command(
                 "Target.disposeBrowserContext",

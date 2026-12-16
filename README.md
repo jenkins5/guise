@@ -45,12 +45,13 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `chromium_version`, `max_display_pixels`, ...). |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), and proxy metrics. Never waits for a busy session. |
-| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, and persistent `profile_dir`; see [Proxies](#proxies) and [Persistent profiles](#persistent-profiles)). |
+| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | Dispatch `move` (Bezier path), `click`, or `wheel` input events. |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
+| `GET /v1/sessions/{id}/dialogs` | The dialogs the session's pages opened and how each was answered (see [Dialogs](#dialogs)). |
 | `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. Does not wait for an operation running on the session (see [Operational Behaviour](#operational-behaviour)). |
 
 ## Isolation Modes and Fidelity
@@ -149,6 +150,27 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 After a `504` the session stays open and usable. If the server had **not answered yet**, the navigation is cancelled and the page stays on the document it was showing; Chromium holds back script evaluation and input for a page while such a navigation is pending, so leaving it running would stall the session. The same happens when the client drops the request at that stage. If the new document was **already showing** (the message says it was waiting for `DOMContentLoaded` or the load event), it is left to finish loading.
 
 The wait follows the main frame: a page that redirects from script before it has loaded is followed to the page it ends up on, while a redirect that fires after the load event (`<meta http-equiv="refresh">`, a timer) happens after the call has returned. A `load` event of the page that was showing before never ends the wait for the next one.
+
+## Dialogs
+
+A page that opens `alert()`, `confirm()`, `prompt()` or the "Leave site?" question of a `beforeunload` handler does nothing else until someone answers, and neither does any command sent to it. guise answers every dialog itself, so that a page cannot bring its session to a halt.
+
+```bash
+curl -X POST http://127.0.0.1:8787/v1/sessions \
+  -H 'content-type: application/json' \
+  -d '{"dialogs": "dismiss"}'
+
+curl http://127.0.0.1:8787/v1/sessions/$ID/dialogs
+# {"dialogs": [{"seq": 1, "type": "confirm", "message": "Delete it?",
+#               "url": "https://example.com/items", "accepted": false}]}
+```
+
+- `"dialogs": "accept"` (the default) presses OK: `confirm()` gives `true` and `prompt()` the text it suggested. `"dismiss"` presses Cancel: `confirm()` gives `false` and `prompt()` gives `null`. An `alert()` is closed either way.
+- "Leave site?" always gets a yes. It only comes up when the session is sent elsewhere, and a no would leave it stuck on the page.
+- The answer comes 350 to 800 ms after the dialog opened. A page can time its own `alert()`, and one that returns at once was read by nobody. An `eval` that opens a dialog takes that much longer.
+- Dialogs in frames and in popups the page opens are answered the same way and listed with the session's own.
+- `GET /v1/sessions/{id}/dialogs` lists the last 50, oldest first. `seq` counts a session's dialogs from 1, which tells new ones from those already seen. A `prompt` also carries its `default_prompt`. The call never waits for an operation running on the session.
+- The answer is the same for every dialog of a session; a single dialog cannot be answered differently, and no text can be typed into a `prompt()`.
 
 ## Proxies
 

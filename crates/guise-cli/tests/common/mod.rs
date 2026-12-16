@@ -274,6 +274,16 @@ impl Server {
         response.json()["value"].clone()
     }
 
+    /// The dialogs the session's pages have opened so far.
+    pub fn dialogs(&self, session: &str) -> Vec<Value> {
+        let response = self.request("GET", &format!("/v1/sessions/{session}/dialogs"), None);
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()["dialogs"]
+            .as_array()
+            .expect("a list of dialogs")
+            .clone()
+    }
+
     pub fn close(&self, session: &str) -> Response {
         self.request("DELETE", &format!("/v1/sessions/{session}"), None)
     }

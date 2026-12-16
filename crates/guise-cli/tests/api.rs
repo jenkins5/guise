@@ -289,7 +289,12 @@ fn bad_session_requests_are_answered_without_starting_a_browser() {
     assert_eq!(refused.status, 400);
     assert!(!refused.error().contains("hunter2"), "{}", refused.error());
 
+    // Not one of the two ways to answer a dialog.
+    assert_eq!(create(json!({ "dialogs": "ignore" })).status, 422);
+
     let unknown = "00000000-0000-0000-0000-000000000000";
+    let dialogs = server.request("GET", &format!("/v1/sessions/{unknown}/dialogs"), None);
+    assert_eq!(dialogs.status, 404);
     assert_eq!(server.close(unknown).status, 404);
     assert_eq!(server.navigate(unknown, "https://example.com/").status, 404);
 

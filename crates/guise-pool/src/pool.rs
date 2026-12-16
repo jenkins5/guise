@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use guise_cdp::{OverrideScope, StealthCdpClient, TargetSession};
+use guise_cdp::{DialogLog, DialogPolicy, OverrideScope, StealthCdpClient, TargetSession};
 use guise_profile::{
     CoherenceSeverity, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     to_context_override, validate_coherence,
@@ -94,6 +94,18 @@ pub struct SessionRequest {
     /// there again the next time it is used. The directory is created if missing, is never
     /// deleted, and can back only one session at a time (`PoolError::ProfileDirInUse`).
     pub profile_dir: Option<PathBuf>,
+    /// What to answer when the page opens a dialog (`alert`, `confirm`, `prompt`). The
+    /// default presses OK.
+    pub dialog_policy: DialogPolicy,
+}
+
+/// A session request once its profile is settled: what is left to set up.
+struct SessionSetup {
+    profile: FingerprintProfile,
+    upstream_proxy: Option<UpstreamProxy>,
+    proxy_policy: Option<ProxyPolicy>,
+    profile_dir: Option<PathBuf>,
+    dialog_policy: DialogPolicy,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,6 +303,7 @@ impl BrowserPool {
             upstream_proxy,
             proxy_policy,
             profile_dir,
+            dialog_policy,
         } = req;
 
         let claimed_explicitly = profile.is_some();
@@ -345,15 +358,14 @@ impl BrowserPool {
         // an HTTP client disconnecting, cannot abandon it half-way.
         let pool = self.clone();
         let setup = tokio::spawn(async move {
-            pool.open_session(
+            let session = SessionSetup {
                 profile,
                 upstream_proxy,
                 proxy_policy,
                 profile_dir,
-                permit,
-                deadline,
-            )
-            .await
+                dialog_policy,
+            };
+            pool.open_session(session, permit, deadline).await
         });
         match setup.await {
             Ok(result) => result,
@@ -414,13 +426,17 @@ impl BrowserPool {
 
     async fn open_session(
         &self,
-        profile: FingerprintProfile,
-        upstream_proxy: Option<UpstreamProxy>,
-        proxy_policy: Option<ProxyPolicy>,
-        profile_dir: Option<PathBuf>,
+        session: SessionSetup,
         permit: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<SessionHandle, PoolError> {
+        let SessionSetup {
+            profile,
+            upstream_proxy,
+            proxy_policy,
+            profile_dir,
+            dialog_policy,
+        } = session;
         // Claimed first, before anything is started, so a second session on the same
         // directory is refused instead of launching a browser that cannot open it.
         let dir_lease = match &profile_dir {
@@ -471,7 +487,7 @@ impl BrowserPool {
         // Set as soon as an isolated context exists, so a failure later in the setup can
         // still dispose it.
         let mut created_context: Option<String> = None;
-        let setup_res: Result<(String, TargetSession), PoolError> = async {
+        let setup_res: Result<(String, TargetSession, DialogLog), PoolError> = async {
             // Downloads are refused before any page can start one: they would be written
             // to the downloads folder of whoever runs this process.
             let (target_id, ctx_id) = if dedicated {
@@ -484,6 +500,9 @@ impl BrowserPool {
                 let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
                 (target_id, ctx_id)
             };
+            // Settled before the page loads anything: a dialog is answered the way the
+            // session asked, in the page and in the popups it opens.
+            let dialogs = cdp.answer_dialogs_in(&ctx_id, dialog_policy);
             let target = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
             target.enable_page().await?;
             target
@@ -495,11 +514,11 @@ impl BrowserPool {
                 // site sees the focus arrive.
                 target.bring_to_front().await?;
             }
-            Ok((ctx_id, target))
+            Ok((ctx_id, target, dialogs))
         }
         .await;
 
-        let (browser_context_id, target) = match setup_res {
+        let (browser_context_id, target, dialogs) = match setup_res {
             Ok(done) => done,
             Err(err) => {
                 if let Some(ctx_id) = created_context {
@@ -530,6 +549,7 @@ impl BrowserPool {
             profile,
             cdp,
             target,
+            dialogs,
             proxy_bridge,
             pool: self.clone(),
             permit: Some(permit),
@@ -855,6 +875,7 @@ pub struct SessionHandle {
     profile: FingerprintProfile,
     cdp: StealthCdpClient,
     target: TargetSession,
+    dialogs: DialogLog,
     proxy_bridge: Option<LocalProxyBridge>,
     pool: BrowserPool,
     /// Held until the browser slot has been given back, so a freed permit always has a
@@ -897,6 +918,11 @@ impl SessionHandle {
     /// `true` when cookies and site storage of this session are kept in its `profile_dir`.
     pub fn is_persistent(&self) -> bool {
         self.persistent
+    }
+
+    /// The dialogs the session's pages have opened, each with the answer it was given.
+    pub fn dialog_log(&self) -> DialogLog {
+        self.dialogs.clone()
     }
 
     pub fn proxy_bridge(&self) -> Option<&LocalProxyBridge> {

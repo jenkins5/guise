@@ -6,11 +6,13 @@
 //!   `BrowserContext` targets share one WebSocket per browser process.
 //! - Evaluates page scripts inside an isolated world via `Page.createIsolatedWorld`.
 
+pub mod dialogs;
 pub mod error;
 pub mod navigation;
 pub mod session;
 pub mod transport;
 
+pub use dialogs::{DialogKind, DialogLog, DialogPolicy, DialogRecord};
 pub use error::CdpError;
 pub use navigation::{Navigation, NavigationOutcome, WaitUntil};
 pub use session::{MouseButton, OverrideScope, PageTarget, StealthCdpClient, TargetSession};

@@ -61,12 +61,21 @@ struct IncomingError {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>>>;
 
+/// Someone who must not miss certain events (see [`CdpTransport::listen`]).
+struct Listener {
+    methods: &'static [&'static str],
+    events: mpsc::UnboundedSender<CdpEvent>,
+}
+
+type Listeners = Arc<std::sync::Mutex<Vec<Listener>>>;
+
 /// Multiplexed async WebSocket transport for Chromium DevTools Protocol.
 pub struct CdpTransport {
     next_id: AtomicU64,
     outgoing_tx: mpsc::UnboundedSender<Message>,
     pending: PendingMap,
     events_tx: broadcast::Sender<CdpEvent>,
+    listeners: Listeners,
     io_task: JoinHandle<()>,
 }
 
@@ -83,8 +92,11 @@ impl CdpTransport {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel(512);
 
+        let listeners = Listeners::default();
+
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
+        let listeners_reader = Arc::clone(&listeners);
 
         let io_task = tokio::spawn(async move {
             loop {
@@ -118,11 +130,19 @@ impl CdpTransport {
                                                 let _ = tx.send(outcome);
                                             }
                                         } else if let Some(method) = msg.method {
-                                            let _ = events_reader.send(CdpEvent {
+                                            let event = CdpEvent {
                                                 session_id: msg.session_id,
                                                 method,
                                                 params: msg.params.unwrap_or(Value::Null),
-                                            });
+                                            };
+                                            listeners_reader
+                                                .lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                                .retain(|listener| {
+                                                    !listener.methods.contains(&event.method.as_str())
+                                                        || listener.events.send(event.clone()).is_ok()
+                                                });
+                                            let _ = events_reader.send(event);
                                         }
                                     }
                                     Err(err) => {
@@ -157,8 +177,21 @@ impl CdpTransport {
             outgoing_tx,
             pending,
             events_tx,
+            listeners,
             io_task,
         })
+    }
+
+    /// Every event with one of these names from now on, none left out. [`Self::subscribe`]
+    /// drops events on a receiver that falls behind; this is for the few events whose
+    /// loss would leave a page waiting forever, and whose receiver always keeps reading.
+    pub fn listen(&self, methods: &'static [&'static str]) -> mpsc::UnboundedReceiver<CdpEvent> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        self.listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Listener { methods, events });
+        receiver
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
