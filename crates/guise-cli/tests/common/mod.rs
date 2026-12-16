@@ -274,6 +274,37 @@ impl Server {
         response.json()["value"].clone()
     }
 
+    /// All cookies of the session.
+    pub fn cookies(&self, session: &str) -> Vec<Value> {
+        let response = self.request("GET", &format!("/v1/sessions/{session}/cookies"), None);
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()["cookies"]
+            .as_array()
+            .expect("a list of cookies")
+            .clone()
+    }
+
+    /// Adds cookies to the session.
+    pub fn set_cookies(&self, session: &str, cookies: Value) -> Response {
+        self.request(
+            "POST",
+            &format!("/v1/sessions/{session}/cookies"),
+            Some(&json!({ "cookies": cookies })),
+        )
+    }
+
+    /// What `GET /v1/sessions` says about one session.
+    pub fn summary(&self, session: &str) -> Value {
+        let listed = self.request("GET", "/v1/sessions", None).json();
+        listed
+            .as_array()
+            .expect("a list of sessions")
+            .iter()
+            .find(|summary| summary["session_id"] == session)
+            .cloned()
+            .expect("the session is listed")
+    }
+
     /// The dialogs the session's pages have opened so far.
     pub fn dialogs(&self, session: &str) -> Vec<Value> {
         let response = self.request("GET", &format!("/v1/sessions/{session}/dialogs"), None);
@@ -386,8 +417,19 @@ fn read_head(stream: &mut TcpStream) -> Option<Seen> {
 }
 
 fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    respond_with(stream, status, content_type, "", body);
+}
+
+/// Like [`respond`], with more header lines (each ending in `\r\n`).
+fn respond_with(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    more_headers: &str,
+    body: &[u8],
+) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{more_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -415,11 +457,58 @@ const FORM_PAGE: &str = r#"<!doctype html><title>/form</title><body style="margi
 <script>document.documentElement.dataset.clicks = 0;
 addEventListener('click', () => document.documentElement.dataset.clicks++);</script>"#;
 
+/// A red pixel.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// A page that loads one resource of several kinds, each named after the page, starts
+/// a worker that fetches one more, and embeds `/framed` from another site. `PATH`
+/// stands for the page's own path. What came of each is left in the `data-` attributes
+/// of the document element.
+const GALLERY_PAGE: &str = r#"<!doctype html><title>PATH</title>
+<link rel="stylesheet" href="PATH.css"><body>
+<img id="pic" src="PATH.png">
+<script src="PATH.js"></script>
+<script>
+addEventListener('message', event => { document.documentElement.dataset.framed = event.data; });
+const frame = document.createElement('iframe');
+frame.src = 'http://localhost:' + location.port + '/framed';
+document.body.appendChild(frame);
+const note = (what, came) => { document.documentElement.dataset[what] = came; };
+fetch('PATH.json').then(r => r.text()).then(t => note('fetched', t), () => note('fetched', 'refused'));
+const worker = new Worker('PATH-worker.js');
+worker.onmessage = event => note('worker', event.data);
+worker.onerror = () => note('worker', 'did not start');
+</script>"#;
+
+/// The worker of a gallery: it fetches the file named after it and reports the text.
+const GALLERY_WORKER: &str = "fetch(self.location.pathname.replace('.js', '.json'))\
+    .then(r => r.text()).then(t => postMessage(t), () => postMessage('refused'));";
+
+/// The page `/gallery` embeds. It tells its parent how wide its picture came out.
+const FRAMED_PAGE: &str = r#"<!doctype html><title>/framed</title><body>
+<img id="pic" src="/framed.png">
+<script>
+const pic = document.getElementById('pic');
+const tell = () => parent.postMessage(String(pic.naturalWidth), '*');
+pic.addEventListener('load', tell); pic.addEventListener('error', tell);
+</script>"#;
+
 /// A web site for browsers to visit:
 ///
 /// - `/slow?ms=N` answers after `N` milliseconds,
 /// - `/missing` answers 404,
 /// - `/form` has a text field at (20, 20), 300 by 40 pixels,
+/// - `/gallery...` is a page with a picture, a stylesheet, a script and a fetched file
+///   (its own path plus `.png`, `.css`, `.js` and `.json`), a worker that fetches one
+///   more (`-worker.js` and `-worker.json`) and a frame from another site,
+/// - `/login` sets the cookies `sid` (not readable by scripts) and `visit` (gone when
+///   the browser closes), and `/whoami` answers with the cookies it was sent,
 /// - every other path answers a small page titled after the path.
 pub struct Origin {
     pub addr: SocketAddr,
@@ -435,14 +524,45 @@ impl Origin {
                 return;
             };
             let target = request.line.split(' ').nth(1).unwrap_or("/").to_string();
+            let request_cookies = request.headers.get("cookie").cloned();
             record.lock().unwrap().push(request);
             let (path, query) = target.split_once('?').unwrap_or((&target, ""));
             if path == "/slow" {
                 let ms = query.strip_prefix("ms=").and_then(|ms| ms.parse().ok());
                 std::thread::sleep(Duration::from_millis(ms.unwrap_or(1000)));
             }
+            let file = |content_type: &str, body: &[u8]| (content_type.to_string(), body.to_vec());
+            let other = match path.rsplit_once('.').map(|(_, extension)| extension) {
+                Some("js") if path.ends_with("-worker.js") => {
+                    Some(file("text/javascript", GALLERY_WORKER.as_bytes()))
+                }
+                Some("png") => Some(file("image/png", PNG)),
+                Some("css") => Some(file("text/css", b"body { background: rgb(1, 2, 3); }")),
+                Some("js") => Some(file(
+                    "text/javascript",
+                    b"document.documentElement.dataset.script = 'ran';",
+                )),
+                Some("json") => Some(file("application/json", b"{\"fetched\": true}")),
+                _ => None,
+            };
+            if let Some((content_type, body)) = other {
+                return respond(&mut stream, "200 OK", &content_type, &body);
+            }
+            if path == "/login" {
+                let cookies = "Set-Cookie: sid=abc123; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600\r\n\
+                               Set-Cookie: visit=first; Path=/\r\n";
+                return respond_with(&mut stream, "200 OK", "text/plain", cookies, b"logged in");
+            }
+            if path == "/whoami" {
+                let sent = request_cookies.unwrap_or_default();
+                return respond(&mut stream, "200 OK", "text/plain", sent.as_bytes());
+            }
             let page = if path == "/form" {
                 FORM_PAGE.to_string()
+            } else if path.starts_with("/gallery") {
+                GALLERY_PAGE.replace("PATH", path)
+            } else if path == "/framed" {
+                FRAMED_PAGE.to_string()
             } else {
                 format!("<!doctype html><title>{path}</title><body><p>{path}</p>")
             };

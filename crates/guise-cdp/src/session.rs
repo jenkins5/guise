@@ -11,7 +11,6 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 use tracing::debug;
 
-use crate::dialogs::{DialogLog, DialogMinder, DialogPolicy};
 use crate::error::CdpError;
 use crate::humanize::{
     PointerStep, Rng, Typing, click_hold, double_click_gap, key_hold, pointer_path, resting_place,
@@ -20,6 +19,7 @@ use crate::humanize::{
 use crate::navigation::{
     self, LoadProgress, LoadTracker, Navigation, NavigationOutcome, WaitUntil,
 };
+use crate::pages::{PageMinder, PageReport, PageRules};
 use crate::transport::{CdpEvent, CdpTransport};
 
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -61,23 +61,64 @@ impl MouseButton {
 #[derive(Clone)]
 pub struct StealthCdpClient {
     transport: Arc<CdpTransport>,
-    /// Answers the dialogs of every page of the browser, for as long as a clone of this
-    /// client is kept.
-    dialogs: Arc<DialogMinder>,
+    /// Looks after every page of the browser (its dialogs, the requests it may not
+    /// make), for as long as a clone of this client is kept.
+    pages: Arc<PageMinder>,
 }
 
 impl StealthCdpClient {
     pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
         let transport = Arc::new(CdpTransport::connect(ws_url).await?);
-        let dialogs = Arc::new(DialogMinder::start(&transport).await?);
-        Ok(Self { transport, dialogs })
+        let pages = Arc::new(PageMinder::start(&transport).await?);
+        Ok(Self { transport, pages })
     }
 
-    /// Sets how the dialogs (`alert`, `confirm`, `prompt`) of the pages in one browser
-    /// context are answered, popups they open included, and returns the list they are
-    /// noted in. Pages of a context this was not called for get OK, and no list.
-    pub fn answer_dialogs_in(&self, browser_context_id: &str, policy: DialogPolicy) -> DialogLog {
-        self.dialogs.answer_in(browser_context_id, policy)
+    /// Sets what holds for the pages of one browser context, the popups they open and
+    /// the frames they embed: how dialogs are answered and which kinds of requests are
+    /// refused. Returns what is noted about those pages from now on. Call it before the
+    /// context's pages load anything.
+    pub async fn set_page_rules(
+        &self,
+        browser_context_id: &str,
+        rules: PageRules,
+    ) -> Result<PageReport, CdpError> {
+        self.pages.set_rules(browser_context_id, rules).await
+    }
+
+    /// All cookies of a browser context, or of the browser's own default context for
+    /// `None`, as the browser describes them (`Network.Cookie`). They include the ones
+    /// scripts cannot read (`httpOnly`).
+    pub async fn cookies(&self, browser_context_id: Option<&str>) -> Result<Vec<Value>, CdpError> {
+        let res = self
+            .browser_command("Storage.getCookies", in_context(browser_context_id))
+            .await?;
+        match res.get("cookies") {
+            Some(Value::Array(cookies)) => Ok(cookies.clone()),
+            _ => Err(CdpError::UnexpectedResponse(
+                "Storage.getCookies without cookies".to_string(),
+            )),
+        }
+    }
+
+    /// Stores cookies in a browser context (`None`: the default one). Each is what
+    /// [`Self::cookies`] returns, or less: a name, a value and a `url` or `domain`.
+    pub async fn set_cookies(
+        &self,
+        browser_context_id: Option<&str>,
+        cookies: Vec<Value>,
+    ) -> Result<(), CdpError> {
+        let mut params = in_context(browser_context_id).unwrap_or_else(|| json!({}));
+        params["cookies"] = Value::Array(cookies);
+        self.browser_command("Storage.setCookies", Some(params))
+            .await
+            .map(drop)
+    }
+
+    /// Removes every cookie of a browser context (`None`: the default one).
+    pub async fn clear_cookies(&self, browser_context_id: Option<&str>) -> Result<(), CdpError> {
+        self.browser_command("Storage.clearCookies", in_context(browser_context_id))
+            .await
+            .map(drop)
     }
 
     /// Returns `true` once the connection to the browser is gone; it never recovers.
@@ -131,7 +172,7 @@ impl StealthCdpClient {
     }
 
     pub async fn dispose_browser_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
-        self.dialogs.forget(browser_context_id);
+        self.pages.forget(browser_context_id);
         let _ = self
             .browser_command(
                 "Target.disposeBrowserContext",
@@ -228,6 +269,12 @@ impl StealthCdpClient {
             pointer_grid: 1.0,
         })
     }
+}
+
+/// Parameters naming a browser context. The default context has an id too, but the
+/// `Storage` commands only take it as "no id given".
+fn in_context(browser_context_id: Option<&str>) -> Option<Value> {
+    browser_context_id.map(|id| json!({ "browserContextId": id }))
 }
 
 /// Which page-level identity overrides `TargetSession::apply_context_override` installs.

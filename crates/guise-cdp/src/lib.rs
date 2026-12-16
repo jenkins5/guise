@@ -10,11 +10,15 @@ pub mod dialogs;
 pub mod error;
 mod humanize;
 pub mod navigation;
+pub mod pages;
+pub mod resources;
 pub mod session;
 pub mod transport;
 
 pub use dialogs::{DialogKind, DialogLog, DialogPolicy, DialogRecord};
 pub use error::CdpError;
 pub use navigation::{Navigation, NavigationOutcome, WaitUntil};
+pub use pages::{PageReport, PageRules};
+pub use resources::ResourceType;
 pub use session::{MouseButton, OverrideScope, PageTarget, StealthCdpClient, TargetSession};
 pub use transport::{CdpEvent, CdpTransport, fetch_browser_ws_url};

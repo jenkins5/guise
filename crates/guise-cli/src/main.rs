@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use guise_cdp::ResourceType;
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolConfig, PoolError, requested_browser_path,
     resolve_browser_binary,
@@ -145,6 +146,11 @@ enum Commands {
         /// Comma-separated domain suffixes to block at the local proxy layer.
         #[arg(long, value_delimiter = ',')]
         block_domains: Vec<String>,
+        /// Comma-separated kinds of requests no page is to make, to save traffic: image,
+        /// media, font, stylesheet, script, xhr (which includes `fetch()`), ping, other.
+        /// A session's own `blocked_resource_types` replaces this list.
+        #[arg(long, value_delimiter = ',', value_name = "TYPES")]
+        block_resource_types: Vec<ResourceType>,
     },
 }
 
@@ -260,6 +266,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             headed,
             no_sandbox,
             block_domains,
+            block_resource_types,
         } => {
             // Checked before any browser is started: an unsafe setup should not run at all.
             let access = match AccessPolicy::new(
@@ -304,6 +311,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     blocked_domains: block_domains,
                     ..Default::default()
                 },
+                default_blocked_resources: block_resource_types,
             });
             server::run_server(
                 bind,

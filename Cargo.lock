@@ -395,6 +395,7 @@ dependencies = [
  "libc",
  "memchr",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

@@ -83,6 +83,22 @@ fn serve_refuses_to_start_with_an_unusable_browser_path() {
 }
 
 #[test]
+fn serve_refuses_a_kind_of_resource_it_does_not_know() {
+    let (code, _, stderr) = guise(&[
+        "serve",
+        "--bind",
+        "127.0.0.1:0",
+        "--browser-path",
+        GUISE,
+        "--block-resource-types",
+        "image,fonts",
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("unknown resource type `fonts`"), "{stderr}");
+    assert!(stderr.contains("font,"), "{stderr}");
+}
+
+#[test]
 fn serve_refuses_a_public_address_without_a_token() {
     let (code, _, stderr) = guise(&["serve", "--bind", "0.0.0.0:0", "--browser-path", GUISE]);
     assert_eq!(code, Some(2), "{stderr}");
@@ -297,6 +313,39 @@ fn bad_session_requests_are_answered_without_starting_a_browser() {
     assert_eq!(dialogs.status, 404);
     assert_eq!(server.close(unknown).status, 404);
     assert_eq!(server.navigate(unknown, "https://example.com/").status, 404);
+
+    // A kind of resource there is no such thing as, and the one that is the page itself.
+    for kind in ["images", "document"] {
+        let refused = create(json!({ "blocked_resource_types": [kind] }));
+        assert_eq!(refused.status, 422, "{kind}: {}", refused.text());
+        assert!(refused.text().contains("stylesheet"), "{}", refused.text());
+    }
+
+    let cookies = format!("/v1/sessions/{unknown}/cookies");
+    assert_eq!(server.request("GET", &cookies, None).status, 404);
+    assert_eq!(server.request("DELETE", &cookies, None).status, 404);
+    let one = json!({ "cookies": [{ "name": "a", "value": "b", "domain": "example.com" }] });
+    assert_eq!(server.request("POST", &cookies, Some(&one)).status, 404);
+    // What is wrong with a cookie is said before the session is looked for.
+    for (wrong, why) in [
+        (json!("a=b"), "not an object"),
+        (json!({ "name": "a", "domain": "example.com" }), "`value`"),
+        (
+            json!({ "name": "a", "value": 1, "url": "https://example.com/" }),
+            "`value`",
+        ),
+        (json!({ "name": "a", "value": "b" }), "`domain` or a `url`"),
+        (
+            json!({ "name": "a", "value": "b", "domain": "example.com", "sameSite": "None" }),
+            "`secure: true`",
+        ),
+    ] {
+        let body = json!({ "cookies": [one["cookies"][0], wrong] });
+        let refused = server.request("POST", &cookies, Some(&body));
+        assert_eq!(refused.status, 400, "{}", refused.text());
+        assert!(refused.error().contains("cookie 1"), "{}", refused.error());
+        assert!(refused.error().contains(why), "{}", refused.error());
+    }
 
     let health = server.request("GET", "/health", None).json();
     assert_eq!(health["pool"]["active_browsers"], 0);

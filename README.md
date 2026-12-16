@@ -44,14 +44,17 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | :--- | :--- |
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `chromium_version`, `max_display_pixels`, ...). |
-| `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), and proxy metrics. Never waits for a busy session. |
-| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). |
+| `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), how many requests were refused (`blocked_requests`), and proxy metrics. Never waits for a busy session. |
+| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | `move` the pointer, `click`, or turn the `wheel` (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `GET /v1/sessions/{id}/dialogs` | The dialogs the session's pages opened and how each was answered (see [Dialogs](#dialogs)). |
+| `GET /v1/sessions/{id}/cookies` | Every cookie of the session, those scripts cannot read included (see [Cookies](#cookies)). |
+| `POST /v1/sessions/{id}/cookies` | Add cookies, such as the ones another session's `GET` returned. |
+| `DELETE /v1/sessions/{id}/cookies` | Remove every cookie of the session. |
 | `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. Does not wait for an operation running on the session (see [Operational Behaviour](#operational-behaviour)). |
 
 ## Isolation Modes and Fidelity
@@ -171,6 +174,64 @@ curl http://127.0.0.1:8787/v1/sessions/$ID/dialogs
 - Dialogs in frames and in popups the page opens are answered the same way and listed with the session's own.
 - `GET /v1/sessions/{id}/dialogs` lists the last 50, oldest first. `seq` counts a session's dialogs from 1, which tells new ones from those already seen. A `prompt` also carries its `default_prompt`. The call never waits for an operation running on the session.
 - The answer is the same for every dialog of a session; a single dialog cannot be answered differently, and no text can be typed into a `prompt()`.
+
+## Cookies
+
+A login is a handful of cookies, and the ones that matter are usually `HttpOnly`: `document.cookie` in an `eval` does not show them. These calls read and write the browser's own cookie store.
+
+```bash
+curl http://127.0.0.1:8787/v1/sessions/$ID/cookies
+# {"cookies": [{"name": "sid", "value": "abc123", "domain": "example.com", "path": "/",
+#               "expires": 1831969417.6, "httpOnly": true, "secure": true, "session": false,
+#               "sameSite": "Lax", "priority": "Medium", ...}]}
+
+curl -X POST http://127.0.0.1:8787/v1/sessions/$OTHER/cookies \
+  -H 'content-type: application/json' \
+  -d '{"cookies": [{"name": "sid", "value": "abc123", "domain": "example.com",
+                    "secure": true, "httpOnly": true}]}'
+
+curl -X DELETE http://127.0.0.1:8787/v1/sessions/$ID/cookies
+```
+
+- `GET` lists every cookie the session has, for all sites. A cookie is given the way the browser's DevTools protocol gives it (`Network.Cookie`), so the fields are camelCase, and `expires` is seconds since 1970 or `-1` for a cookie that lasts until the browser closes.
+- `POST` adds cookies or replaces the ones of the same name, domain and path. What `GET` returned can be sent back as it is, to the same session later or to another one; that is how a login is carried over. Written by hand, a cookie needs a `name`, a `value` and either a `domain` or a `url` it belongs to; the rest is optional.
+- A list is taken whole or not at all. `400` says what is wrong: `cookie 1: needs a `domain` or a `url` to belong to` for the second cookie of the list, or what the browser itself objected to.
+- The browser has rules of its own, and these were seen with Chromium 148: a cookie whose `expires` has passed is not kept and removes the one it would have replaced (which is how a single cookie is deleted), an expiry more than 400 days ahead is cut to 400 days, and an unknown `sameSite` is dropped from the cookie. `"sameSite": "None"` without `"secure": true` would be thrown away silently, so it is refused with `400`.
+- `DELETE` removes all of the session's cookies. Storage other than cookies (`localStorage`, IndexedDB) is not touched.
+- In `shared` mode each session has its own cookies. In `dedicated` mode they are the browser's. With a `profile_dir`, those that have an expiry are in the profile for the next session to find; those without one end with the session, as they do when a browser is closed.
+- The three calls wait for an operation running on the session, such as a navigation, to end. A page that is already loaded does not change when its cookies do; the next request carries them.
+
+## Resource Blocking
+
+A session can be told not to load kinds of things it has no use for. What is blocked is never asked for, so it costs no time and no proxy traffic.
+
+```bash
+curl -X POST http://127.0.0.1:8787/v1/sessions \
+  -H 'content-type: application/json' \
+  -d '{"blocked_resource_types": ["image", "media", "font"]}'
+
+# Or for every session that does not say otherwise:
+guise serve --block-resource-types image,media,font
+```
+
+| Kind | What it covers |
+| :--- | :--- |
+| `image` | Pictures in the page and in its stylesheets. |
+| `media` | Audio and video, and the subtitle tracks that go with them. |
+| `font` | Web fonts. |
+| `stylesheet` | Stylesheets, including the ones another stylesheet imports. |
+| `script` | Scripts fetched by the page, modules and what a worker imports. A script written into the page itself is no request and runs. |
+| `xhr` | What scripts ask for themselves: `fetch()`, `XMLHttpRequest` and `EventSource`, in the page and in its workers. |
+| `ping` | `navigator.sendBeacon()`. |
+| `other` | The rest: favicons, web app manifests, the scripts workers are started from, and `<link rel="prefetch">`. |
+
+These are the kinds the browser tells apart at the point where a request can still be refused, which are fewer than its developer tools show: there is no `fetch` apart from `xhr`. Pages and frames themselves cannot be blocked by kind; `blocked_domains` keeps out whole sites.
+
+- The rule holds for the session's page, the frames in it (those of other sites too, which live in processes of their own), the popups it opens and the workers they start.
+- A request's kind in the session's list is refused the way a content blocker refuses it (`net::ERR_BLOCKED_BY_CLIENT`). **A site can see this.** A picture that fails to load fires `error` instead of `load`, and a page that checks will know, as it knows of any visitor with an ad blocker. Blocking `image`, `media` and `font` is common among real visitors; blocking `script`, `stylesheet` or `xhr` breaks most sites.
+- `"blocked_resource_types": []` in a request blocks nothing, whatever the server was started with. The session's answer on creation lists what applies, and `blocked_requests` in `GET /v1/sessions` counts what has been refused so far.
+- **Not covered:** what a site's service worker or shared worker fetches itself. That includes a page's own requests when its service worker passes them on, as those of many installable web apps do: by then the browser no longer says what a request is for. WebSockets are not requests in this sense and are not affected.
+- A session that blocks nothing is not touched by any of this. One that does takes about 1 ms longer per navigation, and about 4 ms more on a page with a frame from another site, measured on local pages.
 
 ## Proxies
 

@@ -574,7 +574,9 @@ fn input_arrives_the_way_a_hand_gives_it() {
         .map(|pair| pair[1].at - pair[0].at)
         .collect();
     let (shortest, longest) = spread(&gaps);
-    assert!(shortest > 30.0 && longest > 1.5 * shortest, "{gaps:?}");
+    // No two keys are sent closer than 40 ms. A page that is slow to get to one of them
+    // sees them closer than they were sent, so less than that is asked for here.
+    assert!(shortest > 15.0 && longest > 1.5 * shortest, "{gaps:?}");
 
     // Half a starting point is a mistake, not a guess to be made.
     let half = input(
@@ -750,6 +752,278 @@ fn sessions_of_one_browser_answer_dialogs_each_their_own_way() {
     assert!(server.dialogs(&third).is_empty());
 }
 
+/// The cookie called `name`, which must be there.
+fn cookie<'a>(cookies: &'a [Value], name: &str) -> &'a Value {
+    cookies
+        .iter()
+        .find(|cookie| cookie["name"] == name)
+        .unwrap_or_else(|| panic!("no cookie `{name}` in {cookies:?}"))
+}
+
+/// What the site answers when asked which cookies it was sent.
+fn sent_cookies(server: &Server, origin: &Origin, id: &str) -> String {
+    assert_eq!(server.navigate(id, &origin.url("/whoami")).status, 200);
+    let text = server.eval(id, "document.body.innerText");
+    text.as_str().expect("the page's text").trim().to_string()
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn cookies_can_be_read_carried_to_another_session_and_cleared() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (first, _) = server.open(windows(1));
+    assert!(server.cookies(&first).is_empty());
+
+    assert_eq!(server.navigate(&first, &origin.url("/login")).status, 200);
+    let cookies = server.cookies(&first);
+    assert_eq!(cookies.len(), 2, "{cookies:?}");
+    let sid = cookie(&cookies, "sid");
+    assert_eq!(sid["value"], "abc123");
+    assert_eq!(sid["domain"], "127.0.0.1");
+    assert_eq!(sid["httpOnly"], true);
+    assert_eq!(sid["sameSite"], "Lax");
+    assert_eq!(sid["session"], false);
+    let visit = cookie(&cookies, "visit");
+    assert_eq!(visit["httpOnly"], false);
+    assert_eq!(visit["session"], true);
+    // The page's own scripts see less than the API does.
+    assert_eq!(server.eval(&first, "document.cookie"), "visit=first");
+
+    // What one session gave is taken by another as it is.
+    let (second, _) = server.open(windows(2));
+    assert_eq!(sent_cookies(&server, &origin, &second), "");
+    let taken = server.set_cookies(&second, json!(cookies));
+    assert_eq!(taken.status, 204, "{}", taken.text());
+    let sent = sent_cookies(&server, &origin, &second);
+    assert!(sent.contains("sid=abc123"), "{sent}");
+    assert!(sent.contains("visit=first"), "{sent}");
+    let carried = server.cookies(&second);
+    assert_eq!(cookie(&carried, "sid")["httpOnly"], true);
+    assert_eq!(cookie(&carried, "sid")["expires"], sid["expires"]);
+    assert_eq!(cookie(&carried, "visit")["session"], true);
+
+    // A cookie can also be written by hand, with a URL in place of a domain.
+    let by_hand = json!([{ "name": "theme", "value": "dark", "url": origin.url("/") }]);
+    assert_eq!(server.set_cookies(&second, by_hand).status, 204);
+    assert!(sent_cookies(&server, &origin, &second).contains("theme=dark"));
+
+    // One that cannot be stored is refused, and says which one it was.
+    let nowhere = json!([
+        { "name": "fine", "value": "1", "url": origin.url("/") },
+        { "name": "lost", "value": "1" }
+    ]);
+    let refused = server.set_cookies(&second, nowhere);
+    assert_eq!(refused.status, 400);
+    assert!(refused.error().contains("cookie 1"), "{}", refused.error());
+    // So is one only the browser can tell is wrong, and none of its list is kept.
+    let malformed = json!([
+        { "name": "fine", "value": "1", "url": origin.url("/") },
+        { "name": "odd", "value": "1", "url": "not a url" }
+    ]);
+    let refused = server.set_cookies(&second, malformed);
+    assert_eq!(refused.status, 400);
+    assert!(
+        refused.error().contains("the browser did not take"),
+        "{}",
+        refused.error()
+    );
+    assert!(!sent_cookies(&server, &origin, &second).contains("fine=1"));
+
+    // Clearing one session leaves the other as it was.
+    let cleared = server.request("DELETE", &format!("/v1/sessions/{second}/cookies"), None);
+    assert_eq!(cleared.status, 204);
+    assert!(server.cookies(&second).is_empty());
+    assert_eq!(sent_cookies(&server, &origin, &second), "");
+    assert_eq!(server.cookies(&first).len(), 2);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn sessions_of_one_browser_keep_their_cookies_apart() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+    let (first, one) = server.open(windows(1));
+    let (second, other) = server.open(windows(2));
+    assert_eq!(one["browser_id"], other["browser_id"]);
+
+    assert_eq!(server.navigate(&first, &origin.url("/login")).status, 200);
+    assert_eq!(server.cookies(&first).len(), 2);
+    assert!(server.cookies(&second).is_empty());
+    assert_eq!(sent_cookies(&server, &origin, &second), "");
+
+    let mine = json!([{ "name": "mine", "value": "1", "url": origin.url("/") }]);
+    assert_eq!(server.set_cookies(&second, mine).status, 204);
+    assert_eq!(sent_cookies(&server, &origin, &second), "mine=1");
+    assert!(!sent_cookies(&server, &origin, &first).contains("mine"));
+
+    let cleared = server.request("DELETE", &format!("/v1/sessions/{first}/cookies"), None);
+    assert_eq!(cleared.status, 204);
+    assert!(server.cookies(&first).is_empty());
+    assert_eq!(server.cookies(&second).len(), 1);
+}
+
+/// Opens `/gallery{name}` in the session and waits until the page, its fetch, its
+/// worker and its frame from the other site are all done, however they ended.
+fn visit_gallery(server: &Server, origin: &Origin, id: &str, name: &str) {
+    let url = origin.url(&format!("/gallery{name}"));
+    assert_eq!(server.navigate(id, &url).status, 200);
+    let done = "(() => { const d = document.documentElement.dataset; \
+                return d.framed !== undefined && d.fetched !== undefined \
+                && d.worker !== undefined; })()";
+    assert!(
+        eventually(Duration::from_secs(10), || server.eval(id, done) == true),
+        "the gallery did not finish loading"
+    );
+}
+
+/// Whether the site was asked for `path`.
+fn asked_for(origin: &Origin, path: &str) -> bool {
+    origin.headers_of(path).is_some()
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn blocked_kinds_of_resources_are_never_asked_for() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let mut lean = windows(1);
+    lean["blocked_resource_types"] = json!(["image", "stylesheet"]);
+    let (id, created) = server.open(lean);
+    assert_eq!(
+        created["blocked_resource_types"],
+        json!(["image", "stylesheet"])
+    );
+
+    visit_gallery(&server, &origin, &id, "-a");
+    // The page itself, its script and what it fetches arrive as ever.
+    assert_eq!(server.eval(&id, "document.title"), "/gallery-a");
+    assert_eq!(
+        server.eval(&id, "document.documentElement.dataset.script"),
+        "ran"
+    );
+    assert!(asked_for(&origin, "/gallery-a.js"));
+    assert!(asked_for(&origin, "/gallery-a.json"));
+    assert!(asked_for(&origin, "/framed"));
+    // So does its worker, which is not left waiting for anyone.
+    assert_eq!(
+        server.eval(&id, "document.documentElement.dataset.worker"),
+        r#"{"fetched": true}"#
+    );
+    // The picture and the stylesheet were never asked for, and the page shows it.
+    assert!(!asked_for(&origin, "/gallery-a.png"));
+    assert!(!asked_for(&origin, "/gallery-a.css"));
+    assert_eq!(
+        server.eval(&id, "document.getElementById('pic').naturalWidth"),
+        0
+    );
+    assert_ne!(
+        server.eval(&id, "getComputedStyle(document.body).backgroundColor"),
+        "rgb(1, 2, 3)"
+    );
+    // Neither was the picture of the frame, which belongs to another site and so
+    // lives in another process.
+    assert!(!asked_for(&origin, "/framed.png"));
+    assert_eq!(
+        server.eval(&id, "document.documentElement.dataset.framed"),
+        "0"
+    );
+
+    // A window the page opens is held to the same.
+    server.eval(&id, "window.popup = window.open('/gallery-b'); 0");
+    assert!(eventually(Duration::from_secs(10), || {
+        server.eval(
+            &id,
+            // The popup has no document element for a moment while its page arrives.
+            "window.popup.document.documentElement?.dataset.framed !== undefined",
+        ) == true
+    }));
+    assert!(asked_for(&origin, "/gallery-b.js"));
+    assert!(!asked_for(&origin, "/gallery-b.png"));
+    assert!(!asked_for(&origin, "/gallery-b.css"));
+
+    // Two pictures and a stylesheet per gallery, at the least.
+    let blocked = server.summary(&id)["blocked_requests"].as_u64().unwrap();
+    assert!(blocked >= 6, "{blocked} requests blocked");
+
+    // The session still does everything else.
+    assert_eq!(server.navigate(&id, &origin.url("/after")).status, 200);
+    assert_eq!(server.eval(&id, "document.title"), "/after");
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn sessions_of_one_browser_block_each_their_own_kinds() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[
+        "--isolation",
+        "shared",
+        "--block-resource-types",
+        "image,font",
+    ]);
+    // One session takes what the server was started with, one asks for something
+    // else, one asks for nothing to be blocked.
+    let (usual, first) = server.open(windows(1));
+    let mut scripts = windows(2);
+    scripts["blocked_resource_types"] = json!(["script", "xhr", "script"]);
+    let (scriptless, second) = server.open(scripts);
+    let mut nothing = windows(3);
+    nothing["blocked_resource_types"] = json!([]);
+    let (open, third) = server.open(nothing);
+    assert_eq!(first["browser_id"], second["browser_id"]);
+    assert_eq!(first["browser_id"], third["browser_id"]);
+    assert_eq!(first["blocked_resource_types"], json!(["image", "font"]));
+    assert_eq!(second["blocked_resource_types"], json!(["script", "xhr"]));
+    assert_eq!(third["blocked_resource_types"], json!([]));
+
+    visit_gallery(&server, &origin, &usual, "-usual");
+    assert!(!asked_for(&origin, "/gallery-usual.png"));
+    assert!(asked_for(&origin, "/gallery-usual.css"));
+    assert!(asked_for(&origin, "/gallery-usual.js"));
+    assert!(asked_for(&origin, "/gallery-usual-worker.json"));
+    assert!(!asked_for(&origin, "/framed.png"));
+
+    // Only the script that is fetched is a request; the one written into the page runs.
+    visit_gallery(&server, &origin, &scriptless, "-scriptless");
+    assert!(asked_for(&origin, "/gallery-scriptless.png"));
+    assert!(asked_for(&origin, "/gallery-scriptless.css"));
+    assert!(!asked_for(&origin, "/gallery-scriptless.js"));
+    let came = |what: &str| {
+        let read = format!("document.documentElement.dataset.{what}");
+        server.eval(&scriptless, &read)
+    };
+    assert_eq!(came("script"), Value::Null);
+    // `xhr` is everything a script asks for itself, in the page or in a worker. The
+    // script a worker is started from is neither kind.
+    assert_eq!(came("fetched"), "refused");
+    assert_eq!(came("worker"), "refused");
+    assert!(!asked_for(&origin, "/gallery-scriptless.json"));
+    assert!(asked_for(&origin, "/gallery-scriptless-worker.js"));
+    assert!(!asked_for(&origin, "/gallery-scriptless-worker.json"));
+    assert!(asked_for(&origin, "/framed.png"));
+
+    visit_gallery(&server, &origin, &open, "-open");
+    assert!(asked_for(&origin, "/gallery-open.png"));
+    assert!(asked_for(&origin, "/gallery-open.css"));
+    assert!(asked_for(&origin, "/gallery-open.js"));
+    assert_eq!(
+        server.eval(&open, "document.getElementById('pic').naturalWidth"),
+        1
+    );
+    assert_eq!(
+        server.eval(&open, "getComputedStyle(document.body).backgroundColor"),
+        "rgb(1, 2, 3)"
+    );
+    assert_eq!(
+        server.eval(&open, "document.documentElement.dataset.framed"),
+        "1"
+    );
+
+    assert!(server.summary(&usual)["blocked_requests"].as_u64().unwrap() >= 2);
+    assert_eq!(server.summary(&scriptless)["blocked_requests"], 3);
+    assert_eq!(server.summary(&open)["blocked_requests"], 0);
+}
+
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_persistent_profile_keeps_its_storage_between_sessions() {
@@ -765,6 +1039,18 @@ fn a_persistent_profile_keeps_its_storage_between_sessions() {
     assert_eq!(created["persistent"], true);
     assert_eq!(server.navigate(&first, &origin.url("/account")).status, 200);
     server.eval(&first, "(localStorage.setItem('login', 'kept'), 1)");
+    // One cookie with a date to last until, one for as long as the browser runs.
+    let in_a_year = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 365 * 24 * 3600;
+    let cookies = json!([
+        { "name": "lasting", "value": "1", "url": origin.url("/"), "expires": in_a_year },
+        { "name": "passing", "value": "1", "url": origin.url("/") }
+    ]);
+    assert_eq!(server.set_cookies(&first, cookies).status, 204);
+    assert_eq!(server.cookies(&first).len(), 2);
 
     // The directory is in use: a second session on it is turned away.
     let second = server.request("POST", "/v1/sessions", Some(&request));
@@ -776,6 +1062,10 @@ fn a_persistent_profile_keeps_its_storage_between_sessions() {
     let (again, _) = server.open(request);
     assert_eq!(server.navigate(&again, &origin.url("/account")).status, 200);
     assert_eq!(server.eval(&again, "localStorage.getItem('login')"), "kept");
+    let kept = server.cookies(&again);
+    let names: Vec<&str> = kept.iter().filter_map(|c| c["name"].as_str()).collect();
+    assert_eq!(names, ["lasting"]);
+    assert_eq!(sent_cookies(&server, &origin, &again), "lasting=1");
     assert_eq!(server.close(&again).status, 204);
     // A persistent profile is never deleted by the server.
     assert!(root.path().join("team/account-1").is_dir());

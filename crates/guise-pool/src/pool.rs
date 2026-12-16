@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use guise_cdp::{DialogLog, DialogPolicy, OverrideScope, StealthCdpClient, TargetSession};
+use guise_cdp::{
+    CdpError, DialogLog, DialogPolicy, OverrideScope, PageReport, PageRules, ResourceType,
+    StealthCdpClient, TargetSession,
+};
 use guise_profile::{
     CoherenceSeverity, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     to_context_override, validate_coherence,
@@ -56,6 +59,8 @@ pub struct PoolConfig {
     pub low_memory_mode: bool,
     pub no_sandbox: bool,
     pub default_proxy_policy: ProxyPolicy,
+    /// The kinds of requests refused in sessions that do not say themselves.
+    pub default_blocked_resources: Vec<ResourceType>,
 }
 
 impl Default for PoolConfig {
@@ -72,6 +77,7 @@ impl Default for PoolConfig {
             low_memory_mode: true,
             no_sandbox: false,
             default_proxy_policy: ProxyPolicy::default(),
+            default_blocked_resources: Vec::new(),
         }
     }
 }
@@ -97,6 +103,10 @@ pub struct SessionRequest {
     /// What to answer when the page opens a dialog (`alert`, `confirm`, `prompt`). The
     /// default presses OK.
     pub dialog_policy: DialogPolicy,
+    /// The kinds of requests the session's pages are not to make (images, fonts, media,
+    /// ...), to save memory and traffic. `None` takes the pool's default; an empty list
+    /// blocks nothing.
+    pub blocked_resources: Option<Vec<ResourceType>>,
 }
 
 /// A session request once its profile is settled: what is left to set up.
@@ -105,7 +115,7 @@ struct SessionSetup {
     upstream_proxy: Option<UpstreamProxy>,
     proxy_policy: Option<ProxyPolicy>,
     profile_dir: Option<PathBuf>,
-    dialog_policy: DialogPolicy,
+    page_rules: PageRules,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -304,6 +314,7 @@ impl BrowserPool {
             proxy_policy,
             profile_dir,
             dialog_policy,
+            blocked_resources,
         } = req;
 
         let claimed_explicitly = profile.is_some();
@@ -358,12 +369,24 @@ impl BrowserPool {
         // an HTTP client disconnecting, cannot abandon it half-way.
         let pool = self.clone();
         let setup = tokio::spawn(async move {
+            // Each kind once, in the order given.
+            let mut blocked = Vec::new();
+            for kind in blocked_resources
+                .unwrap_or_else(|| pool.inner.config.default_blocked_resources.clone())
+            {
+                if !blocked.contains(&kind) {
+                    blocked.push(kind);
+                }
+            }
             let session = SessionSetup {
                 profile,
                 upstream_proxy,
                 proxy_policy,
                 profile_dir,
-                dialog_policy,
+                page_rules: PageRules {
+                    dialogs: dialog_policy,
+                    blocked_resources: blocked,
+                },
             };
             pool.open_session(session, permit, deadline).await
         });
@@ -435,8 +458,9 @@ impl BrowserPool {
             upstream_proxy,
             proxy_policy,
             profile_dir,
-            dialog_policy,
+            page_rules,
         } = session;
+        let blocked_resources = page_rules.blocked_resources.clone();
         // Claimed first, before anything is started, so a second session on the same
         // directory is refused instead of launching a browser that cannot open it.
         let dir_lease = match &profile_dir {
@@ -487,7 +511,7 @@ impl BrowserPool {
         // Set as soon as an isolated context exists, so a failure later in the setup can
         // still dispose it.
         let mut created_context: Option<String> = None;
-        let setup_res: Result<(String, TargetSession, DialogLog), PoolError> = async {
+        let setup_res: Result<(String, TargetSession, PageReport), PoolError> = async {
             // Downloads are refused before any page can start one: they would be written
             // to the downloads folder of whoever runs this process.
             let (target_id, ctx_id) = if dedicated {
@@ -500,9 +524,9 @@ impl BrowserPool {
                 let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
                 (target_id, ctx_id)
             };
-            // Settled before the page loads anything: a dialog is answered the way the
-            // session asked, in the page and in the popups it opens.
-            let dialogs = cdp.answer_dialogs_in(&ctx_id, dialog_policy);
+            // Settled before the page loads anything: how dialogs are answered and what
+            // is not loaded, in the page, the popups it opens and the frames it embeds.
+            let pages = cdp.set_page_rules(&ctx_id, page_rules).await?;
             // A pointer is on a pixel of the display. Windows and Linux position it by
             // physical pixels, macOS by points, which are whole CSS pixels.
             let pointer_grid = match profile.platform {
@@ -523,11 +547,11 @@ impl BrowserPool {
                 // site sees the focus arrive.
                 target.bring_to_front().await?;
             }
-            Ok((ctx_id, target, dialogs))
+            Ok((ctx_id, target, pages))
         }
         .await;
 
-        let (browser_context_id, target, dialogs) = match setup_res {
+        let (browser_context_id, target, pages) = match setup_res {
             Ok(done) => done,
             Err(err) => {
                 if let Some(ctx_id) = created_context {
@@ -558,7 +582,8 @@ impl BrowserPool {
             profile,
             cdp,
             target,
-            dialogs,
+            pages,
+            blocked_resources,
             proxy_bridge,
             pool: self.clone(),
             permit: Some(permit),
@@ -884,7 +909,8 @@ pub struct SessionHandle {
     profile: FingerprintProfile,
     cdp: StealthCdpClient,
     target: TargetSession,
-    dialogs: DialogLog,
+    pages: PageReport,
+    blocked_resources: Vec<ResourceType>,
     proxy_bridge: Option<LocalProxyBridge>,
     pool: BrowserPool,
     /// Held until the browser slot has been given back, so a freed permit always has a
@@ -931,7 +957,41 @@ impl SessionHandle {
 
     /// The dialogs the session's pages have opened, each with the answer it was given.
     pub fn dialog_log(&self) -> DialogLog {
-        self.dialogs.clone()
+        self.pages.dialogs.clone()
+    }
+
+    /// What is noted about the session's pages: their dialogs and how many of their
+    /// requests were refused. It stays readable while an operation runs on the session.
+    pub fn page_report(&self) -> PageReport {
+        self.pages.clone()
+    }
+
+    /// The kinds of resources the session's pages do not load.
+    pub fn blocked_resources(&self) -> &[ResourceType] {
+        &self.blocked_resources
+    }
+
+    /// The browser context whose cookies are the session's: its own in a shared browser,
+    /// the browser's default one (`None`) in a dedicated one.
+    fn cookie_context(&self) -> Option<&str> {
+        self.owns_context
+            .then_some(self.browser_context_id.as_str())
+    }
+
+    /// All cookies of the session, as the browser describes them, including those no
+    /// script can read (`httpOnly`).
+    pub async fn cookies(&self) -> Result<Vec<serde_json::Value>, CdpError> {
+        self.cdp.cookies(self.cookie_context()).await
+    }
+
+    /// Adds cookies to the session, replacing those with the same name, domain and path.
+    pub async fn set_cookies(&self, cookies: Vec<serde_json::Value>) -> Result<(), CdpError> {
+        self.cdp.set_cookies(self.cookie_context(), cookies).await
+    }
+
+    /// Removes every cookie of the session.
+    pub async fn clear_cookies(&self) -> Result<(), CdpError> {
+        self.cdp.clear_cookies(self.cookie_context()).await
     }
 
     pub fn proxy_bridge(&self) -> Option<&LocalProxyBridge> {

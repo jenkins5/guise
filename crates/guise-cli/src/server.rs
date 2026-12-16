@@ -13,7 +13,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use guise_cdp::navigation::url_for_error;
 use guise_cdp::{
-    CdpError, DialogLog, DialogPolicy, DialogRecord, MouseButton, Navigation, WaitUntil,
+    CdpError, DialogPolicy, DialogRecord, MouseButton, Navigation, PageReport, ResourceType,
+    WaitUntil,
 };
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
@@ -35,6 +36,9 @@ const REAP_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Longest navigation a request may ask for. A session is busy for the whole wait.
 const MAX_NAV_TIMEOUT_MS: u64 = 600_000;
+
+/// The DevTools protocol's code for a command whose parameters the browser rejects.
+const INVALID_PARAMS: i64 = -32602;
 
 type ApiError = (StatusCode, Json<ErrorBody>);
 
@@ -65,7 +69,7 @@ struct SessionInfo {
     profile_seed: u32,
     platform: Platform,
     proxy_metrics: Option<Arc<ProxyMetrics>>,
-    dialogs: DialogLog,
+    pages: PageReport,
 }
 
 impl SessionSlot {
@@ -82,7 +86,7 @@ impl SessionSlot {
                 profile_seed: handle.profile().seed,
                 platform: handle.profile().platform,
                 proxy_metrics: handle.proxy_bridge().map(|bridge| bridge.metrics()),
-                dialogs: handle.dialog_log(),
+                pages: handle.page_report(),
             },
             created_at: now,
             last_active: std::sync::Mutex::new(now),
@@ -259,6 +263,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/mouse", post(mouse_session))
         .route("/v1/sessions/{id}/keyboard", post(keyboard_session))
         .route("/v1/sessions/{id}/dialogs", get(session_dialogs))
+        .route(
+            "/v1/sessions/{id}/cookies",
+            get(session_cookies)
+                .post(set_session_cookies)
+                .delete(clear_session_cookies),
+        )
         .route("/v1/sessions/{id}", delete(delete_session))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -477,6 +487,8 @@ struct SessionSummary {
     idle_secs: u64,
     /// `true` while a browser operation (a navigation, say) is running on the session.
     busy: bool,
+    /// Requests refused because of their kind (`blocked_resource_types`).
+    blocked_requests: u64,
     proxy_metrics: Option<ProxyMetricsSnapshot>,
 }
 
@@ -508,6 +520,7 @@ async fn list_sessions(State(state): State<AppState>) -> Json<Vec<SessionSummary
             age_secs: slot.created_at.elapsed().as_secs(),
             idle_secs: if busy { 0 } else { slot.idle_for().as_secs() },
             busy,
+            blocked_requests: info.pages.blocked_requests(),
             proxy_metrics: info.proxy_metrics.as_ref().map(|m| m.snapshot()),
         });
     }
@@ -536,6 +549,11 @@ struct CreateSessionBody {
     /// `dismiss` presses Cancel. "Leave site?" always gets a yes.
     #[serde(default)]
     dialogs: DialogPolicy,
+    /// Kinds of requests the session's pages are not to make, such as `image`, `font`
+    /// and `media`. Left out, the server's `--block-resource-types` apply; `[]` blocks
+    /// nothing.
+    #[serde(default)]
+    blocked_resource_types: Option<Vec<ResourceType>>,
 }
 
 #[derive(Serialize)]
@@ -547,6 +565,9 @@ struct CreateSessionResponse {
     isolation_mode: IsolationMode,
     persistent: bool,
     worker_seed: u32,
+    /// The kinds of resources the session does not load, whether the request named
+    /// them or the server's default applied.
+    blocked_resource_types: Vec<ResourceType>,
     profile: FingerprintProfile,
 }
 
@@ -608,6 +629,7 @@ async fn create_session(
             proxy_policy,
             profile_dir,
             dialog_policy: body.dialogs,
+            blocked_resources: body.blocked_resource_types,
         })
         .await
         .map_err(|e| {
@@ -637,6 +659,7 @@ async fn create_session(
         isolation_mode: handle.isolation_mode(),
         persistent: handle.is_persistent(),
         worker_seed: handle.worker_seed(),
+        blocked_resource_types: handle.blocked_resources().to_vec(),
         profile: handle.profile().clone(),
     };
 
@@ -857,8 +880,88 @@ async fn session_dialogs(
         .cloned()
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
     Ok(Json(DialogsResponse {
-        dialogs: slot.info.dialogs.snapshot(),
+        dialogs: slot.info.pages.dialogs.snapshot(),
     }))
+}
+
+#[derive(Serialize, Deserialize)]
+struct CookiesBody {
+    cookies: Vec<serde_json::Value>,
+}
+
+/// Every cookie of the session, as the browser describes it, `httpOnly` ones included.
+async fn session_cookies(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<CookiesBody>, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard.run(guard.handle().cookies()).await;
+    let cookies = settle(&state, id, guard, result).await?;
+    Ok(Json(CookiesBody { cookies }))
+}
+
+/// Says what a cookie lacks that the browser needs to store it.
+fn check_cookie(cookie: &serde_json::Value) -> Result<(), &'static str> {
+    let text = |field: &str| cookie.get(field).is_some_and(serde_json::Value::is_string);
+    if !cookie.is_object() {
+        Err("not an object")
+    } else if !text("name") || !text("value") {
+        Err("`name` and `value` have to be strings")
+    } else if !text("url") && !text("domain") {
+        Err("needs a `domain` or a `url` to belong to")
+    } else if cookie
+        .get("sameSite")
+        .is_some_and(|same_site| same_site == "None")
+        && cookie.get("secure") != Some(&serde_json::Value::Bool(true))
+    {
+        // The browser takes such a cookie without a word and does not keep it.
+        Err("`sameSite: None` needs `secure: true`")
+    } else {
+        Ok(())
+    }
+}
+
+/// Adds cookies to the session. Each is what `GET` returns for a cookie, or less: a
+/// `name`, a `value` and a `domain` or `url`.
+async fn set_session_cookies(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CookiesBody>,
+) -> Result<StatusCode, ApiError> {
+    for (index, cookie) in body.cookies.iter().enumerate() {
+        check_cookie(cookie).map_err(|lacking| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                format!("cookie {index}: {lacking}"),
+            )
+        })?;
+    }
+    let guard = lock_session(&state, id).await?;
+    let result = guard.run(guard.handle().set_cookies(body.cookies)).await;
+    // The browser's word for "these are not cookies I can store"; the session is fine.
+    if let Err(OperationError::Browser(CdpError::Protocol {
+        code: INVALID_PARAMS,
+        message,
+    })) = &result
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("the browser did not take the cookies: {message}"),
+        ));
+    }
+    settle(&state, id, guard, result).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes every cookie of the session.
+async fn clear_session_cookies(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard.run(guard.handle().clear_cookies()).await;
+    settle(&state, id, guard, result).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
