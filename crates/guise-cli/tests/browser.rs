@@ -421,6 +421,170 @@ fn mouse_and_keyboard_reach_the_page() {
     );
 }
 
+/// Has the page note the time and place of every pointer and key event from now on.
+const RECORD_INPUT: &str = "(() => { const log = []; \
+    const note = event => { \
+        log.push([event.type, event.timeStamp, event.clientX ?? 0, event.clientY ?? 0]); \
+        document.documentElement.dataset.input = JSON.stringify(log); }; \
+    for (const type of ['pointermove', 'mousedown', 'mouseup', 'keydown', 'keyup']) \
+        addEventListener(type, note, true); \
+    return 0; })()";
+
+/// One recorded event: when, in milliseconds, and where.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    at: f64,
+    x: f64,
+    y: f64,
+}
+
+/// The recorded events of one type, in the order they happened.
+fn recorded(server: &Server, id: &str, kind: &str) -> Vec<Seen> {
+    let log = server.eval(id, "document.documentElement.dataset.input || '[]'");
+    let events: Vec<(String, f64, f64, f64)> =
+        serde_json::from_str(log.as_str().expect("a log")).expect("recorded events");
+    events
+        .into_iter()
+        .filter(|(seen, ..)| seen == kind)
+        .map(|(_, at, x, y)| Seen { at, x, y })
+        .collect()
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn input_arrives_the_way_a_hand_gives_it() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    // Seed 1 is a 1920x1080 laptop panel at 125%: a CSS pixel is a pixel and a quarter.
+    let (id, created) = server.open(windows(1));
+    let scale = created["profile"]["screen"]["device_scale_factor"]
+        .as_f64()
+        .expect("a scale");
+    assert_eq!(scale, 1.25);
+    assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
+    server.eval(&id, RECORD_INPUT);
+    let input = |device: &str, body: Value| {
+        server.request("POST", &format!("/v1/sessions/{id}/{device}"), Some(&body))
+    };
+
+    // Across the page, from wherever the pointer is.
+    let moved = input(
+        "mouse",
+        json!({ "action": "move", "to_x": 900, "to_y": 300 }),
+    );
+    assert_eq!(moved.status, 204, "{}", moved.text());
+    let path = recorded(&server, &id, "pointermove");
+    assert!(path.len() >= 12, "only {} positions", path.len());
+    let end = path[path.len() - 1];
+    assert_eq!((end.x, end.y), (900.0, 300.0));
+    for seen in &path {
+        // A pointer is on a pixel of the display, never between two.
+        for value in [seen.x, seen.y] {
+            let pixels = value * scale;
+            assert!(
+                (pixels - pixels.round()).abs() < 1e-3,
+                "{value} is between pixels"
+            );
+        }
+    }
+    let hops: Vec<(f64, f64)> = path
+        .windows(2)
+        .map(|pair| {
+            let moved = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
+            (moved, pair[1].at - pair[0].at)
+        })
+        .collect();
+    // One position per frame or so, not at a fixed interval, and no leaps: a longer hop
+    // only after a longer time (a busy machine can hold a position back).
+    let mut times: Vec<f64> = hops.iter().map(|(_, took)| *took).collect();
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    assert!((12.0..24.0).contains(&median), "{hops:?}");
+    assert!(
+        hops.iter().all(|(moved, took)| *moved < 20.0 + 8.0 * took),
+        "{hops:?}"
+    );
+    let intervals: std::collections::BTreeSet<u64> =
+        hops.iter().map(|(_, took)| (took * 10.0) as u64).collect();
+    assert!(intervals.len() > hops.len() / 3, "{hops:?}");
+    // Slow, fast, slow: at its fastest the pointer covers several times the ground it
+    // does on setting off and on coming to rest.
+    let speeds: Vec<f64> = hops.iter().map(|(moved, took)| moved / took).collect();
+    let mut fastest = speeds.clone();
+    fastest.sort_by(f64::total_cmp);
+    let peak = mean(&fastest[fastest.len() - 3..]);
+    let fifth = speeds.len() / 5;
+    assert!(peak > 2.0 * speeds[0], "{speeds:?}");
+    assert!(
+        peak > 2.0 * mean(&speeds[speeds.len() - fifth..]),
+        "{speeds:?}"
+    );
+
+    // A click somewhere else takes the pointer there first; it does not jump.
+    let clicked = input("mouse", json!({ "action": "click", "x": 60, "y": 40 }));
+    assert_eq!(clicked.status, 204, "{}", clicked.text());
+    let path = recorded(&server, &id, "pointermove");
+    let way = &path[hops.len() + 1..];
+    assert!(way.len() >= 10, "only {} positions on the way", way.len());
+    let first = way[0];
+    assert!(
+        (first.x - 900.0).hypot(first.y - 300.0) < 0.5 * (900.0f64 - 60.0).hypot(300.0 - 40.0),
+        "the pointer leapt to {first:?}"
+    );
+    let arrived = way[way.len() - 1];
+    assert_eq!((arrived.x, arrived.y), (60.0, 40.0));
+    let (down, up) = (
+        recorded(&server, &id, "mousedown")[0],
+        recorded(&server, &id, "mouseup")[0],
+    );
+    assert_eq!((down.x, down.y), (60.0, 40.0));
+    assert!(down.at - arrived.at > 30.0, "pressed on arrival");
+    let held = up.at - down.at;
+    assert!((45.0..220.0).contains(&held), "held for {held} ms");
+
+    // Keys are neither held nor spaced evenly.
+    let typed = input(
+        "keyboard",
+        json!({ "action": "type", "text": "the quick brown fox", "delay_ms": 30 }),
+    );
+    assert_eq!(typed.status, 204, "{}", typed.text());
+    assert_eq!(
+        server.eval(&id, "document.getElementById('q').value"),
+        "the quick brown fox"
+    );
+    let (downs, ups) = (
+        recorded(&server, &id, "keydown"),
+        recorded(&server, &id, "keyup"),
+    );
+    assert_eq!((downs.len(), ups.len()), (19, 19));
+    let spread = |values: &[f64]| {
+        let low = values.iter().cloned().fold(f64::MAX, f64::min);
+        let high = values.iter().cloned().fold(f64::MIN, f64::max);
+        (low, high)
+    };
+    let holds: Vec<f64> = downs.iter().zip(&ups).map(|(d, u)| u.at - d.at).collect();
+    let (shortest, longest) = spread(&holds);
+    assert!(shortest > 20.0 && longest > 1.2 * shortest, "{holds:?}");
+    let gaps: Vec<f64> = downs
+        .windows(2)
+        .map(|pair| pair[1].at - pair[0].at)
+        .collect();
+    let (shortest, longest) = spread(&gaps);
+    assert!(shortest > 30.0 && longest > 1.5 * shortest, "{gaps:?}");
+
+    // Half a starting point is a mistake, not a guess to be made.
+    let half = input(
+        "mouse",
+        json!({ "action": "move", "from_x": 300, "to_x": 10, "to_y": 10 }),
+    );
+    assert_eq!(half.status, 400);
+    assert!(half.error().contains("from_y"), "{}", half.error());
+}
+
 /// What the dialogs in a list were and how they were answered.
 fn answers(dialogs: &[Value]) -> Vec<(&str, &str, bool)> {
     dialogs

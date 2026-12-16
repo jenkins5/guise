@@ -13,12 +13,22 @@ use tracing::debug;
 
 use crate::dialogs::{DialogLog, DialogMinder, DialogPolicy};
 use crate::error::CdpError;
+use crate::humanize::{
+    PointerStep, Rng, Typing, click_hold, double_click_gap, key_hold, pointer_path, resting_place,
+    settle_time, snap,
+};
 use crate::navigation::{
     self, LoadProgress, LoadTracker, Navigation, NavigationOutcome, WaitUntil,
 };
 use crate::transport::{CdpEvent, CdpTransport};
 
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Two pointer positions are never sent closer together than this, also when catching up.
+const SHORTEST_POINTER_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The pace of a single key pressed on its own.
+const DEFAULT_TYPING_PACE: Duration = Duration::from_millis(55);
 
 /// Most page events kept while `Page.navigate` is still waiting for the server. They are
 /// only needed for a handful of events around the commit; the cap bounds memory when a
@@ -214,6 +224,8 @@ impl StealthCdpClient {
             session_id,
             target_id: target_id.to_string(),
             browser_context_id,
+            pointer: Arc::default(),
+            pointer_grid: 1.0,
         })
     }
 }
@@ -250,6 +262,10 @@ pub struct TargetSession {
     session_id: String,
     target_id: String,
     browser_context_id: Option<String>,
+    /// Where the pointer was last moved to; `None` until its first move.
+    pointer: Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+    /// Display pixels per CSS pixel that pointer positions fall on.
+    pointer_grid: f64,
 }
 
 /// Cancels a navigation whose `Page.navigate` request is still unanswered if the caller
@@ -296,6 +312,17 @@ impl TargetSession {
 
     pub fn browser_context_id(&self) -> Option<&str> {
         self.browser_context_id.as_deref()
+    }
+
+    /// Says how fine the positions of the pointer are: `pixels_per_css_pixel` display
+    /// pixels to a CSS pixel. A pointer is always on a pixel of the display, so at a
+    /// scale of 1.25 its positions are 0.8 CSS pixels apart. Without this, whole CSS
+    /// pixels are used.
+    pub fn with_pointer_grid(mut self, pixels_per_css_pixel: f64) -> Self {
+        if pixels_per_css_pixel.is_finite() && pixels_per_css_pixel > 0.0 {
+            self.pointer_grid = pixels_per_css_pixel;
+        }
+        self
     }
 
     pub async fn send(&self, method: &str, params: Option<Value>) -> Result<Value, CdpError> {
@@ -635,39 +662,71 @@ impl TargetSession {
             .map_err(|e| CdpError::UnexpectedResponse(format!("invalid base64 png: {e}")))
     }
 
-    /// Dispatches a smooth quadratic-Bezier mouse path paced at ~125 Hz (8 ms per tick).
+    /// Moves the pointer to `to` the way a hand does: along a slightly bent path, slowly
+    /// at first, fastest half-way and slowing into the target, one position per frame and
+    /// each on a pixel of the display.
+    ///
+    /// It starts where the pointer is, or at `from` if one is given. With `steps` the way
+    /// has about that many positions; without, it takes as long as a hand needs for the
+    /// distance (some 250 ms for a short hop, 600 ms across the page).
     pub async fn human_move_mouse(
         &self,
-        from: (f64, f64),
+        from: Option<(f64, f64)>,
         to: (f64, f64),
-        steps: usize,
+        steps: Option<usize>,
     ) -> Result<(), CdpError> {
-        let steps = steps.max(4);
-        let ctrl_x = (from.0 + to.0) * 0.5 + (to.1 - from.1) * 0.12;
-        let ctrl_y = (from.1 + to.1) * 0.5 - (to.0 - from.0) * 0.12;
+        let mut rng = Rng::new();
+        let from = match from {
+            Some(from) => from,
+            None => self.pointer_position(to, &mut rng),
+        };
+        let path = pointer_path(from, to, steps, self.pointer_grid, &mut rng);
+        self.follow(&path).await
+    }
 
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let inv = 1.0 - t;
-            let x = inv * inv * from.0 + 2.0 * inv * t * ctrl_x + t * t * to.0;
-            let y = inv * inv * from.1 + 2.0 * inv * t * ctrl_y + t * t * to.1;
+    /// Where the pointer is. Before its first move it is taken to rest somewhere short of
+    /// `target`: a real one is always somewhere when a page opens.
+    fn pointer_position(&self, target: (f64, f64), rng: &mut Rng) -> (f64, f64) {
+        let known = *self.pointer.lock().unwrap_or_else(|p| p.into_inner());
+        known.unwrap_or_else(|| resting_place(target, self.pointer_grid, rng))
+    }
 
+    async fn follow(&self, path: &[PointerStep]) -> Result<(), CdpError> {
+        // Each position is due at a set time after the one before, however long the
+        // browser took over that one: waiting from answer to answer would stretch the way.
+        let mut due = Instant::now();
+        let mut last_sent: Option<Instant> = None;
+        let mut steps = path.iter().peekable();
+        while let Some(step) = steps.next() {
+            due += step.wait;
+            // Held up (a busy machine, a slow page): the positions whose time has passed
+            // are left out, the way a pointer is simply further along after a frozen
+            // moment. Sending them all at once would show a burst no hand produces.
+            if let Some(next) = steps.peek()
+                && due + next.wait <= Instant::now()
+            {
+                continue;
+            }
+            let earliest = last_sent.map_or(due, |sent| sent + SHORTEST_POINTER_INTERVAL);
+            tokio::time::sleep_until(due.max(earliest)).await;
             let _ = self
                 .send(
                     "Input.dispatchMouseEvent",
                     Some(json!({
                         "type": "mouseMoved",
-                        "x": x,
-                        "y": y
+                        "x": step.x,
+                        "y": step.y
                     })),
                 )
                 .await?;
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            last_sent = Some(Instant::now());
+            *self.pointer.lock().unwrap_or_else(|p| p.into_inner()) = Some((step.x, step.y));
         }
         Ok(())
     }
 
-    /// Performs a realistic mouse click (move -> mousePressed -> short hold -> mouseReleased).
+    /// Clicks at `(x, y)`: the pointer travels there from wherever it is, rests a moment,
+    /// and the button goes down and up again after as long as a finger takes.
     pub async fn human_click(
         &self,
         x: f64,
@@ -677,17 +736,14 @@ impl TargetSession {
     ) -> Result<(), CdpError> {
         let count = click_count.max(1);
         let btn = button.as_cdp_str();
+        let mut rng = Rng::new();
 
-        let _ = self
-            .send(
-                "Input.dispatchMouseEvent",
-                Some(json!({
-                    "type": "mouseMoved",
-                    "x": x,
-                    "y": y
-                })),
-            )
-            .await?;
+        let from = self.pointer_position((x, y), &mut rng);
+        let path = pointer_path(from, (x, y), None, self.pointer_grid, &mut rng);
+        self.follow(&path).await?;
+        // The button is pressed where the pointer is: on a pixel.
+        let (x, y) = (snap(x, self.pointer_grid), snap(y, self.pointer_grid));
+        tokio::time::sleep(settle_time(&mut rng)).await;
 
         for n in 1..=count {
             let _ = self
@@ -702,7 +758,7 @@ impl TargetSession {
                     })),
                 )
                 .await?;
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            tokio::time::sleep(click_hold(&mut rng)).await;
             let _ = self
                 .send(
                     "Input.dispatchMouseEvent",
@@ -716,7 +772,7 @@ impl TargetSession {
                 )
                 .await?;
             if n < count {
-                tokio::time::sleep(Duration::from_millis(55)).await;
+                tokio::time::sleep(double_click_gap(&mut rng)).await;
             }
         }
         Ok(())
@@ -757,7 +813,10 @@ impl TargetSession {
             && let Some(key) = us_layout_key(ch)
         {
             let mut shift_held = false;
-            let typed = self.type_layout_key(ch, key, &mut shift_held).await;
+            let mut rhythm = (Typing::at(DEFAULT_TYPING_PACE), Rng::new());
+            let typed = self
+                .type_layout_key(ch, key, &mut shift_held, &mut rhythm)
+                .await;
             return self.release_shift(&mut shift_held).await.and(typed);
         }
         Err(CdpError::UnsupportedKey(key_name.to_string()))
@@ -775,7 +834,7 @@ impl TargetSession {
             down["unmodifiedText"] = Value::String(t.to_string());
         }
         let _ = self.send("Input.dispatchKeyEvent", Some(down)).await?;
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(key_hold(&mut Rng::new())).await;
         let _ = self
             .send(
                 "Input.dispatchKeyEvent",
@@ -796,10 +855,16 @@ impl TargetSession {
     /// and key code, holding Shift for capitals and shifted symbols. Characters that have
     /// no key there (accented letters, CJK, emoji) are inserted as text without key events,
     /// as an input method or the emoji picker would.
+    ///
+    /// `delay_ms` is the pace: the average pause between two keys. The actual pauses
+    /// vary around it and are longer after a word, and no two keys are held equally long.
     pub async fn human_type(&self, text: &str, delay_ms: u64) -> Result<(), CdpError> {
-        let delay = Duration::from_millis(delay_ms.max(10));
+        let mut rhythm = (
+            Typing::at(Duration::from_millis(delay_ms.max(10))),
+            Rng::new(),
+        );
         let mut shift_held = false;
-        let typed = self.type_text(text, delay, &mut shift_held).await;
+        let typed = self.type_text(text, &mut rhythm, &mut shift_held).await;
         // Also on failure, so a broken run does not leave Shift stuck down in the page.
         self.release_shift(&mut shift_held).await.and(typed)
     }
@@ -807,7 +872,7 @@ impl TargetSession {
     async fn type_text(
         &self,
         text: &str,
-        delay: Duration,
+        rhythm: &mut (Typing, Rng),
         shift_held: &mut bool,
     ) -> Result<(), CdpError> {
         for ch in text.chars() {
@@ -820,7 +885,7 @@ impl TargetSession {
                         .await?;
                 }
                 _ => match us_layout_key(ch) {
-                    Some(key) => self.type_layout_key(ch, key, shift_held).await?,
+                    Some(key) => self.type_layout_key(ch, key, shift_held, rhythm).await?,
                     None => {
                         self.release_shift(shift_held).await?;
                         let _ = self
@@ -829,7 +894,8 @@ impl TargetSession {
                     }
                 },
             }
-            tokio::time::sleep(delay).await;
+            let pause = rhythm.0.pause_after(ch, &mut rhythm.1);
+            tokio::time::sleep(pause).await;
         }
         Ok(())
     }
@@ -841,11 +907,13 @@ impl TargetSession {
         ch: char,
         key: LayoutKey,
         shift_held: &mut bool,
+        rhythm: &mut (Typing, Rng),
     ) -> Result<(), CdpError> {
+        let (typing, rng) = rhythm;
         if key.shift && !*shift_held {
             self.shift_event("rawKeyDown", SHIFT_MODIFIER).await?;
             *shift_held = true;
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(typing.shift_lead(rng)).await;
         } else if !key.shift {
             self.release_shift(shift_held).await?;
         }
@@ -866,7 +934,7 @@ impl TargetSession {
                 })),
             )
             .await?;
-        tokio::time::sleep(Duration::from_millis(18)).await;
+        tokio::time::sleep(typing.hold(rng)).await;
         let _ = self
             .send(
                 "Input.dispatchKeyEvent",

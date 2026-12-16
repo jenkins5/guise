@@ -865,12 +865,16 @@ async fn session_dialogs(
 #[serde(tag = "action", rename_all = "snake_case")]
 enum MouseAction {
     Move {
-        from_x: f64,
-        from_y: f64,
+        /// Where to start; the pointer's own position when left out.
+        #[serde(default)]
+        from_x: Option<f64>,
+        #[serde(default)]
+        from_y: Option<f64>,
         to_x: f64,
         to_y: f64,
-        #[serde(default = "default_mouse_steps")]
-        steps: usize,
+        /// About how many positions to pass; as many as the distance takes when left out.
+        #[serde(default)]
+        steps: Option<usize>,
     },
     Click {
         x: f64,
@@ -889,10 +893,6 @@ enum MouseAction {
     },
 }
 
-fn default_mouse_steps() -> usize {
-    18
-}
-
 fn default_click_count() -> u32 {
     1
 }
@@ -902,6 +902,15 @@ async fn mouse_session(
     Path(id): Path<Uuid>,
     Json(body): Json<MouseAction>,
 ) -> Result<StatusCode, ApiError> {
+    if let MouseAction::Move { from_x, from_y, .. } = &body
+        && from_x.is_some() != from_y.is_some()
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "from_x and from_y go together: give both, or neither to start where the pointer is"
+                .to_string(),
+        ));
+    }
     let guard = lock_session(&state, id).await?;
     let target = guard.handle().target();
     let operation = async {
@@ -914,7 +923,7 @@ async fn mouse_session(
                 steps,
             } => {
                 target
-                    .human_move_mouse((from_x, from_y), (to_x, to_y), steps)
+                    .human_move_mouse(from_x.zip(from_y), (to_x, to_y), steps)
                     .await
             }
             MouseAction::Click {

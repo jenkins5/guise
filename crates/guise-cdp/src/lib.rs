@@ -8,6 +8,7 @@
 
 pub mod dialogs;
 pub mod error;
+mod humanize;
 pub mod navigation;
 pub mod session;
 pub mod transport;

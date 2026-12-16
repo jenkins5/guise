@@ -503,7 +503,16 @@ impl BrowserPool {
             // Settled before the page loads anything: a dialog is answered the way the
             // session asked, in the page and in the popups it opens.
             let dialogs = cdp.answer_dialogs_in(&ctx_id, dialog_policy);
-            let target = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
+            // A pointer is on a pixel of the display. Windows and Linux position it by
+            // physical pixels, macOS by points, which are whole CSS pixels.
+            let pointer_grid = match profile.platform {
+                Platform::MacOs => 1.0,
+                Platform::Windows | Platform::Linux => profile.screen.device_scale_factor,
+            };
+            let target = cdp
+                .attach_flat(&target_id, Some(ctx_id.clone()))
+                .await?
+                .with_pointer_grid(pointer_grid);
             target.enable_page().await?;
             target
                 .apply_context_override(&to_context_override(&profile), scope)
