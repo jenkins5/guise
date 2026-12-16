@@ -752,6 +752,143 @@ fn sessions_of_one_browser_answer_dialogs_each_their_own_way() {
     assert!(server.dialogs(&third).is_empty());
 }
 
+/// What a page finds out about where and in what language its visitor lives.
+fn place_seen_by_the_page(server: &Server, id: &str) -> Value {
+    server.eval(
+        id,
+        "(() => { const intl = Intl.DateTimeFormat().resolvedOptions(); \
+         return { zone: intl.timeZone, locale: intl.locale, language: navigator.language, \
+         languages: navigator.languages.join(), \
+         january: new Date(2026, 0, 15, 12).getTimezoneOffset() }; })()",
+    )
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_profile_follows_where_its_traffic_leaves() {
+    let origin = Origin::start();
+    let proxy = FakeProxy::start();
+    let server = Server::with_browser(&["--exit-lookup-url", &origin.url("/where")]);
+
+    // Without a proxy the lookup service is asked directly, and sees Tokyo.
+    let (direct, created) = server.open(windows(1));
+    assert_eq!(
+        created["exit"],
+        json!({ "ip": "198.51.100.7", "country": "JP", "timezone": "Asia/Tokyo" })
+    );
+    let claimed = &created["profile"]["locale_tz"];
+    assert_eq!(claimed["timezone"], "Asia/Tokyo");
+    assert_eq!(claimed["locale"], "ja-JP");
+    assert_eq!(
+        claimed["accept_language"],
+        "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
+    );
+    assert_eq!(server.navigate(&direct, &origin.url("/page")).status, 200);
+    assert_eq!(
+        place_seen_by_the_page(&server, &direct),
+        json!({
+            "zone": "Asia/Tokyo", "locale": "ja-JP", "language": "ja-JP",
+            "languages": "ja-JP,ja,en-US,en", "january": -540
+        })
+    );
+    let headers = origin.headers_of("/page").expect("the page was asked for");
+    assert_eq!(
+        headers.get("accept-language").map(String::as_str),
+        Some("ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7")
+    );
+
+    // Through a proxy it is asked through that proxy, and sees Berlin.
+    let mut proxied = windows(2);
+    proxied["proxy"] = json!(format!("http://{}", proxy.addr));
+    let (through, created) = server.open(proxied);
+    assert_eq!(created["exit"]["country"], "DE");
+    assert_eq!(created["exit"]["ip"], "203.0.113.9");
+    assert!(proxy.request_for("/where").is_some());
+    assert_eq!(
+        server.navigate(&through, "http://example.test/").status,
+        200
+    );
+    assert_eq!(
+        place_seen_by_the_page(&server, &through),
+        json!({
+            "zone": "Europe/Berlin", "locale": "de-DE", "language": "de-DE",
+            "languages": "de-DE,de,en-US,en", "january": -60
+        })
+    );
+
+    // What a request says itself stands. Only what it leaves open is looked up.
+    let mut half = windows(3);
+    half["generate_options"]["timezone"] = json!("America/Chicago");
+    let (id, created) = server.open(half);
+    assert_eq!(server.close(&id).status, 204);
+    assert_eq!(created["exit"]["country"], "JP");
+    assert_eq!(
+        created["profile"]["locale_tz"]["timezone"],
+        "America/Chicago"
+    );
+    assert_eq!(created["profile"]["locale_tz"]["locale"], "ja-JP");
+
+    let mut whole = windows(4);
+    whole["generate_options"]["timezone"] = json!("America/Chicago");
+    whole["generate_options"]["locale"] = json!("es-MX");
+    let (id, created) = server.open(whole);
+    assert_eq!(server.close(&id).status, 204);
+    assert_eq!(created["exit"], Value::Null);
+    assert_eq!(created["profile"]["locale_tz"]["locale"], "es-MX");
+
+    // A profile that is handed in whole is nobody's to change.
+    let ready = server
+        .request(
+            "POST",
+            "/v1/profiles/generate",
+            Some(&json!({ "seed": 5, "platform": "windows" })),
+        )
+        .json();
+    let (_, created) = server.open(json!({ "profile": ready["profile"] }));
+    assert_eq!(created["exit"], Value::Null);
+    assert_eq!(
+        created["profile"]["locale_tz"]["timezone"],
+        "America/New_York"
+    );
+
+    // One route is asked about once, however many sessions take it.
+    assert_eq!(origin.count_of("/where"), 1);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn sessions_of_one_browser_follow_each_their_own_exit() {
+    let origin = Origin::start();
+    let proxy = FakeProxy::start();
+    let server = Server::with_browser(&[
+        "--isolation",
+        "shared",
+        "--exit-lookup-url",
+        &origin.url("/where"),
+    ]);
+    let (direct, first) = server.open(windows(1));
+    let mut proxied = windows(2);
+    proxied["proxy"] = json!(format!("http://{}", proxy.addr));
+    let (through, second) = server.open(proxied);
+    assert_eq!(first["browser_id"], second["browser_id"]);
+
+    assert_eq!(server.navigate(&direct, &origin.url("/page")).status, 200);
+    assert_eq!(
+        server.navigate(&through, "http://example.test/").status,
+        200
+    );
+    let here = place_seen_by_the_page(&server, &direct);
+    let there = place_seen_by_the_page(&server, &through);
+    assert_eq!(
+        (&here["zone"], &here["locale"], &here["january"]),
+        (&json!("Asia/Tokyo"), &json!("ja-JP"), &json!(-540))
+    );
+    assert_eq!(
+        (&there["zone"], &there["locale"], &there["january"]),
+        (&json!("Europe/Berlin"), &json!("de-DE"), &json!(-60))
+    );
+}
+
 /// The cookie called `name`, which must be there.
 fn cookie<'a>(cookies: &'a [Value], name: &str) -> &'a Value {
     cookies

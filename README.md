@@ -45,7 +45,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `chromium_version`, `max_display_pixels`, ...). |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), how many requests were refused (`blocked_requests`), and proxy metrics. Never waits for a busy session. |
-| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). |
+| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). With `--exit-lookup-url` the generated profile takes its time zone and language from where the session's traffic leaves (see [Time zone and language of the proxy exit](#time-zone-and-language-of-the-proxy-exit)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
@@ -266,6 +266,30 @@ A page load that hits one of these fails: `navigate` answers `502` with Chromium
 ```
 
 The same reason is the `details` of the `Proxy-Status` header on the answer the browser received, and it is kept per session: `proxy_metrics` in `GET /v1/sessions` counts `total_requests`, `blocked_requests`, `failed_requests`, `bytes_tx` and `bytes_rx`, and carries the most recent reason as `last_error`. A broken upstream proxy is also logged as a warning, once per distinct reason. Reasons never include the proxy password.
+
+## Time Zone and Language of the Proxy Exit
+
+A site sees the address a visitor's requests come from and knows roughly where that is. A generated profile is on New York time and speaks American English unless told otherwise, so a session behind a proxy in Berlin claims to be in two places at once. With a lookup service configured, guise asks where each session's traffic leaves and generates the profile for that place.
+
+```bash
+guise serve --exit-lookup-url https://ipwho.is/        # or GUISE_EXIT_LOOKUP_URL
+
+curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/json' \
+  -d '{"proxy": "socks5://user:pass@203.0.113.7:1080"}'
+# {"exit": {"ip": "203.0.113.9", "country": "DE", "timezone": "Europe/Berlin"},
+#  "profile": {"locale_tz": {"timezone": "Europe/Berlin", "locale": "de-DE",
+#                            "accept_language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"}, ...}, ...}
+```
+
+- **Off by default.** Without `--exit-lookup-url` nothing is asked of anyone, and profiles get `America/New_York` and `en-US` unless `generate_options` names a `timezone` and `locale`. The service is one you choose and whose terms you accept; it learns the address of every proxy exit you use.
+- **The question takes the session's own route.** It is sent before the browser is started, through the session's `proxy`, or directly when it has none. The answer is therefore about the address sites will see, not about the proxy server's own.
+- **What a service has to answer.** A `GET` gets a JSON object back that names a time zone (`timezone` or `time_zone`, as a name such as `Europe/Berlin` or as an object with the name under `id` or `name`) and a country (`country_code`, `countryCode`, `country_code2`, or a two-letter `country`). `ip`, `query` or `ip_address` is reported as the exit's address when present. `https://ipwho.is/`, `https://ipinfo.io/json` and `http://ip-api.com/json` answered that way when tried; a URL with an access key in its query works too, and the key is kept out of logs and errors.
+- **What follows the exit.** The time zone is the one the service names. The language is the one browsers in that country are usually set to (`de-DE` in Germany, `pt-BR` in Brazil, `ja-JP` in Japan; about a hundred countries are known), with `navigator.languages` and the `Accept-Language` header to match. Other countries get `en-US`: for some languages, Icelandic and Georgian among them, the browser has no data, and the rest have no one usual language.
+- **What a request says itself stands.** A `timezone` in `generate_options` is kept and only the language is looked up, and the other way round. A request that names its `accept_language` has chosen its languages, so its `locale` is left alone as well. With both settled, and for a `profile` handed in whole, nothing is looked up and `exit` is `null`.
+- **A lookup that fails fails the session** with `502` and the reason, before any browser is started: the proxy does not work (the same reasons as under [Proxies](#proxies)), the service did not answer within 20 seconds, answered with an error, or named no time zone or country. A session on guessed settings would be worse than none. Giving `timezone` and `locale` in the request does without the lookup.
+- **One route is asked about once in five minutes.** Sessions that use the same proxy URL within that time share the answer. A proxy that hands out a new exit for every connection may therefore have moved on, within those five minutes or within one session; a time zone can only be right for a proxy that stays in one place.
+- A lookup adds the time of one request through the proxy to creating a session, a few tenths of a second on a fast route.
+- Geolocation is not set from the exit: a page that asks for the visitor's position is refused, as before.
 
 ## Input and Locale Fidelity
 

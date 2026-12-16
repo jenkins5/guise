@@ -6,7 +6,7 @@ mod common;
 use std::process::Command;
 use std::time::Duration;
 
-use common::{GUISE, Server, http};
+use common::{GUISE, Origin, Server, dead_end, http};
 use serde_json::{Value, json};
 
 fn guise(args: &[&str]) -> (Option<i32>, String, String) {
@@ -350,6 +350,74 @@ fn bad_session_requests_are_answered_without_starting_a_browser() {
     let health = server.request("GET", "/health", None).json();
     assert_eq!(health["pool"]["active_browsers"], 0);
     assert_eq!(health["pool"]["total_sessions_created"], 0);
+}
+
+#[test]
+fn a_session_is_not_started_when_its_exit_cannot_be_found_out() {
+    let origin = Origin::start();
+    let create = |server: &Server, body: Value| {
+        let refused = server.request("POST", "/v1/sessions", Some(&body));
+        assert_eq!(refused.status, 502, "{}", refused.text());
+        let health = server.request("GET", "/health", None).json();
+        assert_eq!(health["pool"]["active_browsers"], 0);
+        refused.error()
+    };
+
+    // A service that hangs up, and one behind a proxy that does. The key in the
+    // service's URL is nobody's business.
+    let silent = format!("http://{}/where?key=hunter2", dead_end());
+    let server = Server::without_browser(&["--exit-lookup-url", &silent]);
+    let error = create(&server, json!({}));
+    assert!(error.contains("could not ask http://127.0.0.1"), "{error}");
+    assert!(error.contains("`timezone` and `locale`"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+    let broken = format!("http://{}", dead_end());
+    let error = create(&server, json!({ "proxy": broken }));
+    assert!(error.contains("upstream proxy"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+
+    // One that answers, but not with what was asked.
+    let unsure = Server::without_browser(&["--exit-lookup-url", &origin.url("/where-unsure")]);
+    let error = create(&unsure, json!({}));
+    assert!(error.contains("named no time zone"), "{error}");
+    let error = create(
+        &unsure,
+        json!({ "generate_options": { "timezone": "Asia/Tokyo" } }),
+    );
+    assert!(error.contains("named no country"), "{error}");
+    let page = Server::without_browser(&["--exit-lookup-url", &origin.url("/a-page")]);
+    let error = create(&page, json!({}));
+    assert!(error.contains("not JSON"), "{error}");
+
+    // With both given there is nothing to look up, and the request gets as far as the
+    // browser, which here is none.
+    let both = json!({ "generate_options": { "timezone": "Asia/Tokyo", "locale": "ja-JP" } });
+    let past = server.request("POST", "/v1/sessions", Some(&both));
+    assert_ne!(past.status, 502, "{}", past.text());
+}
+
+#[test]
+fn serve_refuses_a_lookup_service_it_cannot_ask() {
+    for (url, why) in [
+        ("geo.example/json", "not a URL"),
+        ("ftp://geo.example/json", "neither http:// nor https://"),
+    ] {
+        let (code, _, stderr) = guise(&[
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--browser-path",
+            GUISE,
+            "--exit-lookup-url",
+            url,
+        ]);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(
+            stderr.contains("--exit-lookup-url cannot be used"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(why), "{stderr}");
+    }
 }
 
 #[test]

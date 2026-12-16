@@ -8,11 +8,12 @@ use guise_cdp::{
     CdpError, DialogLog, DialogPolicy, OverrideScope, PageReport, PageRules, ResourceType,
     StealthCdpClient, TargetSession,
 };
+use guise_profile::locale::{is_plausible_timezone, locale_for_country};
 use guise_profile::{
     CoherenceSeverity, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     to_context_override, validate_coherence,
 };
-use guise_proxy::{LocalProxyBridge, ProxyPolicy, UpstreamProxy};
+use guise_proxy::{ExitLocation, ExitLocator, LocalProxyBridge, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -61,6 +62,9 @@ pub struct PoolConfig {
     pub default_proxy_policy: ProxyPolicy,
     /// The kinds of requests refused in sessions that do not say themselves.
     pub default_blocked_resources: Vec<ResourceType>,
+    /// Where to ask for the place a session's traffic leaves, so that generated profiles
+    /// get its time zone and language. `None` asks nobody: profiles get the defaults.
+    pub exit_locator: Option<Arc<ExitLocator>>,
 }
 
 impl Default for PoolConfig {
@@ -78,6 +82,7 @@ impl Default for PoolConfig {
             no_sandbox: false,
             default_proxy_policy: ProxyPolicy::default(),
             default_blocked_resources: Vec::new(),
+            exit_locator: None,
         }
     }
 }
@@ -112,6 +117,7 @@ pub struct SessionRequest {
 /// A session request once its profile is settled: what is left to set up.
 struct SessionSetup {
     profile: FingerprintProfile,
+    exit: Option<ExitLocation>,
     upstream_proxy: Option<UpstreamProxy>,
     proxy_policy: Option<ProxyPolicy>,
     profile_dir: Option<PathBuf>,
@@ -318,6 +324,7 @@ impl BrowserPool {
         } = req;
 
         let claimed_explicitly = profile.is_some();
+        let mut exit = None;
         let profile = match profile {
             Some(profile) => profile,
             None => {
@@ -326,6 +333,9 @@ impl BrowserPool {
                     .validate()
                     .map_err(PoolError::InvalidGenerateOptions)?;
                 self.complete_generate_options(&mut options).await;
+                exit = self
+                    .follow_exit(&mut options, upstream_proxy.as_ref())
+                    .await?;
                 ProfileGenerator::generate(options)
             }
         };
@@ -380,6 +390,7 @@ impl BrowserPool {
             }
             let session = SessionSetup {
                 profile,
+                exit,
                 upstream_proxy,
                 proxy_policy,
                 profile_dir,
@@ -428,6 +439,62 @@ impl BrowserPool {
         }
     }
 
+    /// Gives a profile that is about to be generated the time zone and language of the
+    /// place its session's traffic leaves, where the request did not name its own.
+    ///
+    /// Asks the pool's lookup service along the session's route, and returns what it
+    /// said. Nothing is asked when no service is configured or nothing is left open. A
+    /// request that names its languages (`accept_language`) has chosen them: its locale
+    /// is left alone too.
+    async fn follow_exit(
+        &self,
+        options: &mut GenerateOptions,
+        upstream: Option<&UpstreamProxy>,
+    ) -> Result<Option<ExitLocation>, PoolError> {
+        let Some(locator) = &self.inner.config.exit_locator else {
+            return Ok(None);
+        };
+        let wants_timezone = options.timezone.is_none();
+        let wants_locale = options.locale.is_none() && options.accept_language.is_none();
+        if !wants_timezone && !wants_locale {
+            return Ok(None);
+        }
+        let exit = locator
+            .locate(upstream.unwrap_or(&UpstreamProxy::Direct))
+            .await?;
+        let unknown = |missing, option| PoolError::ExitUnknown {
+            service: locator.service().to_string(),
+            missing,
+            option,
+        };
+        if wants_timezone {
+            // A name the browser cannot be given is as good as none.
+            let timezone = exit
+                .timezone
+                .as_deref()
+                .filter(|timezone| is_plausible_timezone(timezone))
+                .ok_or_else(|| unknown("time zone", "timezone"))?;
+            options.timezone = Some(timezone.to_string());
+        }
+        if wants_locale {
+            let country = exit
+                .country
+                .as_deref()
+                .ok_or_else(|| unknown("country", "locale"))?;
+            // Where no one language is the usual one, English is the common fallback.
+            let locale = locale_for_country(country).unwrap_or("en-US");
+            options.locale = Some(locale.to_string());
+        }
+        info!(
+            ip = exit.ip.as_deref().unwrap_or("unknown"),
+            country = exit.country.as_deref().unwrap_or("unknown"),
+            timezone = options.timezone.as_deref().unwrap_or_default(),
+            locale = options.locale.as_deref().unwrap_or_default(),
+            "profile follows where the session's traffic leaves"
+        );
+        Ok(Some(exit))
+    }
+
     async fn wait_for_permit(&self, deadline: Instant) -> Result<OwnedSemaphorePermit, PoolError> {
         let _waiting = WaitingGuard::new(&self.inner.waiting_requests);
         let acquire = Arc::clone(&self.inner.concurrency_sem).acquire_owned();
@@ -455,6 +522,7 @@ impl BrowserPool {
     ) -> Result<SessionHandle, PoolError> {
         let SessionSetup {
             profile,
+            exit,
             upstream_proxy,
             proxy_policy,
             profile_dir,
@@ -580,6 +648,7 @@ impl BrowserPool {
             persistent,
             owns_context: !dedicated,
             profile,
+            exit,
             cdp,
             target,
             pages,
@@ -907,6 +976,8 @@ pub struct SessionHandle {
     /// close. A dedicated session uses its browser's default context instead.
     owns_context: bool,
     profile: FingerprintProfile,
+    /// Where the session's traffic leaves, if that was looked up for its profile.
+    exit: Option<ExitLocation>,
     cdp: StealthCdpClient,
     target: TargetSession,
     pages: PageReport,
@@ -964,6 +1035,13 @@ impl SessionHandle {
     /// requests were refused. It stays readable while an operation runs on the session.
     pub fn page_report(&self) -> PageReport {
         self.pages.clone()
+    }
+
+    /// Where the session's traffic leaves, as the lookup service said when the profile was
+    /// generated. `None` when nothing was looked up: no service is configured, the
+    /// profile was given, or it named its own time zone and language.
+    pub fn exit(&self) -> Option<&ExitLocation> {
+        self.exit.as_ref()
     }
 
     /// The kinds of resources the session's pages do not load.

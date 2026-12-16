@@ -3,6 +3,7 @@ mod server;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -15,7 +16,7 @@ use guise_profile::{
     GenerateOptions, LaunchArgOptions, Platform, ProfileGenerator, to_chromium_args,
     validate_coherence,
 };
-use guise_proxy::ProxyPolicy;
+use guise_proxy::{ExitLocator, ProxyPolicy};
 use tracing_subscriber::EnvFilter;
 
 use crate::access::{AccessOptions, AccessPolicy};
@@ -151,6 +152,13 @@ enum Commands {
         /// A session's own `blocked_resource_types` replaces this list.
         #[arg(long, value_delimiter = ',', value_name = "TYPES")]
         block_resource_types: Vec<ResourceType>,
+        /// A service to ask where each session's traffic leaves (through its proxy, or
+        /// directly without one), so that generated profiles get the time zone and
+        /// language of that place instead of New York's. It is sent a GET and has to
+        /// answer with JSON that names a `timezone` and a `country_code`. Without this
+        /// option nothing is asked of anyone.
+        #[arg(long, env = "GUISE_EXIT_LOOKUP_URL", value_name = "URL")]
+        exit_lookup_url: Option<String>,
     },
 }
 
@@ -267,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_sandbox,
             block_domains,
             block_resource_types,
+            exit_lookup_url,
         } => {
             // Checked before any browser is started: an unsafe setup should not run at all.
             let access = match AccessPolicy::new(
@@ -296,6 +305,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
+            let exit_locator = match exit_lookup_url.as_deref().map(ExitLocator::new) {
+                Some(Ok(locator)) => {
+                    tracing::info!(
+                        service = locator.service(),
+                        "generated profiles take their time zone and language from where each session's traffic leaves"
+                    );
+                    Some(Arc::new(locator))
+                }
+                Some(Err(reason)) => {
+                    eprintln!("error: --exit-lookup-url cannot be used: {reason}");
+                    std::process::exit(2);
+                }
+                None => None,
+            };
+
             let pool = BrowserPool::new(PoolConfig {
                 executable_path: browser_path,
                 allow_stock_chromium,
@@ -312,6 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 },
                 default_blocked_resources: block_resource_types,
+                exit_locator,
             });
             server::run_server(
                 bind,

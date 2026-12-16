@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use guise_cdp::CdpError;
 use guise_profile::CoherenceIssue;
-use guise_proxy::ProxyError;
+use guise_proxy::{ExitError, ProxyError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,6 +30,20 @@ pub enum PoolError {
     Proxy(#[from] ProxyError),
     #[error("CDP error: {0}")]
     Cdp(#[from] CdpError),
+    /// The session was to take its time zone and language from where its traffic leaves,
+    /// and that could not be found out.
+    #[error(
+        "{0}. Nothing was started; give `timezone` and `locale` in `generate_options` to do without the lookup"
+    )]
+    ExitLookup(#[from] ExitError),
+    #[error(
+        "{service} named no {missing} for where the session's traffic leaves. Nothing was started; give `{option}` in `generate_options` to do without it"
+    )]
+    ExitUnknown {
+        service: String,
+        missing: &'static str,
+        option: &'static str,
+    },
     #[error("pool is shutting down or closed")]
     PoolClosed,
     #[error("failed to acquire browser capacity: {0}")]

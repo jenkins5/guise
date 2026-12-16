@@ -23,7 +23,7 @@ use guise_profile::{
     CoherenceIssue, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     validate_coherence,
 };
-use guise_proxy::{ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
+use guise_proxy::{ExitLocation, ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tracing::{error, info, warn};
@@ -568,6 +568,9 @@ struct CreateSessionResponse {
     /// The kinds of resources the session does not load, whether the request named
     /// them or the server's default applied.
     blocked_resource_types: Vec<ResourceType>,
+    /// Where the session's traffic leaves, when that was looked up to give the profile
+    /// its time zone and language (`--exit-lookup-url`); `null` otherwise.
+    exit: Option<ExitLocation>,
     profile: FingerprintProfile,
 }
 
@@ -646,6 +649,10 @@ async fn create_session(
                     StatusCode::SERVICE_UNAVAILABLE
                 }
                 guise_pool::PoolError::ProfileDirInUse(_) => StatusCode::CONFLICT,
+                // Neither the request nor this server is at fault: the proxy or the
+                // lookup service did not do its part.
+                guise_pool::PoolError::ExitLookup(_)
+                | guise_pool::PoolError::ExitUnknown { .. } => StatusCode::BAD_GATEWAY,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, Json(ErrorBody::new(e.to_string())))
@@ -660,6 +667,7 @@ async fn create_session(
         persistent: handle.is_persistent(),
         worker_seed: handle.worker_seed(),
         blocked_resource_types: handle.blocked_resources().to_vec(),
+        exit: handle.exit().cloned(),
         profile: handle.profile().clone(),
     };
 

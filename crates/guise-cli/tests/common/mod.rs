@@ -507,6 +507,8 @@ pic.addEventListener('load', tell); pic.addEventListener('error', tell);
 /// - `/gallery...` is a page with a picture, a stylesheet, a script and a fetched file
 ///   (its own path plus `.png`, `.css`, `.js` and `.json`), a worker that fetches one
 ///   more (`-worker.js` and `-worker.json`) and a frame from another site,
+/// - `/where` answers as a lookup service that sees its visitor in Tokyo, and
+///   `/where-unsure` as one that knows the address and nothing else,
 /// - `/login` sets the cookies `sid` (not readable by scripts) and `visit` (gone when
 ///   the browser closes), and `/whoami` answers with the cookies it was sent,
 /// - every other path answers a small page titled after the path.
@@ -547,6 +549,14 @@ impl Origin {
             };
             if let Some((content_type, body)) = other {
                 return respond(&mut stream, "200 OK", &content_type, &body);
+            }
+            if path == "/where" {
+                let tokyo = br#"{"ip":"198.51.100.7","country_code":"JP","timezone":"Asia/Tokyo"}"#;
+                return respond(&mut stream, "200 OK", "application/json", tokyo);
+            }
+            if path == "/where-unsure" {
+                let unsure = br#"{"ip":"198.51.100.7","country":"Japan"}"#;
+                return respond(&mut stream, "200 OK", "application/json", unsure);
             }
             if path == "/login" {
                 let cookies = "Set-Cookie: sid=abc123; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600\r\n\
@@ -590,6 +600,14 @@ impl Origin {
         format!("http://localhost:{}{path}", self.addr.port())
     }
 
+    /// How many requests for `path` there have been.
+    pub fn count_of(&self, path: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|request| request.line.split(' ').nth(1) == Some(path))
+            .count()
+    }
+
     /// Headers of the most recent request for `path`.
     pub fn headers_of(&self, path: &str) -> Option<HashMap<String, String>> {
         let seen = self.seen.lock().unwrap();
@@ -610,7 +628,9 @@ pub fn dead_end() -> SocketAddr {
 }
 
 /// An HTTP proxy that answers every plain request itself with the text `via proxy` and
-/// remembers what it was sent. `CONNECT` is refused.
+/// remembers what it was sent. `CONNECT` is refused. A request for a path `/where` is
+/// answered as a lookup service would that sees its visitor in Berlin: what is reached
+/// through this proxy sees another address than what is reached directly.
 pub struct FakeProxy {
     pub addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -625,9 +645,14 @@ impl FakeProxy {
                 return;
             };
             let connect = request.line.starts_with("CONNECT ");
+            let lookup = request.line.contains("/where ");
             record.lock().unwrap().push(request);
             if connect {
                 respond(&mut stream, "502 Bad Gateway", "text/plain", b"");
+            } else if lookup {
+                let berlin =
+                    br#"{"ip":"203.0.113.9","country_code":"DE","timezone":"Europe/Berlin"}"#;
+                respond(&mut stream, "200 OK", "application/json", berlin);
             } else {
                 let page = b"<!doctype html><title>via proxy</title>via proxy";
                 respond(&mut stream, "200 OK", "text/html", page);
