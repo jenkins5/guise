@@ -211,6 +211,23 @@ impl CdpTransport {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        let posted = self.post_command(session_id, method, params).await?;
+        self.answer(posted, timeout).await
+    }
+
+    /// Sends a command and returns without waiting for its answer, which
+    /// [`answer`](Self::answer) is to be asked for afterwards. Commands are sent in the
+    /// order this is called.
+    ///
+    /// For what a target answers only later: one that is held back at its start may
+    /// answer nothing before it is let go, so whatever it is to be told first has to be
+    /// on its way before the command that lets it go.
+    pub(crate) async fn post_command(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Posted, CdpError> {
         if FORBIDDEN_METHODS.contains(&method) {
             return Err(CdpError::ForbiddenStealthMethod(method.to_string()));
         }
@@ -235,15 +252,36 @@ impl CdpTransport {
             return Err(CdpError::Closed);
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        Ok(Posted {
+            id,
+            method: method.to_string(),
+            answer: rx,
+        })
+    }
+
+    /// Waits for the answer to a command that was sent with
+    /// [`post_command`](Self::post_command), for at most `timeout` from now.
+    pub(crate) async fn answer(
+        &self,
+        posted: Posted,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        match tokio::time::timeout(timeout, posted.answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(CdpError::Timeout(method.to_string()))
+                self.pending.lock().await.remove(&posted.id);
+                Err(CdpError::Timeout(posted.method))
             }
         }
     }
+}
+
+/// A command that is on its way and has not been answered yet.
+pub(crate) struct Posted {
+    id: u64,
+    method: String,
+    answer: oneshot::Receiver<Result<Value, CdpError>>,
 }
 
 impl Drop for CdpTransport {

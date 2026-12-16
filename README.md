@@ -47,10 +47,15 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), how many requests were refused (`blocked_requests`), and proxy metrics. Never waits for a busy session. |
 | `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). With `--exit-lookup-url` the generated profile takes its time zone and language from where the session's traffic leaves (see [Time zone and language of the proxy exit](#time-zone-and-language-of-the-proxy-exit)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
-| `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`). |
+| `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`), in the page or, with `frame`, in one of its frames (see [Pages and frames](#pages-and-frames)). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `POST /v1/sessions/{id}/mouse` | `move` the pointer, `click`, or turn the `wheel` (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
+| `GET /v1/sessions/{id}/frames` | The page's frames, those from other sites included, and where each one is in the window. |
+| `GET /v1/sessions/{id}/pages` | The session's pages: the one it started with, the tabs opened since and the windows its pages opened (see [Pages and frames](#pages-and-frames)). |
+| `POST /v1/sessions/{id}/pages` | Open a blank tab. |
+| `DELETE /v1/sessions/{id}/pages/{page_id}` | Close a tab or window. |
+| `.../pages/{page_id}/navigate`, `eval`, `screenshot`, `mouse`, `keyboard`, `frames` | The six calls above, for a page other than the one the session started with. |
 | `GET /v1/sessions/{id}/dialogs` | The dialogs the session's pages opened and how each was answered (see [Dialogs](#dialogs)). |
 | `GET /v1/sessions/{id}/cookies` | Every cookie of the session, those scripts cannot read included (see [Cookies](#cookies)). |
 | `POST /v1/sessions/{id}/cookies` | Add cookies, such as the ones another session's `GET` returned. |
@@ -64,7 +69,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 **Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory (see [Memory](#memory)) and is less convincing:
 
 - Canvas, audio, font and WebGL fingerprints, the claimed platform and the core count come from the process, so all sessions on a worker share those of its first profile.
-- Per-page overrides do not reach popups or service workers.
+- Per-page overrides reach the tabs and windows of a session (see [Pages and frames](#pages-and-frames)), but not frames from other sites or service workers: those tell the time zone of the machine and not the session's screen.
 - The contexts are off-the-record ones, in which the browser exposes a single language to workers.
 - `screen.availHeight` equals `screen.height`, and the window has no browser chrome.
 
@@ -72,7 +77,7 @@ Limits that apply to both modes:
 
 - **Linux profiles need a Linux host.** `fingerprint-chromium` picks a WebGL identity from the seed for Windows and macOS profiles only; a Linux profile would show the host's real GPU, so it is rejected with `400` elsewhere.
 - **Headed mode shows the real display.** `--screen-info` works in headless mode only; with `--headed` pages see the screen of the machine.
-- **On a macOS host the browser's own UI language follows the system**, so workers and popups report the system locale through `Intl` even though the page itself is overridden.
+- **On a macOS host the browser's own UI language follows the system**, so workers and frames from other sites report the system locale through `Intl` even though the page itself is overridden.
 - **The claimed version follows the browser.** Generated profiles take their Chromium version from the binary being launched (`generate_options.chromium_version` overrides it); a profile claiming another major version only gets a warning in the log.
 - **All spoofing features are on by default**, also for profiles that claim the host's own OS. Turning canvas or audio noise off (`noise_policy`) makes every such session on one machine report the same canvas and audio fingerprint.
 
@@ -153,6 +158,52 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 After a `504` the session stays open and usable. If the server had **not answered yet**, the navigation is cancelled and the page stays on the document it was showing; Chromium holds back script evaluation and input for a page while such a navigation is pending, so leaving it running would stall the session. The same happens when the client drops the request at that stage. If the new document was **already showing** (the message says it was waiting for `DOMContentLoaded` or the load event), it is left to finish loading.
 
 The wait follows the main frame: a page that redirects from script before it has loaded is followed to the page it ends up on, while a redirect that fires after the load event (`<meta http-equiv="refresh">`, a timer) happens after the call has returned. A `load` event of the page that was showing before never ends the wait for the next one.
+
+## Pages and Frames
+
+A session starts with one page, and the calls directly under `/v1/sessions/{id}/` act on that one. It can have more: tabs it is asked to open, and windows its pages open themselves (`window.open`, a link with `target="_blank"`).
+
+```bash
+curl http://127.0.0.1:8787/v1/sessions/$ID/pages
+# {"pages": [{"page_id": "8B9F02...", "url": "https://example.com/", "title": "Example",
+#             "opener_id": null, "main": true},
+#            {"page_id": "5C1D77...", "url": "https://login.example.net/", "title": "Sign in",
+#             "opener_id": "8B9F02...", "main": false}]}
+
+TAB=$(curl -s -X POST http://127.0.0.1:8787/v1/sessions/$ID/pages | jq -r .page_id)
+curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/pages/$TAB/navigate \
+  -H 'content-type: application/json' -d '{"url": "https://example.org"}'
+curl -X DELETE http://127.0.0.1:8787/v1/sessions/$ID/pages/$TAB
+```
+
+- The page the session started with is listed first and marked `main`. A window a page opened names that page as its `opener_id`. A page that closes itself leaves the list.
+- Every page of a session is the same browser: tabs and windows get the session's user agent, screen, time zone, language and core count before they load anything, share its cookies and proxy, have their dialogs answered and their requests blocked the same way.
+- `navigate`, `eval`, `screenshot`, `mouse`, `keyboard` and `frames` under `/pages/{page_id}/` do what they do for the first page. The operations of a session run one at a time, whichever of its pages they are for.
+- One page is in front, as in a window with tabs: a tab that is opened and a window a page opens take the front, and closing it brings back the one behind. The others report `document.visibilityState` as `hidden`. They can still be navigated, read and captured, but **input goes to the front**: a `mouse` or `keyboard` call first brings its page forward, the way a person switches tabs, and the page sees that (`visibilitychange`, `focus`). On a page that is in front already this costs about 1 ms and shows nothing.
+- `DELETE` returns `204` once the page is gone, `404` for a page that is not this session's (or is closed already), and `400` for the first page, which lasts as long as its session.
+
+**Frames.** A frame from another site runs in a process of its own, and `eval` in the page cannot look into it. `frames` lists them all:
+
+```bash
+curl http://127.0.0.1:8787/v1/sessions/$ID/frames
+# {"frames": [{"frame_id": "8B9F02...", "parent_id": null, "url": "https://shop.example/pay", "name": "",
+#              "rect": {"x": 0, "y": 0, "width": 1521.6, "height": 730}},
+#             {"frame_id": "E41A90...", "parent_id": "8B9F02...", "url": "https://cards.example/form",
+#              "name": "card", "rect": {"x": 40, "y": 312, "width": 360, "height": 100}}]}
+
+curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/eval -H 'content-type: application/json' \
+  -d '{"frame": "E41A90...", "expression": "document.querySelector(\"#number\").getBoundingClientRect().toJSON()"}'
+```
+
+- The page's own document comes first (its `frame_id` is the `page_id`), and every frame after the one it is in (`parent_id`), however deep and whichever site it is from.
+- `eval` with `frame` runs in that frame's document. A frame that is not in the page (any more) gives `404`; frames are listed anew after a navigation.
+- `rect` is where the frame's content is in the window, in CSS pixels, with the frames around it and the scrolling of each taken into account; it is `null` for a frame that is not displayed. The mouse works on the page, so a place inside a frame is the frame's `x`, `y` plus the place in it: to click the field above, add its rectangle to `40, 312`. The frame has to be in view; scroll the page (`wheel`) and list the frames again if it is not.
+
+What does not hold up:
+
+- **The page that opens a window is not told it left the front.** It turns `hidden` and loses focus, as it would, but without the `blur` and `visibilitychange` events: the browser drops them while the new window is held back to be given its identity. It does get `visibilitychange` and `focus` when it comes forward again.
+- **A window opened for another site reads the browser's own locale while its first document loads** (`Intl`, `toLocaleString()`), where the locale is set per page: in shared mode, and on a macOS host in either mode. The window starts in the process of its opener, which takes its locale from the opener alone, and is told again only after it has moved. `navigator.language`, the `Accept-Language` header and the time zone are right from the start, and so is the locale of a window opened with `noopener`.
+- With stock Chromium (`--allow-stock-chromium`), which has its identity from guise instead of its command line, the first request of a `noopener` window names the machine's real platform in `Sec-CH-UA-Platform`, and in shared mode the pointer does not reach frames from other sites (the browser draws them at another scale than it looks for them).
 
 ## Dialogs
 

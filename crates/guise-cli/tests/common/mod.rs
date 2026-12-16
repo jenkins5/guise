@@ -274,6 +274,52 @@ impl Server {
         response.json()["value"].clone()
     }
 
+    /// The path of an operation on one of the session's pages; `None` is the page the
+    /// session started with.
+    pub fn on_page(session: &str, page: Option<&str>, operation: &str) -> String {
+        match page {
+            Some(page) => format!("/v1/sessions/{session}/pages/{page}/{operation}"),
+            None => format!("/v1/sessions/{session}/{operation}"),
+        }
+    }
+
+    /// Evaluates an expression in one of the session's pages, or in one of its frames.
+    pub fn eval_in(
+        &self,
+        session: &str,
+        page: Option<&str>,
+        frame: Option<&str>,
+        expression: &str,
+    ) -> Value {
+        let mut body = json!({ "expression": expression });
+        if let Some(frame) = frame {
+            body["frame"] = json!(frame);
+        }
+        let response = self.request("POST", &Self::on_page(session, page, "eval"), Some(&body));
+        assert_eq!(response.status, 200, "eval failed: {}", response.text());
+        response.json()["value"].clone()
+    }
+
+    /// The session's pages.
+    pub fn pages(&self, session: &str) -> Vec<Value> {
+        let response = self.request("GET", &format!("/v1/sessions/{session}/pages"), None);
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()["pages"]
+            .as_array()
+            .expect("a list of pages")
+            .clone()
+    }
+
+    /// The frames of one of the session's pages.
+    pub fn frames(&self, session: &str, page: Option<&str>) -> Vec<Value> {
+        let response = self.request("GET", &Self::on_page(session, page, "frames"), None);
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()["frames"]
+            .as_array()
+            .expect("a list of frames")
+            .clone()
+    }
+
     /// All cookies of the session.
     pub fn cookies(&self, session: &str) -> Vec<Value> {
         let response = self.request("GET", &format!("/v1/sessions/{session}/cookies"), None);
@@ -457,6 +503,40 @@ const FORM_PAGE: &str = r#"<!doctype html><title>/form</title><body style="margi
 <script>document.documentElement.dataset.clicks = 0;
 addEventListener('click', () => document.documentElement.dataset.clicks++);</script>"#;
 
+/// A page that notes who it is while it loads, before anyone can ask it.
+const NOTING_PAGE: &str = r#"<!doctype html><title>/noting</title><body><script>
+document.documentElement.dataset.noted = JSON.stringify([
+  Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.language, screen.width,
+  screen.height, innerWidth, navigator.userAgent, navigator.platform,
+  new Date(0).toLocaleString(), navigator.hardwareConcurrency, devicePixelRatio]);
+</script>"#;
+
+/// A page with frames in it: `/form` from its own site (named `near`), one that is not
+/// shown, and `/nest-inner` from another site, which in turn holds `/form` from the first
+/// site again (named `deep`). Everything is placed to the pixel, and the page is taller
+/// than any window.
+const NEST_PAGE: &str = r#"<!doctype html><title>/nest</title><body style="margin:0">
+<div style="height:60px">top</div>
+<iframe name="near" src="/form" style="display:block;margin-left:40px;border:0;width:360px;height:100px"></iframe>
+<iframe name="unseen" src="/hello" style="display:none"></iframe>
+<script>
+const far = document.createElement('iframe');
+far.style = 'display:block;margin-left:30px;border:4px solid gray;width:420px;height:160px';
+far.src = 'http://localhost:' + location.port + '/nest-inner';
+document.body.appendChild(far);
+</script>
+<div style="height:2000px"></div>"#;
+
+const NEST_INNER_PAGE: &str = r#"<!doctype html><title>/nest-inner</title><body style="margin:0">
+<p style="margin:0;height:25px">inner</p>
+<script>
+const back = document.createElement('iframe');
+back.name = 'deep';
+back.style = 'display:block;margin-left:15px;border:0;width:380px;height:100px';
+back.src = 'http://127.0.0.1:' + location.port + '/form';
+document.body.appendChild(back);
+</script>"#;
+
 /// A red pixel.
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -507,6 +587,8 @@ pic.addEventListener('load', tell); pic.addEventListener('error', tell);
 /// - `/gallery...` is a page with a picture, a stylesheet, a script and a fetched file
 ///   (its own path plus `.png`, `.css`, `.js` and `.json`), a worker that fetches one
 ///   more (`-worker.js` and `-worker.json`) and a frame from another site,
+/// - `/noting` notes who the browser is while it loads,
+/// - `/nest` is a page with frames in it, one inside another and from two sites,
 /// - `/where` answers as a lookup service that sees its visitor in Tokyo, and
 ///   `/where-unsure` as one that knows the address and nothing else,
 /// - `/login` sets the cookies `sid` (not readable by scripts) and `visit` (gone when
@@ -573,6 +655,12 @@ impl Origin {
                 GALLERY_PAGE.replace("PATH", path)
             } else if path == "/framed" {
                 FRAMED_PAGE.to_string()
+            } else if path == "/noting" {
+                NOTING_PAGE.to_string()
+            } else if path == "/nest" {
+                NEST_PAGE.to_string()
+            } else if path == "/nest-inner" {
+                NEST_INNER_PAGE.to_string()
             } else {
                 format!("<!doctype html><title>{path}</title><body><p>{path}</p>")
             };

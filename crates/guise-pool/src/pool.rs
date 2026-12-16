@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use guise_cdp::{
-    CdpError, DialogLog, DialogPolicy, OverrideScope, PageReport, PageRules, ResourceType,
-    StealthCdpClient, TargetSession,
+    CdpError, DialogLog, DialogPolicy, OverrideScope, PageInfo, PageReport, PageRules,
+    ResourceType, StealthCdpClient, TargetSession, override_commands,
 };
 use guise_profile::locale::{is_plausible_timezone, locale_for_country};
 use guise_profile::{
@@ -25,6 +25,9 @@ use crate::launcher::{
     BrowserInstance, BrowserKind, LaunchConfig, detect_browser_version,
     resolve_browser_binary_off_thread,
 };
+
+/// How long a page that was told to close is given to be gone.
+const PAGE_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// Controls how sessions map onto underlying Chromium OS processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +400,8 @@ impl BrowserPool {
                 page_rules: PageRules {
                     dialogs: dialog_policy,
                     blocked_resources: blocked,
+                    // Known once the browser is: what it cannot be told at launch.
+                    setup: Vec::new(),
                 },
             };
             pool.open_session(session, permit, deadline).await
@@ -526,7 +531,7 @@ impl BrowserPool {
             upstream_proxy,
             proxy_policy,
             profile_dir,
-            page_rules,
+            mut page_rules,
         } = session;
         let blocked_resources = page_rules.blocked_resources.clone();
         // Claimed first, before anything is started, so a second session on the same
@@ -576,6 +581,18 @@ impl BrowserPool {
             device_metrics: !dedicated,
         };
 
+        // A pointer is on a pixel of the display. Windows and Linux position it by
+        // physical pixels, macOS by points, which are whole CSS pixels.
+        let pointer_grid = match profile.platform {
+            Platform::MacOs => 1.0,
+            Platform::Windows | Platform::Linux => profile.screen.device_scale_factor,
+        };
+        // The pages that come later (tabs that are opened, windows a page opens) are
+        // given the same before they run anything.
+        let overrides = to_context_override(&profile);
+        page_rules.setup = override_commands(&overrides, scope).map_err(PoolError::Cdp)?;
+        let page_setup = page_rules.setup.clone();
+
         // Set as soon as an isolated context exists, so a failure later in the setup can
         // still dispose it.
         let mut created_context: Option<String> = None;
@@ -595,20 +612,13 @@ impl BrowserPool {
             // Settled before the page loads anything: how dialogs are answered and what
             // is not loaded, in the page, the popups it opens and the frames it embeds.
             let pages = cdp.set_page_rules(&ctx_id, page_rules).await?;
-            // A pointer is on a pixel of the display. Windows and Linux position it by
-            // physical pixels, macOS by points, which are whole CSS pixels.
-            let pointer_grid = match profile.platform {
-                Platform::MacOs => 1.0,
-                Platform::Windows | Platform::Linux => profile.screen.device_scale_factor,
-            };
             let target = cdp
                 .attach_flat(&target_id, Some(ctx_id.clone()))
                 .await?
-                .with_pointer_grid(pointer_grid);
+                .with_pointer_grid(pointer_grid)
+                .with_setup(page_setup.clone());
             target.enable_page().await?;
-            target
-                .apply_context_override(&to_context_override(&profile), scope)
-                .await?;
+            target.apply_context_override(&overrides, scope).await?;
             if dedicated {
                 // The tab a browser opens at launch is not focused, unlike the pages a
                 // shared worker creates. It still shows its blank start document, so no
@@ -651,6 +661,9 @@ impl BrowserPool {
             exit,
             cdp,
             target,
+            pointer_grid,
+            page_setup,
+            other_pages: std::sync::Mutex::new(HashMap::new()),
             pages,
             blocked_resources,
             proxy_bridge,
@@ -979,7 +992,13 @@ pub struct SessionHandle {
     /// Where the session's traffic leaves, if that was looked up for its profile.
     exit: Option<ExitLocation>,
     cdp: StealthCdpClient,
+    /// The page the session started with.
     target: TargetSession,
+    pointer_grid: f64,
+    /// What every page of the session is told about who it is.
+    page_setup: Vec<(&'static str, serde_json::Value)>,
+    /// The session's other pages that have been used so far, by page id.
+    other_pages: std::sync::Mutex<HashMap<String, TargetSession>>,
     pages: PageReport,
     blocked_resources: Vec<ResourceType>,
     proxy_bridge: Option<LocalProxyBridge>,
@@ -1042,6 +1061,98 @@ impl SessionHandle {
     /// profile was given, or it named its own time zone and language.
     pub fn exit(&self) -> Option<&ExitLocation> {
         self.exit.as_ref()
+    }
+
+    /// The session's pages: the one it started with, the tabs opened with
+    /// [`open_page`](Self::open_page) and the windows its pages opened themselves.
+    ///
+    /// The page it started with comes first; the others are in the browser's order,
+    /// which is not the order they were opened in.
+    pub async fn page_list(&self) -> Result<Vec<PageInfo>, CdpError> {
+        let mut pages = self.cdp.pages_of(&self.browser_context_id).await?;
+        pages.sort_by_key(|page| page.page_id != self.main_page_id());
+        Ok(pages)
+    }
+
+    /// The id of the page the session started with, which the session's operations
+    /// act on unless they name another.
+    pub fn main_page_id(&self) -> &str {
+        self.target.target_id()
+    }
+
+    /// Opens a blank tab next to the session's pages and returns its id. Like a tab a
+    /// person opens, it is the one in front from then on.
+    pub async fn open_page(&self) -> Result<String, CdpError> {
+        let context = self
+            .owns_context
+            .then_some(self.browser_context_id.as_str());
+        self.cdp.create_target("about:blank", context).await
+    }
+
+    /// One of the session's pages to act on; `None` is the one it started with.
+    ///
+    /// Fails with [`CdpError::UnknownPage`] for a page that is not the session's or is
+    /// closed by now.
+    pub async fn page(&self, page_id: Option<&str>) -> Result<TargetSession, CdpError> {
+        let Some(page_id) = page_id.filter(|id| *id != self.main_page_id()) else {
+            return Ok(self.target.clone());
+        };
+        let open = self.page_list().await?;
+        if !open.iter().any(|page| page.page_id == page_id) {
+            self.forget_page(page_id);
+            return Err(CdpError::UnknownPage(page_id.to_string()));
+        }
+        let known = self.other_pages().get(page_id).cloned();
+        if let Some(page) = known {
+            return Ok(page);
+        }
+        let page = self
+            .cdp
+            .attach_flat(page_id, Some(self.browser_context_id.clone()))
+            .await?
+            .with_pointer_grid(self.pointer_grid)
+            .with_setup(self.page_setup.clone());
+        page.enable_page().await?;
+        // Said again by whoever joins a page, for two reasons. A tab that was asked for
+        // is not held back while it is set up, and may be used only once that is done.
+        // And after its next navigation a page is what the one who joined it last has
+        // said, which for the platform is the browser's own where nothing was said.
+        page.repeat_setup().await;
+        self.other_pages().insert(page_id.to_string(), page.clone());
+        Ok(page)
+    }
+
+    /// Closes one of the session's pages, and returns when it is gone. The page the
+    /// session started with stays for as long as the session: closing it is closing the
+    /// session.
+    pub async fn close_page(&self, page_id: &str) -> Result<(), CdpError> {
+        let open = self.page_list().await?;
+        if page_id == self.main_page_id() || !open.iter().any(|page| page.page_id == page_id) {
+            return Err(CdpError::UnknownPage(page_id.to_string()));
+        }
+        self.forget_page(page_id);
+        self.cdp.close_target(page_id).await?;
+        // The browser says yes before the page has left its list, and before the page
+        // behind it has come to the front.
+        let deadline = Instant::now() + PAGE_CLOSE_WAIT;
+        loop {
+            let open = self.page_list().await?;
+            if !open.iter().any(|page| page.page_id == page_id) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(CdpError::Timeout(format!("closing page `{page_id}`")));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn other_pages(&self) -> std::sync::MutexGuard<'_, HashMap<String, TargetSession>> {
+        self.other_pages.lock().expect("pages of a session")
+    }
+
+    fn forget_page(&self, page_id: &str) {
+        self.other_pages().remove(page_id);
     }
 
     /// The kinds of resources the session's pages do not load.

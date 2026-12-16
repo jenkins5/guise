@@ -20,5 +20,8 @@ pub use error::CdpError;
 pub use navigation::{Navigation, NavigationOutcome, WaitUntil};
 pub use pages::{PageReport, PageRules};
 pub use resources::ResourceType;
-pub use session::{MouseButton, OverrideScope, PageTarget, StealthCdpClient, TargetSession};
+pub use session::{
+    FrameInfo, FrameRect, MouseButton, OverrideScope, PageInfo, PageTarget, StealthCdpClient,
+    TargetSession, override_commands,
+};
 pub use transport::{CdpEvent, CdpTransport, fetch_browser_ws_url};

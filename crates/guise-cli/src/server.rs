@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequestParts, Path, RawPathParams, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -13,8 +14,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use guise_cdp::navigation::url_for_error;
 use guise_cdp::{
-    CdpError, DialogPolicy, DialogRecord, MouseButton, Navigation, PageReport, ResourceType,
-    WaitUntil,
+    CdpError, DialogPolicy, DialogRecord, FrameInfo, MouseButton, Navigation, PageInfo, PageReport,
+    ResourceType, WaitUntil,
 };
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
@@ -262,6 +263,38 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/screenshot", get(screenshot_session))
         .route("/v1/sessions/{id}/mouse", post(mouse_session))
         .route("/v1/sessions/{id}/keyboard", post(keyboard_session))
+        .route("/v1/sessions/{id}/frames", get(session_frames))
+        // The same on any other page of the session: a tab that was opened, or a
+        // window one of its pages opened.
+        .route(
+            "/v1/sessions/{id}/pages",
+            get(session_pages).post(open_session_page),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}",
+            delete(close_session_page),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/navigate",
+            post(navigate_session),
+        )
+        .route("/v1/sessions/{id}/pages/{page_id}/eval", post(eval_session))
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/screenshot",
+            get(screenshot_session),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/mouse",
+            post(mouse_session),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/keyboard",
+            post(keyboard_session),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/frames",
+            get(session_frames),
+        )
         .route("/v1/sessions/{id}/dialogs", get(session_dialogs))
         .route(
             "/v1/sessions/{id}/cookies",
@@ -680,6 +713,38 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
+/// The page a request is about: `/v1/sessions/{id}/...` is the page the session started
+/// with, `/v1/sessions/{id}/pages/{page_id}/...` any of its pages.
+struct OnPage {
+    session: Uuid,
+    page: Option<String>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for OnPage {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let bad = |reason: String| api_error(StatusCode::BAD_REQUEST, reason);
+        let params = RawPathParams::from_request_parts(parts, state)
+            .await
+            .map_err(|err| bad(err.to_string()))?;
+        let named = |name: &str| {
+            params
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+        let id = named("id").unwrap_or_default();
+        let session = id
+            .parse()
+            .map_err(|_| bad(format!("`{id}` is not a session id")))?;
+        Ok(Self {
+            session,
+            page: named("page_id").map(str::to_string),
+        })
+    }
+}
+
 fn api_error(status: StatusCode, error: String) -> ApiError {
     (status, Json(ErrorBody::new(error)))
 }
@@ -735,6 +800,10 @@ async fn settle<T>(
     if matches!(err, CdpError::UnsupportedKey(_) | CdpError::InvalidUrl(_)) {
         return Err(api_error(StatusCode::BAD_REQUEST, err.to_string()));
     }
+    // The session is fine; what was asked for is not in it (any more).
+    if matches!(err, CdpError::UnknownPage(_) | CdpError::UnknownFrame(_)) {
+        return Err(api_error(StatusCode::NOT_FOUND, err.to_string()));
+    }
     if guard.handle().is_alive() {
         let status = match err {
             CdpError::NavigationTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
@@ -773,9 +842,10 @@ fn default_nav_timeout_ms() -> u64 {
 
 async fn navigate_session(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    at: OnPage,
     Json(body): Json<NavigateBody>,
 ) -> Result<Json<Navigation>, ApiError> {
+    let id = at.session;
     if !(1..=MAX_NAV_TIMEOUT_MS).contains(&body.timeout_ms) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -810,13 +880,17 @@ async fn navigate_session(
     let proxy_failures = |metrics: &ProxyMetrics| metrics.failed_requests.load(Ordering::Relaxed);
     let failures_before = proxy_metrics.as_deref().map(proxy_failures);
 
-    let result = guard
-        .run(guard.handle().target().navigate(
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        page.navigate(
             &body.url,
             body.wait_until,
             Duration::from_millis(body.timeout_ms),
-        ))
-        .await;
+        )
+        .await
+    };
+    let result = guard.run(operation).await;
 
     match settle(&state, id, guard, result).await {
         Ok(navigation) => Ok(Json(navigation)),
@@ -840,27 +914,132 @@ async fn navigate_session(
 #[derive(Deserialize)]
 struct EvalBody {
     expression: String,
+    /// The frame whose document the expression is evaluated in, by the `frame_id` that
+    /// `frames` lists. Without it, the page's own document.
+    #[serde(default)]
+    frame: Option<String>,
 }
 
 async fn eval_session(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    at: OnPage,
     Json(body): Json<EvalBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = at.session;
     let guard = lock_session(&state, id).await?;
-    let result = guard
-        .run(guard.handle().target().eval_isolated(&body.expression))
-        .await;
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        page.eval_in_frame(body.frame.as_deref(), &body.expression)
+            .await
+    };
+    let result = guard.run(operation).await;
     let value = settle(&state, id, guard, result).await?;
     Ok(Json(serde_json::json!({ "value": value })))
 }
 
-async fn screenshot_session(
+#[derive(Serialize)]
+struct FramesResponse {
+    frames: Vec<FrameInfo>,
+}
+
+/// The frames of a page: its own document and every `<iframe>` in it.
+async fn session_frames(
+    State(state): State<AppState>,
+    at: OnPage,
+) -> Result<Json<FramesResponse>, ApiError> {
+    let id = at.session;
+    let guard = lock_session(&state, id).await?;
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        page.frames().await
+    };
+    let result = guard.run(operation).await;
+    let frames = settle(&state, id, guard, result).await?;
+    Ok(Json(FramesResponse { frames }))
+}
+
+#[derive(Serialize)]
+struct PageSummary {
+    #[serde(flatten)]
+    page: PageInfo,
+    /// The page the session started with, which `/v1/sessions/{id}/...` acts on.
+    main: bool,
+}
+
+#[derive(Serialize)]
+struct PagesResponse {
+    pages: Vec<PageSummary>,
+}
+
+/// The pages of a session: the one it started with, the tabs that were opened and the
+/// windows its pages opened themselves.
+async fn session_pages(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Json<PagesResponse>, ApiError> {
     let guard = lock_session(&state, id).await?;
-    let result = guard.run(guard.handle().target().screenshot_png()).await;
+    let result = guard.run(guard.handle().page_list()).await;
+    let main = guard.handle().main_page_id().to_string();
+    let pages = settle(&state, id, guard, result).await?;
+    let pages = pages
+        .into_iter()
+        .map(|page| PageSummary {
+            main: page.page_id == main,
+            page,
+        })
+        .collect();
+    Ok(Json(PagesResponse { pages }))
+}
+
+#[derive(Serialize)]
+struct OpenedPage {
+    page_id: String,
+}
+
+/// Opens a blank tab in the session.
+async fn open_session_page(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<OpenedPage>), ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard.run(guard.handle().open_page()).await;
+    let page_id = settle(&state, id, guard, result).await?;
+    Ok((StatusCode::CREATED, Json(OpenedPage { page_id })))
+}
+
+/// Closes a page of the session other than the one it started with.
+async fn close_session_page(
+    State(state): State<AppState>,
+    Path((id, page_id)): Path<(Uuid, String)>,
+) -> Result<StatusCode, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    if page_id == guard.handle().main_page_id() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "page {page_id} is the one session {id} started with and stays as long as the session does; close the session instead"
+            ),
+        ));
+    }
+    let result = guard.run(guard.handle().close_page(&page_id)).await;
+    settle(&state, id, guard, result).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn screenshot_session(
+    State(state): State<AppState>,
+    at: OnPage,
+) -> Result<impl IntoResponse, ApiError> {
+    let id = at.session;
+    let guard = lock_session(&state, id).await?;
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        page.screenshot_png().await
+    };
+    let result = guard.run(operation).await;
     let png = settle(&state, id, guard, result).await?;
 
     Ok((
@@ -1010,9 +1189,10 @@ fn default_click_count() -> u32 {
 
 async fn mouse_session(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    at: OnPage,
     Json(body): Json<MouseAction>,
 ) -> Result<StatusCode, ApiError> {
+    let id = at.session;
     if let MouseAction::Move { from_x, from_y, .. } = &body
         && from_x.is_some() != from_y.is_some()
     {
@@ -1023,8 +1203,9 @@ async fn mouse_session(
         ));
     }
     let guard = lock_session(&state, id).await?;
-    let target = guard.handle().target();
+    let handle = guard.handle();
     let operation = async {
+        let target = handle.page(at.page.as_deref()).await?;
         match body {
             MouseAction::Move {
                 from_x,
@@ -1075,12 +1256,14 @@ fn default_type_delay_ms() -> u64 {
 
 async fn keyboard_session(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    at: OnPage,
     Json(body): Json<KeyboardAction>,
 ) -> Result<StatusCode, ApiError> {
+    let id = at.session;
     let guard = lock_session(&state, id).await?;
-    let target = guard.handle().target();
+    let handle = guard.handle();
     let operation = async {
+        let target = handle.page(at.page.as_deref()).await?;
         match body {
             KeyboardAction::Type { text, delay_ms } => target.human_type(&text, delay_ms).await,
             KeyboardAction::Press { key } => target.press_key(&key).await,

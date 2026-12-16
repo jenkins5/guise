@@ -321,6 +321,34 @@ fn bad_session_requests_are_answered_without_starting_a_browser() {
         assert!(refused.text().contains("stylesheet"), "{}", refused.text());
     }
 
+    // The pages and frames of a session that is not there, however they are asked for.
+    let page = "0123456789ABCDEF0123456789ABCDEF";
+    let one = json!({ "expression": "1" });
+    for (method, path, body) in [
+        ("GET", "pages".to_string(), None),
+        ("POST", "pages".to_string(), None),
+        ("DELETE", format!("pages/{page}"), None),
+        ("GET", "frames".to_string(), None),
+        ("GET", format!("pages/{page}/frames"), None),
+        ("GET", format!("pages/{page}/screenshot"), None),
+        ("POST", "eval".to_string(), Some(&one)),
+        ("POST", format!("pages/{page}/eval"), Some(&one)),
+    ] {
+        let absent = server.request(method, &format!("/v1/sessions/{unknown}/{path}"), body);
+        assert_eq!(absent.status, 404, "{method} {path}: {}", absent.text());
+        assert!(absent.error().contains("not found"), "{}", absent.error());
+        // And of what is not a session at all.
+        let wrong = server.request(method, &format!("/v1/sessions/nobody/{path}"), body);
+        assert_eq!(wrong.status, 400, "{method} {path}: {}", wrong.text());
+    }
+    // There is nothing to do to a page but what there is to do to a session.
+    let nothing = server.request(
+        "POST",
+        &format!("/v1/sessions/{unknown}/pages/{page}/close"),
+        None,
+    );
+    assert_eq!(nothing.status, 404);
+
     let cookies = format!("/v1/sessions/{unknown}/cookies");
     assert_eq!(server.request("GET", &cookies, None).status, 404);
     assert_eq!(server.request("DELETE", &cookies, None).status, 404);

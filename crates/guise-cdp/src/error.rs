@@ -34,6 +34,10 @@ pub enum CdpError {
         timeout_ms: u64,
         waiting_for: &'static str,
     },
+    #[error("page `{0}` is not one of this session's pages")]
+    UnknownPage(String),
+    #[error("frame `{0}` is not in this page")]
+    UnknownFrame(String),
     #[error("unexpected CDP response shape: {0}")]
     UnexpectedResponse(String),
 }

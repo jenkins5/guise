@@ -222,6 +222,29 @@ impl StealthCdpClient {
             .collect())
     }
 
+    /// The pages (tabs and popup windows) of one browser context, in the order the
+    /// browser lists them.
+    pub async fn pages_of(&self, browser_context_id: &str) -> Result<Vec<PageInfo>, CdpError> {
+        let res = self.browser_command("Target.getTargets", None).await?;
+        let infos = res
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CdpError::UnexpectedResponse("missing targetInfos".to_string()))?;
+        let text = |info: &Value, key: &str| info[key].as_str().map(str::to_string);
+        Ok(infos
+            .iter()
+            .filter(|info| info["type"] == "page" && info["browserContextId"] == browser_context_id)
+            .filter_map(|info| {
+                Some(PageInfo {
+                    page_id: text(info, "targetId")?,
+                    url: text(info, "url").unwrap_or_default(),
+                    title: text(info, "title").unwrap_or_default(),
+                    opener_id: text(info, "openerId"),
+                })
+            })
+            .collect())
+    }
+
     /// Asks the browser to exit normally (`Browser.close`), which lets it write cookies and
     /// storage to its profile directory. Waits at most `wait` for the acknowledgement; the
     /// caller is expected to wait for the process to exit afterwards.
@@ -267,6 +290,7 @@ impl StealthCdpClient {
             browser_context_id,
             pointer: Arc::default(),
             pointer_grid: 1.0,
+            setup: Arc::default(),
         })
     }
 }
@@ -302,6 +326,59 @@ pub struct PageTarget {
     pub browser_context_id: Option<String>,
 }
 
+/// A page of a session: a tab, or a window a page opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PageInfo {
+    pub page_id: String,
+    pub url: String,
+    pub title: String,
+    /// The page that opened this one with `window.open()` or a link, if one did.
+    pub opener_id: Option<String>,
+}
+
+/// Where a frame is in its page's viewport, in CSS pixels: what `mouse` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FrameRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl FrameRect {
+    /// To a hundredth of a pixel.
+    fn rounded(self) -> Self {
+        let round = |value: f64| (value * 100.0).round() / 100.0;
+        Self {
+            x: round(self.x),
+            y: round(self.y),
+            width: round(self.width),
+            height: round(self.height),
+        }
+    }
+}
+
+/// A frame of a page: the page's own document first, then every `<iframe>` in it, each
+/// after its parent.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FrameInfo {
+    pub frame_id: String,
+    /// `None` for the page's own document.
+    pub parent_id: Option<String>,
+    pub url: String,
+    /// The `name` (or `id`) of the `<iframe>` element.
+    pub name: String,
+    /// `None` for a frame that is not laid out, such as one inside `display: none`.
+    pub rect: Option<FrameRect>,
+}
+
+/// A frame and the CDP session that can reach into it: the page's own for a frame that
+/// lives in the page's process, one attached for the purpose for a frame that does not.
+struct ReachableFrame {
+    info: FrameInfo,
+    session_id: String,
+}
+
 /// Multiplexed CDP session attached to a single page target.
 #[derive(Clone)]
 pub struct TargetSession {
@@ -313,6 +390,8 @@ pub struct TargetSession {
     pointer: Arc<std::sync::Mutex<Option<(f64, f64)>>>,
     /// Display pixels per CSS pixel that pointer positions fall on.
     pointer_grid: f64,
+    /// What the page was told about who it is when it started.
+    setup: Arc<Vec<(&'static str, Value)>>,
 }
 
 /// Cancels a navigation whose `Page.navigate` request is still unanswered if the caller
@@ -397,69 +476,62 @@ impl TargetSession {
     /// These overrides reach only this page (and the workers of its process), not popups
     /// or service workers, so whatever the browser can be given on its command line
     /// instead is better left out of `scope`.
+    /// Notes what the page was told about who it is when it started
+    /// ([`PageRules::setup`](crate::PageRules)), for the times it has to be said again
+    /// (see [`repeat_setup`](Self::repeat_setup)).
+    pub fn with_setup(mut self, commands: Vec<(&'static str, Value)>) -> Self {
+        self.setup = Arc::new(commands);
+        self
+    }
+
     pub async fn apply_context_override(
         &self,
         ov: &ContextOverride,
         scope: OverrideScope,
     ) -> Result<(), CdpError> {
-        if scope.user_agent {
-            let _ = self
-                .send(
-                    "Emulation.setUserAgentOverride",
-                    Some(json!({
-                        "userAgent": ov.user_agent,
-                        "acceptLanguage": ov.accept_language,
-                        "platform": ov.platform,
-                        // Without the metadata the browser drops its `Sec-CH-UA` headers.
-                        "userAgentMetadata": serde_json::to_value(&ov.user_agent_metadata)?
-                    })),
-                )
-                .await?;
+        for (method, params) in override_commands(ov, scope)? {
+            let sent = self.send(method, Some(params)).await;
+            match (method, sent) {
+                (_, Ok(_)) => {}
+                // Timezone and locale must not be skipped on failure: the page would then
+                // see the host machine's own timezone or locale instead of the profile's.
+                ("Emulation.setTimezoneOverride", Err(err)) => {
+                    return Err(rejected_override("timezone", &ov.timezone, err));
+                }
+                ("Emulation.setLocaleOverride", Err(err)) => {
+                    return Err(rejected_override("locale", &ov.locale, err));
+                }
+                ("Emulation.setHardwareConcurrencyOverride", Err(err)) => {
+                    debug!("Emulation.setHardwareConcurrencyOverride skipped: {err}");
+                }
+                (_, Err(err)) => return Err(err),
+            }
         }
-
-        if scope.device_metrics {
-            let _ = self
-                .send(
-                    "Emulation.setDeviceMetricsOverride",
-                    Some(json!({
-                        "width": ov.viewport_width,
-                        "height": ov.viewport_height,
-                        "screenWidth": ov.screen_width,
-                        "screenHeight": ov.screen_height,
-                        "deviceScaleFactor": ov.device_scale_factor,
-                        "mobile": false
-                    })),
-                )
-                .await?;
-        }
-
-        // Timezone and locale must not be skipped on failure: the page would then see the
-        // host machine's own timezone or locale instead of the profile's.
-        self.send(
-            "Emulation.setTimezoneOverride",
-            Some(json!({ "timezoneId": ov.timezone })),
-        )
-        .await
-        .map_err(|err| rejected_override("timezone", &ov.timezone, err))?;
-
-        self.send(
-            "Emulation.setLocaleOverride",
-            Some(json!({ "locale": ov.locale })),
-        )
-        .await
-        .map_err(|err| rejected_override("locale", &ov.locale, err))?;
-
-        if let Err(err) = self
-            .send(
-                "Emulation.setHardwareConcurrencyOverride",
-                Some(json!({ "hardwareConcurrency": ov.hardware_concurrency })),
-            )
-            .await
-        {
-            debug!("Emulation.setHardwareConcurrencyOverride skipped: {err}");
-        }
-
         Ok(())
+    }
+
+    /// Says once more, through this session, what a page was told when it started
+    /// ([`PageRules::setup`](crate::PageRules)), and returns when the page has taken
+    /// note of it.
+    ///
+    /// For a session that joins a page it did not set up itself. A tab that was asked
+    /// for (`Target.createTarget`) runs while it is being set up, so only this tells
+    /// when it is who it is meant to be. And a page keeps what it was told across
+    /// navigations only as long as every session that joined it later has said the
+    /// same: Chromium brings back the state of each session in the order they joined,
+    /// and one that never set a platform puts the browser's own back. What cannot be
+    /// said twice (a process takes its locale from one session only) stays as the
+    /// first one set it.
+    pub async fn repeat_setup(&self) {
+        self.say_again(|_| true).await;
+    }
+
+    async fn say_again(&self, which: impl Fn(&str) -> bool) {
+        for (method, params) in self.setup.iter().filter(|(method, _)| which(method)) {
+            if let Err(err) = self.send(method, Some(params.clone())).await {
+                debug!(method, "not repeated for a page that has it already: {err}");
+            }
+        }
     }
 
     /// Navigates to `url` and waits until the new document reaches `wait_until`.
@@ -640,22 +712,65 @@ impl TargetSession {
     /// Evaluates JavaScript inside a dedicated isolated world (`Page.createIsolatedWorld`),
     /// avoiding `Runtime.enable` and leaving the page's main world untouched.
     pub async fn eval_isolated(&self, expression: &str) -> Result<Value, CdpError> {
-        let frame_tree = self.send("Page.getFrameTree", None).await?;
-        let frame_id = frame_tree
-            .pointer("/frameTree/frame/id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CdpError::UnexpectedResponse("missing root frame id".to_string()))?;
+        self.eval_in_frame(None, expression).await
+    }
 
-        let world = self
-            .send(
-                "Page.createIsolatedWorld",
-                Some(json!({
-                    "frameId": frame_id,
-                    "worldName": "guise_isolated",
-                    "grantUniveralAccess": false
-                })),
-            )
-            .await?;
+    /// Like [`eval_isolated`](Self::eval_isolated), in the document of one of the page's
+    /// frames (see [`frames`](Self::frames)); `None` is the page's own document. A frame
+    /// from another site is reached the same way as one from the page's own.
+    pub async fn eval_in_frame(
+        &self,
+        frame_id: Option<&str>,
+        expression: &str,
+    ) -> Result<Value, CdpError> {
+        let Some(frame_id) = frame_id.filter(|id| *id != self.target_id) else {
+            // The page's own document has the id of the page.
+            return self
+                .eval_through(&self.session_id, &self.target_id, expression)
+                .await;
+        };
+        // A frame in the page's own process answers through the page's session.
+        match self
+            .eval_through(&self.session_id, frame_id, expression)
+            .await
+        {
+            Err(err) if is_no_such_frame(&err) => {}
+            done => return done,
+        }
+        let (frames, attached) = self.reachable_frames().await;
+        let result = match frames {
+            Ok(frames) => match frames.iter().find(|frame| frame.info.frame_id == frame_id) {
+                Some(frame) => {
+                    self.eval_through(&frame.session_id, frame_id, expression)
+                        .await
+                }
+                None => Err(CdpError::UnknownFrame(frame_id.to_string())),
+            },
+            Err(err) => Err(err),
+        };
+        self.detach(attached).await;
+        result
+    }
+
+    async fn eval_through(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        expression: &str,
+    ) -> Result<Value, CdpError> {
+        let send = |method: &'static str, params: Value| {
+            self.transport
+                .send_command(Some(session_id), method, Some(params), DEFAULT_CMD_TIMEOUT)
+        };
+        let world = send(
+            "Page.createIsolatedWorld",
+            json!({
+                "frameId": frame_id,
+                "worldName": "guise_isolated",
+                "grantUniveralAccess": false
+            }),
+        )
+        .await?;
         let context_id = world
             .get("executionContextId")
             .and_then(Value::as_i64)
@@ -663,17 +778,16 @@ impl TargetSession {
                 CdpError::UnexpectedResponse("missing executionContextId".to_string())
             })?;
 
-        let eval = self
-            .send(
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": expression,
-                    "contextId": context_id,
-                    "returnByValue": true,
-                    "awaitPromise": true
-                })),
-            )
-            .await?;
+        let eval = send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+                "awaitPromise": true
+            }),
+        )
+        .await?;
 
         if let Some(exc) = eval.get("exceptionDetails") {
             return Err(CdpError::Protocol {
@@ -686,6 +800,222 @@ impl TargetSession {
             .pointer("/result/value")
             .cloned()
             .unwrap_or(Value::Null))
+    }
+
+    /// The frames of the page: its own document first, then every `<iframe>` in it at
+    /// any depth, each after its parent, with where it is in the page's viewport.
+    pub async fn frames(&self) -> Result<Vec<FrameInfo>, CdpError> {
+        let (frames, attached) = self.reachable_frames().await;
+        let result = match frames {
+            Ok(mut frames) => {
+                self.measure(&mut frames).await;
+                Ok(frames.into_iter().map(|frame| frame.info).collect())
+            }
+            Err(err) => Err(err),
+        };
+        self.detach(attached).await;
+        result
+    }
+
+    /// Finds every frame of the page and a session to reach it through. The second
+    /// value is the sessions attached on the way, to be given back by the caller whether
+    /// or not the first is an error.
+    ///
+    /// A page's session only knows the frames in the page's own process. One from another
+    /// site lives in a process of its own and is a target of its own, which names the
+    /// frame it hangs under; so does a frame nested in it, of whatever site.
+    async fn reachable_frames(&self) -> (Result<Vec<ReachableFrame>, CdpError>, Vec<String>) {
+        let mut attached = Vec::new();
+        let frames = self.find_frames(&mut attached).await;
+        (frames, attached)
+    }
+
+    async fn find_frames(
+        &self,
+        attached: &mut Vec<String>,
+    ) -> Result<Vec<ReachableFrame>, CdpError> {
+        let browser = |method: &'static str, params: Option<Value>| {
+            self.transport
+                .send_command(None, method, params, DEFAULT_CMD_TIMEOUT)
+        };
+        let tree = self.send("Page.getFrameTree", None).await?;
+        let mut frames = Vec::new();
+        collect_frames(&tree["frameTree"], None, &self.session_id, &mut frames);
+
+        let targets = browser("Target.getTargets", None).await?;
+        let mut elsewhere: Vec<(String, String)> = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|info| info["type"] == "iframe")
+            .filter_map(|info| {
+                Some((
+                    info["targetId"].as_str()?.to_string(),
+                    info["parentFrameId"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        // Parents before children: a frame is only ours once the one above it is.
+        loop {
+            let known = |id: &str| frames.iter().any(|frame| frame.info.frame_id == id);
+            let Some(at) = elsewhere.iter().position(|(_, parent)| known(parent)) else {
+                break;
+            };
+            let (target_id, parent_id) = elsewhere.remove(at);
+            let session = browser(
+                "Target.attachToTarget",
+                Some(json!({ "targetId": target_id, "flatten": true })),
+            )
+            .await;
+            // Gone since it was listed: a frame can go away at any moment.
+            let Ok(session) = session else { continue };
+            let Some(session_id) = session["sessionId"].as_str() else {
+                continue;
+            };
+            attached.push(session_id.to_string());
+            let tree = self
+                .transport
+                .send_command(
+                    Some(session_id),
+                    "Page.getFrameTree",
+                    None,
+                    DEFAULT_CMD_TIMEOUT,
+                )
+                .await;
+            if let Ok(tree) = tree {
+                collect_frames(
+                    &tree["frameTree"],
+                    Some(&parent_id),
+                    session_id,
+                    &mut frames,
+                );
+            }
+        }
+        Ok(frames)
+    }
+
+    /// Fills in where each frame is in the page's viewport.
+    ///
+    /// An `<iframe>` element is measured in the document that holds it, which gives its
+    /// place among the frames that share that document's process. For a frame in another
+    /// process that is its place in its own root frame, whose place is added.
+    async fn measure(&self, frames: &mut [ReachableFrame]) {
+        let viewport = self.send("Page.getLayoutMetrics", None).await.ok();
+        // Where the root frame of each session is in the page.
+        let mut origins: Vec<(String, Option<(f64, f64)>)> =
+            vec![(self.session_id.clone(), Some((0.0, 0.0)))];
+        for at in 0..frames.len() {
+            let Some(parent_id) = frames[at].info.parent_id.clone() else {
+                let size = viewport.as_ref().and_then(|metrics| {
+                    let visible = &metrics["cssVisualViewport"];
+                    Some((
+                        visible["clientWidth"].as_f64()?,
+                        visible["clientHeight"].as_f64()?,
+                    ))
+                });
+                frames[at].info.rect = size.map(|(width, height)| {
+                    FrameRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width,
+                        height,
+                    }
+                    .rounded()
+                });
+                continue;
+            };
+            let Some(parent_session) = frames[..at]
+                .iter()
+                .find(|frame| frame.info.frame_id == parent_id)
+                .map(|frame| frame.session_id.clone())
+            else {
+                continue;
+            };
+            let origin = origins
+                .iter()
+                .find(|(session, _)| *session == parent_session)
+                .and_then(|(_, origin)| *origin);
+            let rect = match origin {
+                Some((left, top)) => self
+                    .frame_element_rect(&parent_session, &frames[at].info.frame_id)
+                    .await
+                    .map(|rect| FrameRect {
+                        x: rect.x + left,
+                        y: rect.y + top,
+                        ..rect
+                    }),
+                // Its parent is not laid out, so neither is it.
+                None => None,
+            };
+            // What the browser measured in device pixels comes back a hair off.
+            frames[at].info.rect = rect.map(FrameRect::rounded);
+            if frames[at].session_id != parent_session {
+                origins.push((
+                    frames[at].session_id.clone(),
+                    rect.map(|rect| (rect.x, rect.y)),
+                ));
+            }
+        }
+    }
+
+    /// The content box of the `<iframe>` element that holds `frame_id`, as the session
+    /// of its parent document sees it. `None` if the element has no box.
+    async fn frame_element_rect(&self, parent_session: &str, frame_id: &str) -> Option<FrameRect> {
+        let send = |method: &'static str, params: Value| {
+            self.transport.send_command(
+                Some(parent_session),
+                method,
+                Some(params),
+                DEFAULT_CMD_TIMEOUT,
+            )
+        };
+        let owner = send("DOM.getFrameOwner", json!({ "frameId": frame_id }))
+            .await
+            .ok()?;
+        let model = send(
+            "DOM.getBoxModel",
+            json!({ "backendNodeId": owner["backendNodeId"] }),
+        )
+        .await
+        .ok()?;
+        let quad: Vec<f64> = model["model"]["content"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_f64)
+            .collect();
+        rect_around(&quad)
+    }
+
+    /// Gives back the sessions attached to look into frames.
+    async fn detach(&self, sessions: Vec<String>) {
+        let any = !sessions.is_empty();
+        for session_id in &sessions {
+            let _ = self
+                .transport
+                .send_command(
+                    None,
+                    "Target.detachFromTarget",
+                    Some(json!({ "sessionId": session_id })),
+                    DEFAULT_CMD_TIMEOUT,
+                )
+                .await;
+        }
+        // A browser that has its platform from this session puts its own back for the
+        // whole page when a session leaves a frame that runs in the page's process (a
+        // frame of the page's site inside one of another site), until the page next
+        // navigates. One that has it from its command line is told nothing here.
+        if any {
+            self.say_again(|method| method == "Emulation.setUserAgentOverride")
+                .await;
+        }
+    }
+
+    /// Makes this page the one in front before it is given input, as a person has to
+    /// switch to a tab before using it. A tab in the back is not drawn, and the browser
+    /// never finishes delivering a mouse event to one. Nothing happens, and the page
+    /// sees nothing, when it is in front already.
+    async fn come_forward(&self) -> Result<(), CdpError> {
+        self.bring_to_front().await
     }
 
     /// Makes this page the active one of its window, with keyboard focus, as the page a
@@ -722,6 +1052,7 @@ impl TargetSession {
         to: (f64, f64),
         steps: Option<usize>,
     ) -> Result<(), CdpError> {
+        self.come_forward().await?;
         let mut rng = Rng::new();
         let from = match from {
             Some(from) => from,
@@ -781,6 +1112,7 @@ impl TargetSession {
         button: MouseButton,
         click_count: u32,
     ) -> Result<(), CdpError> {
+        self.come_forward().await?;
         let count = click_count.max(1);
         let btn = button.as_cdp_str();
         let mut rng = Rng::new();
@@ -833,6 +1165,7 @@ impl TargetSession {
         delta_x: f64,
         delta_y: f64,
     ) -> Result<(), CdpError> {
+        self.come_forward().await?;
         let _ = self
             .send(
                 "Input.dispatchMouseEvent",
@@ -852,6 +1185,7 @@ impl TargetSession {
     /// `F5`, ...) or a single character found on a US keyboard (`a`, `A`, `?`).
     /// Fails with `CdpError::UnsupportedKey` for anything else.
     pub async fn press_key(&self, key_name: &str) -> Result<(), CdpError> {
+        self.come_forward().await?;
         if let Some(named) = named_key(key_name) {
             return self.press_named(named).await;
         }
@@ -906,6 +1240,7 @@ impl TargetSession {
     /// `delay_ms` is the pace: the average pause between two keys. The actual pauses
     /// vary around it and are longer after a word, and no two keys are held equally long.
     pub async fn human_type(&self, text: &str, delay_ms: u64) -> Result<(), CdpError> {
+        self.come_forward().await?;
         let mut rhythm = (
             Typing::at(Duration::from_millis(delay_ms.max(10))),
             Rng::new(),
@@ -1021,6 +1356,112 @@ impl TargetSession {
             .await?;
         Ok(())
     }
+}
+
+/// The commands that give a page the parts of a profile `scope` asks for, in the order
+/// they are sent. Timezone, locale and core count are always among them.
+///
+/// They hold for the page they are sent to and for as long as the session they were sent
+/// through stays attached to it.
+pub fn override_commands(
+    ov: &ContextOverride,
+    scope: OverrideScope,
+) -> Result<Vec<(&'static str, Value)>, CdpError> {
+    let mut commands = Vec::new();
+    if scope.user_agent {
+        commands.push((
+            "Emulation.setUserAgentOverride",
+            json!({
+                "userAgent": ov.user_agent,
+                "acceptLanguage": ov.accept_language,
+                "platform": ov.platform,
+                // Without the metadata the browser drops its `Sec-CH-UA` headers.
+                "userAgentMetadata": serde_json::to_value(&ov.user_agent_metadata)?
+            }),
+        ));
+    }
+    if scope.device_metrics {
+        commands.push((
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": ov.viewport_width,
+                "height": ov.viewport_height,
+                "screenWidth": ov.screen_width,
+                "screenHeight": ov.screen_height,
+                "deviceScaleFactor": ov.device_scale_factor,
+                "mobile": false
+            }),
+        ));
+    }
+    commands.push((
+        "Emulation.setTimezoneOverride",
+        json!({ "timezoneId": ov.timezone }),
+    ));
+    commands.push((
+        "Emulation.setLocaleOverride",
+        json!({ "locale": ov.locale }),
+    ));
+    commands.push((
+        "Emulation.setHardwareConcurrencyOverride",
+        json!({ "hardwareConcurrency": ov.hardware_concurrency }),
+    ));
+    Ok(commands)
+}
+
+/// Whether a session said it has no frame of the id it was asked about: the frame is in
+/// another process, or nowhere.
+fn is_no_such_frame(err: &CdpError) -> bool {
+    matches!(err, CdpError::Protocol { message, .. } if message.contains("No frame"))
+}
+
+/// Lists a frame tree as `Page.getFrameTree` gives it, parents first. `parent` overrides
+/// the parent of the tree's root, which a session only knows for frames of its process.
+fn collect_frames(
+    tree: &Value,
+    parent: Option<&str>,
+    session_id: &str,
+    out: &mut Vec<ReachableFrame>,
+) {
+    let frame = &tree["frame"];
+    let Some(frame_id) = frame["id"].as_str() else {
+        return;
+    };
+    let text = |key: &str| frame[key].as_str().unwrap_or_default().to_string();
+    out.push(ReachableFrame {
+        info: FrameInfo {
+            frame_id: frame_id.to_string(),
+            parent_id: parent.or(frame["parentId"].as_str()).map(str::to_string),
+            url: text("url"),
+            name: text("name"),
+            rect: None,
+        },
+        session_id: session_id.to_string(),
+    });
+    for child in tree["childFrames"].as_array().into_iter().flatten() {
+        collect_frames(child, None, session_id, out);
+    }
+}
+
+/// The upright rectangle around a quad given as `x1, y1, ..., x4, y4`. A frame that is
+/// rotated or skewed has no rectangle of its own.
+fn rect_around(quad: &[f64]) -> Option<FrameRect> {
+    if quad.len() != 8 {
+        return None;
+    }
+    let span = |offset: usize| {
+        let values = || quad.iter().skip(offset).step_by(2).copied();
+        (
+            values().fold(f64::INFINITY, f64::min),
+            values().fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    let ((left, right), (top, bottom)) = (span(0), span(1));
+    Some(FrameRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
 }
 
 /// Reports a value the browser refused as such; any other failure is passed through.
@@ -1201,6 +1642,92 @@ mod tests {
         assert_eq!(named_key("Space").map(|k| k.code), Some("Space"));
         assert_eq!(named_key("NoSuchKey"), None);
         assert_eq!(named_key("enter"), None);
+    }
+
+    #[test]
+    fn a_frame_tree_is_listed_parents_first() {
+        let tree = json!({
+            "frame": { "id": "ROOT", "url": "https://a.example/", "name": "" },
+            "childFrames": [
+                {
+                    "frame": { "id": "A", "parentId": "ROOT", "url": "https://a.example/a", "name": "left" },
+                    "childFrames": [
+                        { "frame": { "id": "A1", "parentId": "A", "url": "about:blank" } }
+                    ]
+                },
+                { "frame": { "id": "B", "parentId": "ROOT", "url": "https://a.example/b" } }
+            ]
+        });
+        let mut frames = Vec::new();
+        collect_frames(&tree, None, "S", &mut frames);
+        let listed: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                (
+                    frame.info.frame_id.as_str(),
+                    frame.info.parent_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("ROOT", None),
+                ("A", Some("ROOT")),
+                ("A1", Some("A")),
+                ("B", Some("ROOT"))
+            ]
+        );
+        assert_eq!(frames[1].info.name, "left");
+        assert!(frames.iter().all(|frame| frame.session_id == "S"));
+
+        // The root of a frame from another process is told where it hangs.
+        let elsewhere = json!({ "frame": { "id": "X", "url": "https://b.example/" } });
+        collect_frames(&elsewhere, Some("A"), "S2", &mut frames);
+        let last = frames.last().unwrap();
+        assert_eq!(last.info.parent_id.as_deref(), Some("A"));
+        assert_eq!(last.session_id, "S2");
+    }
+
+    #[test]
+    fn a_quad_is_given_as_the_rectangle_around_it() {
+        let upright = [10.0, 20.0, 110.0, 20.0, 110.0, 70.0, 10.0, 70.0];
+        assert_eq!(
+            rect_around(&upright),
+            Some(FrameRect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 50.0
+            })
+        );
+        // Turned by a quarter: the corners come in another order.
+        let turned = [60.0, 0.0, 60.0, 100.0, 10.0, 100.0, 10.0, 0.0];
+        assert_eq!(
+            rect_around(&turned),
+            Some(FrameRect {
+                x: 10.0,
+                y: 0.0,
+                width: 50.0,
+                height: 100.0
+            })
+        );
+        assert_eq!(rect_around(&[1.0, 2.0]), None);
+        let fine = FrameRect {
+            x: 54.79999923706055,
+            y: 215.1999969482422,
+            width: 200.00000381469727,
+            height: 80.0,
+        };
+        assert_eq!(
+            fine.rounded(),
+            FrameRect {
+                x: 54.8,
+                y: 215.2,
+                width: 200.0,
+                height: 80.0
+            }
+        );
     }
 
     #[test]

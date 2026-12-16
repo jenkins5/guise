@@ -26,7 +26,7 @@ use tracing::{debug, info};
 use crate::dialogs::{Dialog, DialogLog, DialogPolicy, reading_time};
 use crate::error::CdpError;
 use crate::resources::ResourceType;
-use crate::transport::{CdpEvent, CdpTransport};
+use crate::transport::{CdpEvent, CdpTransport, Posted};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -37,8 +37,13 @@ const WATCHED_EVENTS: &[&str] = &[
     "Target.attachedToTarget",
     "Target.detachedFromTarget",
     "Page.javascriptDialogOpening",
+    "Page.frameNavigated",
     "Fetch.requestPaused",
 ];
+
+/// What a renderer process takes from one session only, and refuses from the others
+/// that share the process ("Another locale override is already in effect").
+const ONE_PER_PROCESS: &str = "Emulation.setLocaleOverride";
 
 /// What holds for the pages of one browser context, popups and frames included.
 #[derive(Debug, Clone, Default)]
@@ -47,6 +52,11 @@ pub struct PageRules {
     pub dialogs: DialogPolicy,
     /// The kinds of requests that are refused.
     pub blocked_resources: Vec<ResourceType>,
+    /// Commands every page the context gets from now on is sent before it starts: the
+    /// identity a page is given one at a time (see
+    /// [`override_commands`](crate::override_commands)). Pages the context has already
+    /// are not sent them.
+    pub setup: Vec<(&'static str, Value)>,
 }
 
 /// What was noted about the pages of one browser context.
@@ -142,6 +152,7 @@ impl Pages {
             "Page.javascriptDialogOpening" => {
                 self.on_dialog(event.session_id.as_deref()?, &event.params)
             }
+            "Page.frameNavigated" => self.on_navigated(event.session_id.as_deref()?, &event.params),
             "Fetch.requestPaused" => self.on_request(event.session_id.as_deref()?, &event.params),
             _ => None,
         }
@@ -165,6 +176,13 @@ impl Pages {
             debug!(session_id, target_id, ?kind, browser_context_id, "minding");
             if kind == Kind::Page {
                 steps.push(Step::now("Page.enable"));
+                // Before it runs anything: a popup is to be who its opener is.
+                if let Some(context) = self.contexts.get(browser_context_id) {
+                    let setup = context.rules.setup.iter();
+                    steps.extend(
+                        setup.map(|(method, params)| Step::with(method, Some(params.clone()))),
+                    );
+                }
             }
             steps.extend(self.blocking_steps(browser_context_id));
             self.sessions
@@ -252,6 +270,32 @@ impl Pages {
                 steps: steps(),
             })
             .collect()
+    }
+
+    /// A page that has gone to another document is told its locale once more.
+    ///
+    /// A window a page opens starts in the process of its opener, which has the locale
+    /// from the opener already and takes it from nobody else. Nothing is kept for the
+    /// window itself then, and when it moves on to another site, and with that to
+    /// another process, it would be left with the browser's own locale for good. This
+    /// is too late for what the first document there reads while it loads.
+    fn on_navigated(&self, session_id: &str, params: &Value) -> Option<Work> {
+        if !params["frame"]["parentId"].is_null() {
+            return None;
+        }
+        let page = self.minded.get(session_id)?;
+        let context = self.contexts.get(&page.browser_context_id)?;
+        let steps: Vec<Step> = context
+            .rules
+            .setup
+            .iter()
+            .filter(|(method, _)| *method == ONE_PER_PROCESS)
+            .map(|(method, params)| Step::with(method, Some(params.clone())))
+            .collect();
+        (page.kind == Kind::Page && !steps.is_empty()).then(|| Work {
+            session_id: session_id.to_string(),
+            steps,
+        })
     }
 
     fn on_dialog(&mut self, session_id: &str, params: &Value) -> Option<Work> {
@@ -440,8 +484,21 @@ impl Drop for PageMinder {
     }
 }
 
+/// Sends the steps of a piece of work in their order, without waiting for the answer to
+/// one before sending the next.
+///
+/// A window opened for another site without an opener answers nothing at all until it
+/// is let go: waiting for it to take note of each step would keep it, and the step that
+/// lets it go, waiting for the full time allowed. What is sent ahead of that step is
+/// still in effect before the page runs anything.
 async fn carry_out(transport: Weak<CdpTransport>, work: Work) {
+    let mut posted = Vec::new();
     for step in work.steps {
+        // A step for another session is not in line with the ones before it, and one
+        // that is to wait has nothing to be ahead of.
+        if step.through.is_some() || !step.after.is_zero() {
+            answers(&transport, &work.session_id, std::mem::take(&mut posted)).await;
+        }
         if !step.after.is_zero() {
             tokio::time::sleep(step.after).await;
         }
@@ -449,16 +506,40 @@ async fn carry_out(transport: Weak<CdpTransport>, work: Work) {
             return;
         };
         let session_id = step.through.as_deref().unwrap_or(&work.session_id);
-        let sent = transport
-            .send_command(Some(session_id), step.method, step.params, COMMAND_TIMEOUT)
-            .await;
-        // Carried on with all the same: a page is let go even if something could not be
-        // set up for it. A dialog or request that cannot be answered went away by itself,
-        // because its page was closed or left meanwhile.
-        if let Err(err) = sent {
-            debug!(session = %work.session_id, method = step.method, "not carried out: {err}");
+        match transport
+            .post_command(Some(session_id), step.method, step.params)
+            .await
+        {
+            Ok(sent) => posted.push((step.method, sent)),
+            Err(err) => not_carried_out(&work.session_id, step.method, &err),
         }
     }
+    answers(&transport, &work.session_id, posted).await;
+}
+
+/// Waits until everything that was sent is answered, for [`COMMAND_TIMEOUT`] in all.
+async fn answers(
+    transport: &Weak<CdpTransport>,
+    session_id: &str,
+    posted: Vec<(&'static str, Posted)>,
+) {
+    let deadline = tokio::time::Instant::now() + COMMAND_TIMEOUT;
+    for (method, sent) in posted {
+        let Some(transport) = transport.upgrade() else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Err(err) = transport.answer(sent, left).await {
+            not_carried_out(session_id, method, &err);
+        }
+    }
+}
+
+/// Carried on with all the same: a page is let go even if something could not be set up
+/// for it. A dialog or request that cannot be answered went away by itself, because its
+/// page was closed or left meanwhile.
+fn not_carried_out(session_id: &str, method: &str, err: &CdpError) {
+    debug!(session = %session_id, method, "not carried out: {err}");
 }
 
 #[cfg(test)]
@@ -695,6 +776,68 @@ mod tests {
         // What someone else attached to is theirs to give back.
         let foreign = pages.on_event(&attached_through("OTHER", "S5", "W2", "worker"));
         assert_eq!(methods(foreign), ["Runtime.runIfWaitingForDebugger"]);
+    }
+
+    #[test]
+    fn a_new_page_is_set_up_before_it_starts() {
+        let (mut pages, _) = pages_with(PageRules {
+            setup: vec![
+                (
+                    "Emulation.setTimezoneOverride",
+                    json!({ "timezoneId": "Asia/Tokyo" }),
+                ),
+                ("Emulation.setLocaleOverride", json!({ "locale": "ja-JP" })),
+            ],
+            ..Default::default()
+        });
+        let work = pages.on_event(&attached("S1", "T1", "page", true)).unwrap();
+        let sent: Vec<&str> = work.steps.iter().map(|step| step.method).collect();
+        assert_eq!(
+            sent,
+            [
+                "Page.enable",
+                "Emulation.setTimezoneOverride",
+                "Emulation.setLocaleOverride",
+                "Runtime.runIfWaitingForDebugger"
+            ]
+        );
+        assert_eq!(
+            work.steps[1].params,
+            Some(json!({ "timezoneId": "Asia/Tokyo" }))
+        );
+        // Where it goes, it is told again what a process takes from one session only.
+        let navigated = |session: &str, frame: Value| {
+            event(
+                Some(session),
+                "Page.frameNavigated",
+                json!({ "frame": frame }),
+            )
+        };
+        let moved = pages.on_event(&navigated("S1", json!({ "id": "T1", "url": "http://b/" })));
+        let moved = moved.unwrap();
+        assert_eq!(moved.steps.len(), 1);
+        assert_eq!(moved.steps[0].method, "Emulation.setLocaleOverride");
+        assert_eq!(moved.steps[0].params, Some(json!({ "locale": "ja-JP" })));
+        // Not for a frame in it, and not when heard through someone else's session.
+        let inner = json!({ "id": "F1", "parentId": "T1", "url": "http://b/frame" });
+        assert_eq!(pages.on_event(&navigated("S1", inner)), None);
+        let other = json!({ "id": "T1", "url": "http://b/" });
+        assert_eq!(pages.on_event(&navigated("S7", other)), None);
+        // A frame is part of its page, and a second session on a page changes nothing.
+        let frame = pages.on_event(&attached_through("S1", "S2", "T2", "iframe"));
+        assert_eq!(methods(frame), ["Runtime.runIfWaitingForDebugger"]);
+        assert_eq!(pages.on_event(&attached("S3", "T1", "page", false)), None);
+        // A page of a context nothing was said about gets none of it.
+        let other = json!({
+            "sessionId": "S9",
+            "targetInfo": { "targetId": "T9", "type": "page", "browserContextId": "ELSEWHERE" },
+            "waitingForDebugger": true
+        });
+        let elsewhere = pages.on_event(&event(None, "Target.attachedToTarget", other));
+        assert_eq!(
+            methods(elsewhere),
+            ["Page.enable", "Runtime.runIfWaitingForDebugger"]
+        );
     }
 
     #[test]

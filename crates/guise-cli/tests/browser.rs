@@ -889,6 +889,507 @@ fn sessions_of_one_browser_follow_each_their_own_exit() {
     );
 }
 
+/// Where, in what `/noting` notes, the date is that is written the way of a locale.
+const DATE_AS_WRITTEN: usize = 7;
+
+/// Whether a page is the one in front and has the keyboard.
+const IN_FRONT: &str = "[document.visibilityState, document.hasFocus()]";
+
+/// The id of the page of a session whose address ends in `ending`.
+fn page_at(server: &Server, session: &str, ending: &str) -> Option<String> {
+    server
+        .pages(session)
+        .iter()
+        .find(|page| {
+            page["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(ending))
+        })
+        .and_then(|page| page["page_id"].as_str().map(str::to_string))
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_session_has_tabs_and_the_windows_its_pages_open() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/first")).status, 200);
+
+    let pages = server.pages(&id);
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert_eq!(pages[0]["main"], true);
+    assert_eq!(pages[0]["title"], "/first");
+    assert_eq!(pages[0]["opener_id"], Value::Null);
+    let main = pages[0]["page_id"].as_str().unwrap().to_string();
+    // The page a session started with can be named like any other.
+    assert_eq!(
+        server.eval_in(&id, Some(&main), None, "document.title"),
+        "/first"
+    );
+
+    // A tab that is opened is blank, in front, and the same browser as the first.
+    let opened = server.request("POST", &format!("/v1/sessions/{id}/pages"), None);
+    assert_eq!(opened.status, 201, "{}", opened.text());
+    let tab = opened.json()["page_id"].as_str().unwrap().to_string();
+    let on_tab = |operation: &str| Server::on_page(&id, Some(&tab), operation);
+    assert_eq!(
+        server.eval_in(&id, Some(&tab), None, "location.href"),
+        "about:blank"
+    );
+    assert_eq!(
+        server.eval_in(&id, Some(&tab), None, IN_FRONT),
+        json!(["visible", true])
+    );
+    assert_eq!(server.eval(&id, IN_FRONT), json!(["hidden", false]));
+    let who = "[navigator.userAgent, navigator.language, screen.width, innerWidth, \
+               Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.hardwareConcurrency]";
+    assert_eq!(
+        server.eval_in(&id, Some(&tab), None, who),
+        server.eval(&id, who)
+    );
+
+    // Everything a session does, it does on the page that is named.
+    let went = server.request(
+        "POST",
+        &on_tab("navigate"),
+        Some(&json!({ "url": origin.url("/form") })),
+    );
+    assert_eq!(went.status, 200, "{}", went.text());
+    assert_eq!(went.json()["outcome"], "document");
+    assert_eq!(server.eval(&id, "document.title"), "/first");
+    let click = json!({ "action": "click", "x": 170, "y": 40 });
+    assert_eq!(
+        server
+            .request("POST", &on_tab("mouse"), Some(&click))
+            .status,
+        204
+    );
+    let typed = json!({ "action": "type", "text": "in a tab", "delay_ms": 20 });
+    assert_eq!(
+        server
+            .request("POST", &on_tab("keyboard"), Some(&typed))
+            .status,
+        204
+    );
+    assert_eq!(
+        server.eval_in(&id, Some(&tab), None, "document.getElementById('q').value"),
+        "in a tab"
+    );
+    let shot = server.request("GET", &on_tab("screenshot"), None);
+    assert_eq!(shot.status, 200);
+    assert!(png_size(&shot.body).is_some());
+    // A page in the back can still be looked at and read.
+    let shot = server.request("GET", &format!("/v1/sessions/{id}/screenshot"), None);
+    assert_eq!(shot.status, 200);
+    assert!(png_size(&shot.body).is_some());
+
+    // To be given input it has to come to the front, as a person would bring it. The
+    // browser never finishes a mouse event for a page in the back.
+    server.eval(
+        &id,
+        "addEventListener('click', () => { document.title = 'clicked'; }); 0",
+    );
+    let began = Instant::now();
+    let click = json!({ "action": "click", "x": 50, "y": 50 });
+    let clicked = server.request("POST", &format!("/v1/sessions/{id}/mouse"), Some(&click));
+    assert_eq!(clicked.status, 204, "{}", clicked.text());
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(server.eval(&id, "document.title"), "clicked");
+    assert_eq!(server.eval(&id, IN_FRONT), json!(["visible", true]));
+    assert_eq!(
+        server.eval_in(&id, Some(&tab), None, IN_FRONT),
+        json!(["hidden", false])
+    );
+    // Input to the page that is in front already does not show as a switch of tabs.
+    server.eval(
+        &id,
+        "for (const type of ['focus', 'blur']) addEventListener(type, () => { document.title += ' ' + type; }); \
+         document.addEventListener('visibilitychange', () => { document.title += ' visibility'; }); 0",
+    );
+    let press = json!({ "action": "press", "key": "a" });
+    for _ in 0..2 {
+        server.request("POST", &format!("/v1/sessions/{id}/keyboard"), Some(&press));
+        server.request("POST", &format!("/v1/sessions/{id}/mouse"), Some(&click));
+    }
+    assert_eq!(server.eval(&id, "document.title"), "clicked");
+
+    // A window a page opens is the session's too, and says who opened it.
+    server.eval(&id, "window.open('/popup'); 0");
+    assert!(eventually(Duration::from_secs(5), || {
+        page_at(&server, &id, "/popup").is_some()
+    }));
+    let popup = page_at(&server, &id, "/popup").unwrap();
+    let pages = server.pages(&id);
+    assert_eq!(pages.len(), 3, "{pages:?}");
+    assert_eq!(pages[0]["page_id"], main.as_str());
+    let listed = pages
+        .iter()
+        .find(|page| page["page_id"] == popup.as_str())
+        .unwrap();
+    assert_eq!(listed["opener_id"], main.as_str());
+    assert_eq!(listed["main"], false);
+    assert!(eventually(Duration::from_secs(5), || {
+        server.eval_in(&id, Some(&popup), None, "document.title") == "/popup"
+    }));
+    assert_eq!(
+        server.eval_in(&id, Some(&popup), None, who),
+        server.eval(&id, who)
+    );
+
+    // It can be closed, once.
+    let close =
+        |page: &str| server.request("DELETE", &format!("/v1/sessions/{id}/pages/{page}"), None);
+    assert_eq!(close(&popup).status, 204);
+    assert_eq!(close(&popup).status, 404);
+    let gone = server.request(
+        "POST",
+        &Server::on_page(&id, Some(&popup), "eval"),
+        Some(&json!({ "expression": "1" })),
+    );
+    assert_eq!(gone.status, 404, "{}", gone.text());
+    assert!(
+        gone.error().contains("not one of this session's pages"),
+        "{}",
+        gone.error()
+    );
+    // One a page closes itself is gone from the list as well.
+    server.eval(&id, "(() => { const w = window.open('/passing'); setTimeout(() => w.close(), 200); return 0; })()");
+    assert!(eventually(Duration::from_secs(5), || {
+        let pages = server.pages(&id);
+        pages.len() == 2 && page_at(&server, &id, "/passing").is_none()
+    }));
+
+    // The first page goes when the session does, not before.
+    let refused = close(&main);
+    assert_eq!(refused.status, 400);
+    assert!(
+        refused.error().contains("close the session"),
+        "{}",
+        refused.error()
+    );
+    assert_eq!(close("0123456789ABCDEF0123456789ABCDEF").status, 404);
+    // With the others gone it is the one in front again.
+    assert_eq!(server.pages(&id).len(), 2);
+    assert_eq!(close(&tab).status, 204);
+    assert_eq!(server.pages(&id).len(), 1);
+    assert_eq!(server.eval(&id, IN_FRONT), json!(["visible", true]));
+    assert_eq!(server.close(&id).status, 204);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn every_page_of_a_shared_session_is_who_the_session_is() {
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+    let with = |seed: u32, timezone: &str, locale: &str| {
+        let mut body = windows(seed);
+        body["generate_options"]["timezone"] = json!(timezone);
+        body["generate_options"]["locale"] = json!(locale);
+        body["dialogs"] = json!("dismiss");
+        body
+    };
+    // The browser is started for the first; the second is a guest in it.
+    let (host, first) = server.open(with(1, "Asia/Tokyo", "ja-JP"));
+    let (guest, second) = server.open(with(7, "Europe/Berlin", "de-DE"));
+    assert_eq!(first["browser_id"], second["browser_id"]);
+    assert_ne!(
+        first["profile"]["screen"]["width"], second["profile"]["screen"]["width"],
+        "the two seeds are meant to have different displays"
+    );
+    // What `/noting` notes while it loads, asked of a page afterwards.
+    let who = "[Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.language, \
+               screen.width, screen.height, innerWidth, navigator.userAgent, navigator.platform, \
+               new Date(0).toLocaleString(), navigator.hardwareConcurrency, devicePixelRatio]";
+    let noted = "JSON.parse(document.documentElement.dataset.noted)";
+
+    for id in [&host, &guest] {
+        assert_eq!(server.navigate(id, &origin.url("/noting")).status, 200);
+        let main = server.eval(id, who);
+        assert_eq!(
+            main[0],
+            if id == &host {
+                "Asia/Tokyo"
+            } else {
+                "Europe/Berlin"
+            }
+        );
+        assert_eq!(server.eval(id, noted), main);
+        // The most recent request for a path: the two sessions ask for the same ones.
+        let sent = |path: &str| {
+            let headers = origin.headers_of(path).expect("the request");
+            ["user-agent", "accept-language", "sec-ch-ua-platform"]
+                .map(|name| headers.get(name).cloned())
+        };
+        let as_main = sent("/noting");
+        assert!(as_main.iter().all(Option::is_some), "{as_main:?}");
+
+        // A tab that is opened, at once and after it has gone somewhere.
+        let opened = server.request("POST", &format!("/v1/sessions/{id}/pages"), None);
+        let tab = opened.json()["page_id"].as_str().unwrap().to_string();
+        assert_eq!(server.eval_in(id, Some(&tab), None, who), main);
+        let go = json!({ "url": origin.url_on_localhost("/noting?tab") });
+        let went = server.request(
+            "POST",
+            &Server::on_page(id, Some(&tab), "navigate"),
+            Some(&go),
+        );
+        assert_eq!(went.status, 200, "{}", went.text());
+        assert_eq!(server.eval_in(id, Some(&tab), None, noted), main);
+        assert_eq!(server.eval_in(id, Some(&tab), None, who), main);
+        assert_eq!(sent("/noting?tab"), as_main);
+
+        // A window a page opens, from its first moment.
+        server.eval(id, "window.open('/noting?popup'); 0");
+        assert!(eventually(Duration::from_secs(5), || {
+            page_at(&server, id, "/noting?popup").is_some()
+        }));
+        let popup = page_at(&server, id, "/noting?popup").unwrap();
+        assert!(eventually(Duration::from_secs(5), || {
+            server.eval_in(id, Some(&popup), None, "document.readyState") == "complete"
+        }));
+        assert_eq!(server.eval_in(id, Some(&popup), None, noted), main);
+        assert_eq!(server.eval_in(id, Some(&popup), None, who), main);
+        assert_eq!(sent("/noting?popup"), as_main);
+        // And it is answered the way the session answers.
+        assert_eq!(
+            server.eval_in(id, Some(&popup), None, "confirm('sure?')"),
+            false
+        );
+        // It stays who it is when it goes on to another site, with one exception: the
+        // process it started in has its locale from the opener and keeps none for the
+        // window, so the first document elsewhere loads with the browser's own way of
+        // writing a date. It is told again at once, and has it from then on.
+        let onward = |path: &str| {
+            let go = json!({ "url": origin.url_on_localhost(path) });
+            let went = server.request(
+                "POST",
+                &Server::on_page(id, Some(&popup), "navigate"),
+                Some(&go),
+            );
+            assert_eq!(went.status, 200, "{}", went.text());
+            server.eval_in(id, Some(&popup), None, noted)
+        };
+        let at_first = onward("/noting?onward");
+        for (at, value) in main.as_array().unwrap().iter().enumerate() {
+            if at != DATE_AS_WRITTEN {
+                assert_eq!(&at_first[at], value, "{at_first}");
+            }
+        }
+        assert!(eventually(Duration::from_secs(2), || {
+            server.eval_in(id, Some(&popup), None, who) == main
+        }));
+        assert_eq!(onward("/noting?further"), main);
+        assert_eq!(sent("/noting?further"), as_main);
+
+        // A window for another site that is cut off from its opener is a browser of
+        // its own making: nothing can be asked of it until it runs. It opens without
+        // delay all the same, and is told who it is before that.
+        let began = Instant::now();
+        let far = origin.url_on_localhost("/noting?apart");
+        server.eval(
+            id,
+            &format!("window.open('{far}', '_blank', 'noopener'); 0"),
+        );
+        assert!(eventually(Duration::from_secs(5), || {
+            page_at(&server, id, "/noting?apart").is_some()
+        }));
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            began.elapsed()
+        );
+        let apart = page_at(&server, id, "/noting?apart").unwrap();
+        assert!(eventually(Duration::from_secs(5), || {
+            server.eval_in(id, Some(&apart), None, "document.readyState") == "complete"
+        }));
+        assert_eq!(server.eval_in(id, Some(&apart), None, noted), main);
+        // Its first request is made up before it can be told anything. A browser that
+        // has its identity from the command line does not need telling; another one
+        // names its true platform in that one request.
+        let asked = sent("/noting?apart");
+        let told_at_launch = patched(if id == &host { &first } else { &second });
+        let compared = if told_at_launch { 3 } else { 2 };
+        assert_eq!(asked[..compared], as_main[..compared]);
+        let close = server.request("DELETE", &format!("/v1/sessions/{id}/pages/{apart}"), None);
+        assert_eq!(close.status, 204);
+        assert_eq!(server.pages(id).len(), 3);
+    }
+
+    // One session does not get at the pages of another.
+    let foreign = page_at(&server, &host, "/noting?further").unwrap();
+    let reach = server.request(
+        "POST",
+        &Server::on_page(&guest, Some(&foreign), "eval"),
+        Some(&json!({ "expression": "1" })),
+    );
+    assert_eq!(reach.status, 404, "{}", reach.text());
+    let close = server.request(
+        "DELETE",
+        &format!("/v1/sessions/{guest}/pages/{foreign}"),
+        None,
+    );
+    assert_eq!(close.status, 404);
+    assert_eq!(server.pages(&host).len(), 3);
+
+    // Closing a session takes all of its pages, and only its own.
+    assert_eq!(server.close(&guest).status, 204);
+    assert_eq!(server.pages(&host).len(), 3);
+    assert_eq!(
+        server.eval_in(&host, Some(&foreign), None, "document.title"),
+        "/noting"
+    );
+}
+
+/// The frame of a list whose address ends in `ending`, or that has the name.
+fn frame<'a>(frames: &'a [Value], ending: &str, name: &str) -> &'a Value {
+    frames
+        .iter()
+        .find(|frame| {
+            frame["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(ending))
+                && frame["name"] == name
+        })
+        .unwrap_or_else(|| panic!("no frame `{ending}` named `{name}` in {frames:?}"))
+}
+
+/// Checks where a frame is, to the pixel a display at 125% leaves open.
+fn assert_rect(frame: &Value, x: f64, y: f64, width: f64, height: f64) {
+    let rect = &frame["rect"];
+    for (side, expected) in [("x", x), ("y", y), ("width", width), ("height", height)] {
+        let found = rect[side].as_f64().unwrap_or(f64::NAN);
+        assert!(
+            (found - expected).abs() <= 1.0,
+            "{side} is {found}, not {expected}: {frame}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn frames_are_listed_read_and_clicked_into() {
+    let origin = Origin::start();
+    for mode in ["dedicated", "shared"] {
+        let server = Server::with_browser(&["--isolation", mode]);
+        let (id, created) = server.open(windows(1));
+        assert_eq!(server.navigate(&id, &origin.url("/nest")).status, 200);
+        let who = "[navigator.platform, navigator.userAgent, navigator.hardwareConcurrency, \
+                   Intl.DateTimeFormat().resolvedOptions().timeZone]";
+        let before = server.eval(&id, who);
+        assert!(eventually(Duration::from_secs(10), || server
+            .frames(&id, None)
+            .len()
+            == 5));
+
+        // The page itself first, then its frames, each after the one it is in.
+        let frames = server.frames(&id, None);
+        let main = &frames[0];
+        assert_eq!(main["parent_id"], Value::Null);
+        assert_eq!(main["frame_id"], server.pages(&id)[0]["page_id"]);
+        // The page's place is the window, less the scroll bar a page this tall has.
+        let inside = server.eval(
+            &id,
+            "[document.documentElement.clientWidth, document.documentElement.clientHeight, innerWidth]",
+        );
+        let (width, height) = (inside[0].as_f64().unwrap(), inside[1].as_f64().unwrap());
+        assert!(width < inside[2].as_f64().unwrap(), "{inside}");
+        assert_rect(main, 0.0, 0.0, width, height);
+        let near = frame(&frames, "/form", "near");
+        let unseen = frame(&frames, "/hello", "unseen");
+        let far = frame(&frames, "/nest-inner", "");
+        let deep = frame(&frames, "/form", "deep");
+        for (child, parent) in [(near, main), (unseen, main), (far, main), (deep, far)] {
+            assert_eq!(child["parent_id"], parent["frame_id"], "{mode}: {frames:?}");
+        }
+        let place = |frame: &Value| frames.iter().position(|other| other == frame).unwrap();
+        assert!(place(far) < place(deep));
+        // Where they are in the page: a border is not part of a frame, and one that is
+        // not shown is nowhere.
+        assert_rect(near, 40.0, 60.0, 360.0, 100.0);
+        assert_rect(far, 34.0, 164.0, 420.0, 160.0);
+        assert_rect(deep, 49.0, 189.0, 380.0, 100.0);
+        assert_eq!(unseen["rect"], Value::Null);
+
+        // Each is read in its own document, whatever site and process it is from.
+        let whereabouts = "[document.title, location.hostname, window.name, window === top]";
+        let read =
+            |frame: &Value| server.eval_in(&id, None, frame["frame_id"].as_str(), whereabouts);
+        assert_eq!(read(main), json!(["/nest", "127.0.0.1", "", true]));
+        assert_eq!(read(near), json!(["/form", "127.0.0.1", "near", false]));
+        assert_eq!(
+            read(unseen),
+            json!(["/hello", "127.0.0.1", "unseen", false])
+        );
+        assert_eq!(read(far), json!(["/nest-inner", "localhost", "", false]));
+        assert_eq!(read(deep), json!(["/form", "127.0.0.1", "deep", false]));
+
+        // Looking into its frames leaves the page who it was.
+        assert_eq!(server.eval(&id, who), before);
+
+        // The mouse and keyboard are the page's: a place in a frame is the frame's place
+        // plus the place in it. The field is at 20, 20 in `/form`, 300 by 40.
+        let field = "document.getElementById('q').value";
+        //
+        // A browser that is not told its display at launch has a pixel ratio set for
+        // each page of a shared session, and draws frames from other sites at another
+        // scale than it looks for them under the pointer: nothing gets into those.
+        let reaches_other_sites = patched(&created) || mode == "dedicated";
+        for (target, text) in [(deep, "typed deep down"), (near, "typed nearby")] {
+            if target == deep && !reaches_other_sites {
+                continue;
+            }
+            let x = target["rect"]["x"].as_f64().unwrap() + 170.0;
+            let y = target["rect"]["y"].as_f64().unwrap() + 40.0;
+            let click = json!({ "action": "click", "x": x, "y": y });
+            let clicked = server.request("POST", &format!("/v1/sessions/{id}/mouse"), Some(&click));
+            assert_eq!(clicked.status, 204, "{}", clicked.text());
+            let typed = json!({ "action": "type", "text": text, "delay_ms": 15 });
+            let typed =
+                server.request("POST", &format!("/v1/sessions/{id}/keyboard"), Some(&typed));
+            assert_eq!(typed.status, 204, "{}", typed.text());
+            assert_eq!(
+                server.eval_in(&id, None, target["frame_id"].as_str(), field),
+                text
+            );
+        }
+        if reaches_other_sites {
+            assert_eq!(
+                server.eval_in(&id, None, deep["frame_id"].as_str(), field),
+                "typed deep down"
+            );
+        }
+
+        // Places are in the window: they move when the page is scrolled.
+        server.eval(&id, "scrollTo(0, 50); 0");
+        let scrolled = server.frames(&id, None);
+        assert_rect(frame(&scrolled, "/form", "near"), 40.0, 10.0, 360.0, 100.0);
+        assert_rect(frame(&scrolled, "/form", "deep"), 49.0, 139.0, 380.0, 100.0);
+
+        // A frame that is not this page's is not found, and neither is one that is gone.
+        let absent = |frame_id: &str| {
+            let body = json!({ "expression": "1", "frame": frame_id });
+            server.request("POST", &format!("/v1/sessions/{id}/eval"), Some(&body))
+        };
+        let nowhere = absent("0123456789ABCDEF0123456789ABCDEF");
+        assert_eq!(nowhere.status, 404, "{}", nowhere.text());
+        assert!(
+            nowhere.error().contains("is not in this page"),
+            "{}",
+            nowhere.error()
+        );
+        assert_eq!(server.navigate(&id, &origin.url("/plain")).status, 200);
+        assert_eq!(absent(deep["frame_id"].as_str().unwrap()).status, 404);
+        assert_eq!(server.frames(&id, None).len(), 1);
+        // The session is none the worse for it.
+        assert_eq!(server.eval(&id, "document.title"), "/plain");
+    }
+}
+
 /// The cookie called `name`, which must be there.
 fn cookie<'a>(cookies: &'a [Value], name: &str) -> &'a Value {
     cookies
