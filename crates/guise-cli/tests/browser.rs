@@ -1,4 +1,5 @@
-//! End-to-end tests that drive a real browser through the HTTP API.
+//! End-to-end tests that drive a real browser through the HTTP API, and through the MCP
+//! tools that stand for it.
 //!
 //! They are ignored by default, because they need a Chromium on the machine:
 //!
@@ -13,10 +14,30 @@
 
 mod common;
 
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use common::{FakeProxy, Origin, Server, dead_end, eventually, png_size};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use common::{
+    Agent, FakeProxy, MCP_VERSION, Origin, Server, dead_end, eventually, http, png_size,
+    tool_error, tool_json, tool_text, with_mcp_meta,
+};
 use serde_json::{Value, json};
+
+/// Held by every test here for as long as it runs. They run side by side, each with
+/// browsers of its own, except for the one that measures how input is timed: a page on
+/// a busy machine gets its pointer positions late and several at once, whatever it was
+/// sent, so that test has the machine to itself.
+static MACHINE: RwLock<()> = RwLock::new(());
+
+fn alongside_others() -> RwLockReadGuard<'static, ()> {
+    MACHINE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn by_itself() -> RwLockWriteGuard<'static, ()> {
+    MACHINE.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn windows(seed: u32) -> Value {
     json!({ "generate_options": { "seed": seed, "platform": "windows" } })
@@ -29,6 +50,7 @@ fn patched(created: &Value) -> bool {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_session_navigates_evaluates_captures_and_closes() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
 
@@ -118,6 +140,7 @@ const IDENTITY: &str = r#"(async () => {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_dedicated_page_reports_what_its_profile_says() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, created) = server.open(json!({
@@ -194,6 +217,7 @@ fn a_dedicated_page_reports_what_its_profile_says() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_display_limit_reaches_the_page() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&["--max-browsers", "2"]);
     // Without a limit seed 2 is an iMac and seed 8 a Windows laptop on a 4K monitor.
@@ -220,6 +244,7 @@ fn a_display_limit_reaches_the_page() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn shared_sessions_keep_their_own_storage_and_display() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&["--isolation", "shared"]);
 
@@ -289,6 +314,7 @@ fn shared_sessions_keep_their_own_storage_and_display() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn navigation_reports_how_it_ended() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, _) = server.open(windows(1));
@@ -353,6 +379,7 @@ fn navigation_reports_how_it_ended() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn closing_a_session_interrupts_what_it_is_doing() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, _) = server.open(windows(1));
@@ -386,6 +413,7 @@ fn closing_a_session_interrupts_what_it_is_doing() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn mouse_and_keyboard_reach_the_page() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, _) = server.open(windows(1));
@@ -457,6 +485,7 @@ fn mean(values: &[f64]) -> f64 {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn input_arrives_the_way_a_hand_gives_it() {
+    let _machine = by_itself();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     // Seed 1 is a 1920x1080 laptop panel at 125%: a CSS pixel is a pixel and a quarter.
@@ -604,6 +633,7 @@ fn answers(dialogs: &[Value]) -> Vec<(&str, &str, bool)> {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_dialog_does_not_hold_up_the_session() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, _) = server.open(windows(1));
@@ -668,6 +698,7 @@ fn a_dialog_does_not_hold_up_the_session() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_dialog_in_a_popup_does_not_hold_up_the_page_that_opened_it() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, _) = server.open(windows(1));
@@ -701,6 +732,7 @@ fn a_dialog_in_a_popup_does_not_hold_up_the_page_that_opened_it() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn sessions_of_one_browser_answer_dialogs_each_their_own_way() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&["--isolation", "shared"]);
     let mut accepting = windows(1);
@@ -766,6 +798,7 @@ fn place_seen_by_the_page(server: &Server, id: &str) -> Value {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_profile_follows_where_its_traffic_leaves() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let proxy = FakeProxy::start();
     let server = Server::with_browser(&["--exit-lookup-url", &origin.url("/where")]);
@@ -858,6 +891,7 @@ fn a_profile_follows_where_its_traffic_leaves() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn sessions_of_one_browser_follow_each_their_own_exit() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let proxy = FakeProxy::start();
     let server = Server::with_browser(&[
@@ -911,6 +945,7 @@ fn page_at(server: &Server, session: &str, ending: &str) -> Option<String> {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_session_has_tabs_and_the_windows_its_pages_open() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (id, _) = server.open(windows(1));
@@ -1084,6 +1119,7 @@ fn a_session_has_tabs_and_the_windows_its_pages_open() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn every_page_of_a_shared_session_is_who_the_session_is() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&["--isolation", "shared"]);
     let with = |seed: u32, timezone: &str, locale: &str| {
@@ -1273,6 +1309,7 @@ fn assert_rect(frame: &Value, x: f64, y: f64, width: f64, height: f64) {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn frames_are_listed_read_and_clicked_into() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     for mode in ["dedicated", "shared"] {
         let server = Server::with_browser(&["--isolation", mode]);
@@ -1408,6 +1445,7 @@ fn sent_cookies(server: &Server, origin: &Origin, id: &str) -> String {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn cookies_can_be_read_carried_to_another_session_and_cleared() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let (first, _) = server.open(windows(1));
@@ -1479,6 +1517,7 @@ fn cookies_can_be_read_carried_to_another_session_and_cleared() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn sessions_of_one_browser_keep_their_cookies_apart() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&["--isolation", "shared"]);
     let (first, one) = server.open(windows(1));
@@ -1523,6 +1562,7 @@ fn asked_for(origin: &Origin, path: &str) -> bool {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn blocked_kinds_of_resources_are_never_asked_for() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[]);
     let mut lean = windows(1);
@@ -1592,6 +1632,7 @@ fn blocked_kinds_of_resources_are_never_asked_for() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn sessions_of_one_browser_block_each_their_own_kinds() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let server = Server::with_browser(&[
         "--isolation",
@@ -1665,6 +1706,7 @@ fn sessions_of_one_browser_block_each_their_own_kinds() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_persistent_profile_keeps_its_storage_between_sessions() {
+    let _machine = alongside_others();
     let origin = Origin::start();
     let root = tempfile::tempdir().unwrap();
     let server = Server::with_browser(&["--profile-root", root.path().to_str().unwrap()]);
@@ -1712,6 +1754,7 @@ fn a_persistent_profile_keeps_its_storage_between_sessions() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_proxy_gets_decoded_credentials_and_failures_are_explained() {
+    let _machine = alongside_others();
     let proxy = FakeProxy::start();
     let server = Server::with_browser(&[]);
 
@@ -1758,6 +1801,7 @@ fn a_proxy_gets_decoded_credentials_and_failures_are_explained() {
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_full_pool_turns_requests_away_and_shutdown_leaves_nothing_behind() {
+    let _machine = alongside_others();
     let mut server = Server::with_browser(&["--max-browsers", "1", "--acquire-timeout-secs", "1"]);
     let (first, _) = server.open(windows(1));
 
@@ -1780,5 +1824,516 @@ fn a_full_pool_turns_requests_away_and_shutdown_leaves_nothing_behind() {
         server.profile_dirs().is_empty(),
         "{:?}",
         server.profile_dirs()
+    );
+}
+
+/// Calls a tool on one session and returns the JSON it answered with.
+fn tool(agent: &mut Agent, name: &str, session: &str, mut arguments: Value) -> Value {
+    arguments["session_id"] = json!(session);
+    tool_json(&agent.call(name, arguments))
+}
+
+/// Evaluates an expression through the `evaluate` tool.
+fn evaluated(agent: &mut Agent, session: &str, expression: &str) -> Value {
+    tool(
+        agent,
+        "evaluate",
+        session,
+        json!({ "expression": expression }),
+    )["value"]
+        .clone()
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn an_agent_drives_a_session_with_mcp_tools() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let mut agent = Agent::with_browser(&[]);
+
+    // A session is summed up for the model: who the browser is, not its whole profile.
+    let opened = tool_json(&agent.call(
+        "session_open",
+        json!({
+            "seed": 7, "timezone": "Asia/Tokyo", "locale": "ja-JP",
+            "dialogs": "dismiss", "blocked_resource_types": ["media"],
+        }),
+    ));
+    let id = opened["session_id"]
+        .as_str()
+        .expect("a session id")
+        .to_string();
+    let id = id.as_str();
+    assert_eq!(opened["identity"]["seed"], 7);
+    assert_eq!(opened["identity"]["timezone"], "Asia/Tokyo");
+    assert_eq!(opened["identity"]["locale"], "ja-JP");
+    assert_eq!(opened["blocked_resource_types"], json!(["media"]));
+    assert_eq!(opened["isolation_mode"], "dedicated");
+    assert!(opened.get("profile").is_none(), "{opened}");
+    let listed = tool_json(&agent.call("session_list", json!({})));
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed[0]["session_id"], id);
+
+    // Reading a page, the way the tool's description says to.
+    let loaded = tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "url": origin.url("/form") }),
+    );
+    assert_eq!(loaded["outcome"], "document");
+    assert_eq!(
+        evaluated(
+            &mut agent,
+            id,
+            "[document.title, Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.language]"
+        ),
+        json!(["/form", "Asia/Tokyo", "ja-JP"])
+    );
+    assert_eq!(
+        evaluated(
+            &mut agent,
+            id,
+            "new Promise(done => setTimeout(() => done(6 * 7), 20))"
+        ),
+        42
+    );
+
+    // Finding where something is, clicking it and typing into it. The field is 300 by 40
+    // inside its padding and border, and the patched browser shifts what it reports by a
+    // fraction of a pixel, as it does for every reader of a page's layout.
+    let field = evaluated(
+        &mut agent,
+        id,
+        "document.querySelector('#q').getBoundingClientRect().toJSON()",
+    );
+    let side = |name: &str| field[name].as_f64().expect("a number");
+    for (name, expected) in [("x", 20.0), ("y", 20.0), ("width", 308.0), ("height", 46.0)] {
+        assert!((side(name) - expected).abs() < 1.0, "{name} of {field}");
+    }
+    let clicked = agent.call(
+        "click",
+        json!({
+            "session_id": id,
+            "x": side("x") + side("width") / 2.0,
+            "y": side("y") + side("height") / 2.0,
+        }),
+    );
+    assert_eq!(tool_text(&clicked), "Clicked.");
+    let typed = agent.call(
+        "type_text",
+        json!({ "session_id": id, "text": "Grüße, guise!", "delay_ms": 5 }),
+    );
+    assert_eq!(tool_text(&typed), "Typed.");
+    let pressed = agent.call("press_key", json!({ "session_id": id, "key": "Backspace" }));
+    assert_eq!(tool_text(&pressed), "Pressed.");
+    assert_eq!(
+        evaluated(
+            &mut agent,
+            id,
+            "[document.documentElement.dataset.clicks, document.activeElement.id, \
+             document.getElementById('q').value]"
+        ),
+        json!(["1", "q", "Grüße, guise"])
+    );
+    let unknown_key = agent.call("press_key", json!({ "session_id": id, "key": "Hyper" }));
+    assert_eq!(tool_error(&unknown_key), "unsupported key `Hyper`");
+
+    // A picture of the window, at the size the page has.
+    let shot = agent.call("screenshot", json!({ "session_id": id }));
+    assert_eq!(shot["isError"], false, "{shot}");
+    assert_eq!(shot["content"][0]["type"], "image");
+    assert_eq!(shot["content"][0]["mimeType"], "image/png");
+    let png = BASE64
+        .decode(shot["content"][0]["data"].as_str().expect("image data"))
+        .expect("Base64");
+    let (width, height) = png_size(&png).expect("a PNG image");
+    let scale = opened["identity"]["screen"]["device_scale_factor"]
+        .as_f64()
+        .expect("a scale");
+    let inner = evaluated(&mut agent, id, "[innerWidth, innerHeight]");
+    assert!(
+        (f64::from(width) - inner[0].as_f64().unwrap() * scale).abs() <= 1.0
+            && (f64::from(height) - inner[1].as_f64().unwrap() * scale).abs() <= 1.0,
+        "{width}x{height} for {inner} at {scale}"
+    );
+
+    // A page with frames, taller than the window: hovering, scrolling, reading a frame.
+    tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "url": origin.url("/nest") }),
+    );
+    evaluated(
+        &mut agent,
+        id,
+        "document.body.addEventListener('mousemove', event => { \
+         document.documentElement.dataset.pointer = event.clientX + ',' + event.clientY; })",
+    );
+    let moved = agent.call("mouse_move", json!({ "session_id": id, "x": 700, "y": 30 }));
+    assert_eq!(tool_text(&moved), "Moved.");
+    assert_eq!(
+        evaluated(&mut agent, id, "document.documentElement.dataset.pointer"),
+        "700,30"
+    );
+    let scrolled = agent.call(
+        "scroll",
+        json!({ "session_id": id, "x": 700, "y": 30, "delta_y": 240 }),
+    );
+    assert_eq!(tool_text(&scrolled), "Scrolled.");
+    assert!(
+        eventually(Duration::from_secs(5), || evaluated(
+            &mut agent, id, "scrollY"
+        ) == 240),
+        "{}",
+        evaluated(&mut agent, id, "scrollY")
+    );
+    let frames = tool(&mut agent, "frame_list", id, json!({}));
+    let frames = frames["frames"].as_array().expect("frames");
+    let near = frame(frames, "/form", "near")["frame_id"]
+        .as_str()
+        .expect("a frame id");
+    assert_eq!(
+        tool(
+            &mut agent,
+            "evaluate",
+            id,
+            json!({ "expression": "[document.title, window.name]", "frame_id": near })
+        )["value"],
+        json!(["/form", "near"])
+    );
+    let no_frame = agent.call(
+        "evaluate",
+        json!({ "session_id": id, "expression": "1", "frame_id": "nowhere" }),
+    );
+    assert!(tool_error(&no_frame).contains("`nowhere`"), "{no_frame}");
+
+    // Tabs.
+    let tab = tool(&mut agent, "page_open", id, json!({}));
+    let tab = tab["page_id"].as_str().expect("a page id");
+    tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "page_id": tab, "url": origin.url("/hello"), "wait_until": "domcontentloaded" }),
+    );
+    assert_eq!(
+        tool(
+            &mut agent,
+            "evaluate",
+            id,
+            json!({ "page_id": tab, "expression": "document.title" })
+        )["value"],
+        "/hello"
+    );
+    assert_eq!(evaluated(&mut agent, id, "document.title"), "/nest");
+    let pages = tool(&mut agent, "page_list", id, json!({}));
+    let pages = pages["pages"].as_array().expect("pages");
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    let main = pages
+        .iter()
+        .find(|page| page["main"] == true)
+        .expect("a main page");
+    assert!(main["url"].as_str().unwrap().ends_with("/nest"), "{main}");
+    let main = main["page_id"].as_str().expect("a page id");
+    let closed = agent.call("page_close", json!({ "session_id": id, "page_id": tab }));
+    assert_eq!(tool_text(&closed), "Page closed.");
+    let again = agent.call("page_close", json!({ "session_id": id, "page_id": tab }));
+    assert!(tool_error(&again).contains(tab), "{again}");
+    let the_first = agent.call("page_close", json!({ "session_id": id, "page_id": main }));
+    assert!(
+        tool_error(&the_first).contains("close the session instead"),
+        "{the_first}"
+    );
+
+    // Cookies, those a script cannot see included.
+    tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "url": origin.url("/login") }),
+    );
+    assert_eq!(evaluated(&mut agent, id, "document.cookie"), "visit=first");
+    let cookies = tool(&mut agent, "cookies_get", id, json!({}))["cookies"].clone();
+    let cookies_list = cookies.as_array().expect("cookies");
+    assert_eq!(cookie(cookies_list, "sid")["httpOnly"], true);
+    assert_eq!(cookie(cookies_list, "visit")["value"], "first");
+    let cleared = agent.call("cookies_clear", json!({ "session_id": id }));
+    assert_eq!(tool_text(&cleared), "Cookies removed.");
+    assert_eq!(
+        tool(&mut agent, "cookies_get", id, json!({}))["cookies"],
+        json!([])
+    );
+    let half = agent.call(
+        "cookies_set",
+        json!({ "session_id": id, "cookies": [cookies[0], { "name": "lonely", "value": "1" }] }),
+    );
+    assert!(tool_error(&half).starts_with("cookie 1:"), "{half}");
+    assert_eq!(
+        tool(&mut agent, "cookies_get", id, json!({}))["cookies"],
+        json!([])
+    );
+    let restored = agent.call(
+        "cookies_set",
+        json!({ "session_id": id, "cookies": cookies }),
+    );
+    assert_eq!(tool_text(&restored), "Cookies added.");
+    tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "url": origin.url("/whoami") }),
+    );
+    let sent = evaluated(&mut agent, id, "document.body.innerText");
+    let sent = sent.as_str().expect("text");
+    assert!(
+        sent.contains("sid=abc123") && sent.contains("visit=first"),
+        "{sent}"
+    );
+
+    // A dialog is answered the way the session was opened, and listed.
+    assert_eq!(evaluated(&mut agent, id, "confirm('Delete it?')"), false);
+    let dialogs = tool(&mut agent, "dialog_list", id, json!({}));
+    assert_eq!(
+        answers(dialogs["dialogs"].as_array().expect("dialogs")),
+        [("confirm", "Delete it?", false)]
+    );
+
+    // What goes wrong is told in words, and the session goes on.
+    let refused = agent.call(
+        "navigate",
+        json!({ "session_id": id, "url": format!("http://{}/", dead_end()) }),
+    );
+    assert!(tool_error(&refused).contains("net::ERR_"), "{refused}");
+    let late = agent.call(
+        "navigate",
+        json!({ "session_id": id, "url": origin.url("/slow?ms=5000"), "timeout_ms": 300 }),
+    );
+    assert!(
+        tool_error(&late).contains("timed out after 300 ms"),
+        "{late}"
+    );
+    let thrown = agent.call(
+        "evaluate",
+        json!({ "session_id": id, "expression": "(() => { throw new Error('boom') })()" }),
+    );
+    assert!(tool_error(&thrown).contains("boom"), "{thrown}");
+    let nowhere = agent.call("session_open", json!({ "timezone": "Mars/Olympus_Mons" }));
+    assert!(
+        tool_error(&nowhere).contains("Mars/Olympus_Mons"),
+        "{nowhere}"
+    );
+    assert_eq!(evaluated(&mut agent, id, "1 + 1"), 2);
+
+    // Closed means gone, and says so.
+    let closed = agent.call("session_close", json!({ "session_id": id }));
+    assert_eq!(tool_text(&closed), "Session closed.");
+    assert_eq!(tool_json(&agent.call("session_list", json!({}))), json!([]));
+    let gone = agent.call("evaluate", json!({ "session_id": id, "expression": "1" }));
+    assert_eq!(tool_error(&gone), format!("session {id} not found"));
+    assert!(
+        eventually(Duration::from_secs(10), || agent.profile_dirs().is_empty()),
+        "{:?}",
+        agent.profile_dirs()
+    );
+
+    // A session that is still open when the client goes away ends with it.
+    tool_json(&agent.call("session_open", json!({})));
+    assert_eq!(agent.profile_dirs().len(), 1);
+    assert_eq!(agent.close(), Some(0), "{}", agent.log());
+    assert!(
+        agent.profile_dirs().is_empty(),
+        "{:?}",
+        agent.profile_dirs()
+    );
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_tool_call_that_is_cancelled_gives_its_session_back() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let mut agent = Agent::with_browser(&[]);
+    let opened = tool_json(&agent.call("session_open", json!({})));
+    let id = opened["session_id"]
+        .as_str()
+        .expect("a session id")
+        .to_string();
+    let id = id.as_str();
+    tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "url": origin.url("/hello") }),
+    );
+
+    // A page that takes a minute to answer. The call is on its way while others are
+    // answered: the list shows its session busy.
+    let slow = agent.send(
+        "tools/call",
+        with_mcp_meta(json!({
+            "name": "navigate",
+            "arguments": { "session_id": id, "url": origin.url("/slow?ms=60000"), "timeout_ms": 120_000 },
+        })),
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            tool_json(&agent.call("session_list", json!({})))[0]["busy"] == true
+        }),
+        "{}",
+        agent.log()
+    );
+
+    let cancelled = Instant::now();
+    agent.notify(
+        "notifications/cancelled",
+        json!({ "requestId": slow, "reason": "the user changed their mind" }),
+    );
+    // The session is free at once, on the page it was showing: the navigation was
+    // given up, not left to finish.
+    assert_eq!(evaluated(&mut agent, id, "document.title"), "/hello");
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        cancelled.elapsed()
+    );
+    tool(
+        &mut agent,
+        "navigate",
+        id,
+        json!({ "url": origin.url("/form") }),
+    );
+    assert_eq!(evaluated(&mut agent, id, "document.title"), "/form");
+
+    // And nothing was said about the call that was cancelled.
+    assert_eq!(agent.next(Duration::from_millis(500)), None);
+
+    // A call that is running when the client goes away does not keep the process.
+    agent.send(
+        "tools/call",
+        with_mcp_meta(json!({
+            "name": "navigate",
+            "arguments": { "session_id": id, "url": origin.url("/slow?ms=60000"), "timeout_ms": 120_000 },
+        })),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let closing = Instant::now();
+    assert_eq!(agent.close(), Some(0), "{}", agent.log());
+    assert!(
+        closing.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        closing.elapsed()
+    );
+    assert!(
+        agent.profile_dirs().is_empty(),
+        "{:?}",
+        agent.profile_dirs()
+    );
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn mcp_over_http_and_the_api_are_two_faces_of_the_same_sessions() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+    let call = |name: &str, session: &str, mut arguments: Value| {
+        arguments["session_id"] = json!(session);
+        tool_json(&server.mcp_call(name, arguments))
+    };
+
+    // Opened as a tool, there for the API.
+    let opened = tool_json(&server.mcp_call("session_open", json!({ "seed": 11 })));
+    let id = opened["session_id"].as_str().expect("a session id");
+    assert_eq!(opened["isolation_mode"], "shared");
+    assert_eq!(server.summary(id)["profile_seed"], 11);
+
+    // What one face does, the other sees.
+    assert_eq!(server.navigate(id, &origin.url("/hello")).status, 200);
+    assert_eq!(
+        call("evaluate", id, json!({ "expression": "document.title" }))["value"],
+        "/hello"
+    );
+    call("navigate", id, json!({ "url": origin.url("/form") }));
+    assert_eq!(server.eval(id, "document.title"), "/form");
+    let tab = call("page_open", id, json!({}));
+    let tab = tab["page_id"].as_str().expect("a page id");
+    assert!(
+        server
+            .pages(id)
+            .iter()
+            .any(|page| page["page_id"] == tab && page["main"] == false)
+    );
+
+    // The picture a tool returns is the one the API serves.
+    let shot = server.mcp_call("screenshot", json!({ "session_id": id }));
+    let png = BASE64
+        .decode(shot["content"][0]["data"].as_str().expect("image data"))
+        .expect("Base64");
+    let served = server.request("GET", &format!("/v1/sessions/{id}/screenshot"), None);
+    assert_eq!(png_size(&png), png_size(&served.body));
+    assert!(png_size(&png).is_some());
+
+    // A client of an earlier protocol version is served the same sessions.
+    let legacy = server.request_with(
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", "2025-11-25"),
+        ],
+        Some(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "session_list" },
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+    );
+    assert_eq!(legacy.status, 200, "{}", legacy.text());
+    assert_eq!(tool_json(&legacy.json()["result"])[0]["session_id"], id);
+
+    // A client that hangs up in the middle of a call has cancelled it.
+    let slow = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": with_mcp_meta(json!({
+            "name": "navigate",
+            "arguments": { "session_id": id, "url": origin.url("/slow?ms=60000"), "timeout_ms": 120_000 },
+        })),
+    })
+    .to_string();
+    let hung_up = http(
+        server.addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", MCP_VERSION),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "navigate"),
+        ],
+        Some(slow.as_bytes()),
+        Duration::from_millis(800),
+    );
+    assert!(hung_up.is_err(), "the page answered after all");
+    assert!(
+        eventually(Duration::from_secs(10), || server.summary(id)["busy"]
+            == false),
+        "{}",
+        server.log()
+    );
+    assert_eq!(server.eval(id, "document.title"), "/form");
+
+    // Closed as a tool, gone for the API.
+    assert_eq!(
+        tool_text(&server.mcp_call("session_close", json!({ "session_id": id }))),
+        "Session closed."
+    );
+    assert_eq!(server.navigate(id, &origin.url("/hello")).status, 404);
+    assert_eq!(
+        server.request("GET", "/v1/sessions", None).json(),
+        json!([])
     );
 }

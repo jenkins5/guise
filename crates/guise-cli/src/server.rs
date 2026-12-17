@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::access::{AccessPolicy, Denied, MIN_RECOMMENDED_TOKEN_LEN, UrlRefusal};
+use crate::mcp::{self, McpServer};
 
 /// How often idle and dead sessions are looked for.
 const REAP_INTERVAL: Duration = Duration::from_secs(2);
@@ -252,10 +253,9 @@ impl AppState {
     }
 }
 
-pub fn router(state: AppState) -> Router {
-    // Everything that touches a browser goes through the access check. `/health` stays
-    // open so that a liveness probe needs no credentials.
-    let api = Router::new()
+/// The API's routes, as they are once a request has been let in.
+fn api_routes() -> Router<AppState> {
+    Router::new()
         .route("/v1/profiles/generate", post(generate_profile))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/{id}/navigate", post(navigate_session))
@@ -303,6 +303,22 @@ pub fn router(state: AppState) -> Router {
                 .delete(clear_session_cookies),
         )
         .route("/v1/sessions/{id}", delete(delete_session))
+}
+
+/// The API as MCP tools. A tool call goes to the routes directly: whoever can make one
+/// has passed the access check, or is the process that started this one.
+fn mcp_server(state: &AppState) -> McpServer {
+    McpServer::new(
+        api_routes().with_state(state.clone()),
+        state.session_idle_ttl,
+    )
+}
+
+pub fn router(state: AppState) -> Router {
+    // Everything that touches a browser goes through the access check. `/health` stays
+    // open so that a liveness probe needs no credentials.
+    let api = api_routes()
+        .route("/mcp", mcp::endpoint(mcp_server(&state)))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_access,
@@ -426,6 +442,43 @@ pub async fn run_server(
 
     reaper_task.abort();
     serve_result
+}
+
+/// Serves one MCP client over this process's standard input and output, until the
+/// client closes the input or the process is told to stop. Every browser is closed on
+/// the way out.
+pub async fn run_mcp_stdio(pool: BrowserPool, session_idle_ttl: Duration, access: AccessPolicy) {
+    if access.allows_local_urls() {
+        warn!(
+            "local URLs are allowed: the MCP client can read this machine's files through file:// pages"
+        );
+    }
+    let state = AppState::new(pool, session_idle_ttl, access);
+    let server = mcp_server(&state);
+
+    let reaper_state = state.clone();
+    let reaper_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(REAP_INTERVAL);
+        loop {
+            interval.tick().await;
+            let _ = reaper_state.reap_sessions().await;
+        }
+    });
+
+    info!(
+        idle_ttl_secs = session_idle_ttl.as_secs(),
+        "guise MCP server ready on standard input and output"
+    );
+    tokio::select! {
+        () = mcp::serve_stdio(server, tokio::io::stdin(), tokio::io::stdout()) => {
+            info!("the client closed the input, closing browser sessions...");
+        }
+        signal = shutdown_signal() => {
+            info!(signal, "received shutdown signal, closing browser sessions...");
+        }
+    }
+    reaper_task.abort();
+    state.shutdown_all().await;
 }
 
 /// Resolves on the first request to stop: Ctrl-C, or on Unix also SIGTERM (`kill`,

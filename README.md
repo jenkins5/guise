@@ -12,7 +12,7 @@ A cross-platform, low-memory, high-concurrency stealth Chromium runtime written 
 | `crates/guise-proxy` | Embedded async local HTTP/CONNECT proxy bridge supporting authenticated HTTP and SOCKS5 (`ATYP=0x03` remote DNS) upstreams, domain blocking, traffic counters, and explained failures. |
 | `crates/guise-cdp` | Multiplexed stealth CDP client over a single WebSocket (`flatten: true`), blocking `Runtime.enable` at the transport boundary, evaluating scripts in isolated worlds, and dispatching realistic mouse/keyboard input. |
 | `crates/guise-pool` | Cross-platform Chromium process pool with binary capability probing, `Dedicated` vs `Shared` isolation modes, ephemeral or persistent `profile_dir`, zero-race `--remote-debugging-port=0` stderr discovery, and OS process-tree cleanup. |
-| `crates/guise-cli` | `guise` CLI (`doctor`, `profile`, `serve`) and Axum HTTP/JSON control API with automatic idle session TTL reaping. |
+| `crates/guise-cli` | `guise` CLI (`doctor`, `profile`, `serve`, `mcp`), the Axum HTTP/JSON control API with automatic idle session TTL reaping, and the same API as MCP tools for AI agents. |
 
 ## Quick Start
 
@@ -30,6 +30,9 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 # Optional: Shared multi-context mode for higher density at lower fidelity (see "Isolation Modes and Fidelity")
 GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
   cargo run -- serve --isolation shared --max-browsers 4 --max-contexts-per-browser 16
+
+# Or let an AI agent drive the browsers as MCP tools (see "MCP")
+GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 ```
 
 > Note: Launching stock Chrome/Chromium is refused by default because `--fingerprint` flags would be silently ignored. Pass `--allow-stock-chromium` only for non-stealth local testing.
@@ -61,6 +64,62 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
 | `POST /v1/sessions/{id}/cookies` | Add cookies, such as the ones another session's `GET` returned. |
 | `DELETE /v1/sessions/{id}/cookies` | Remove every cookie of the session. |
 | `DELETE /v1/sessions/{id}` | Dispose the `BrowserContext`, stop its proxy bridge, and release pool capacity. Does not wait for an operation running on the session (see [Operational Behaviour](#operational-behaviour)). |
+| `POST /mcp` | The calls above as tools of the Model Context Protocol (see [MCP](#mcp)). |
+
+## MCP
+
+An agent framework or a desktop assistant that speaks the [Model Context Protocol](https://modelcontextprotocol.io) can drive sessions as tools, with nothing written in between. There are two ways in, and both offer the same tools on the same sessions.
+
+**Started by the client** (`stdio`). The client runs `guise mcp` and talks to it through its pipes. In the configuration most clients read, that is:
+
+```json
+{
+  "mcpServers": {
+    "guise": {
+      "command": "/path/to/guise",
+      "args": ["mcp"],
+      "env": { "GUISE_BROWSER_PATH": "/path/to/fingerprint-chromium" }
+    }
+  }
+}
+```
+
+`guise mcp` takes the options of `serve` that are about browsers and sessions (`--isolation`, `--max-browsers`, `--profile-root`, `--block-resource-types`, `--exit-lookup-url`, `--headed`, ...), and none of those about the network: it listens nowhere. Its log goes to standard error; standard output carries protocol messages and nothing else. When the client closes the pipe, or the process gets `SIGINT`, `SIGTERM` or `SIGHUP`, every browser is closed before it exits.
+
+**On a running server** (Streamable HTTP). `guise serve` answers MCP at `POST /mcp`, behind the same token as the rest of the API. Point a client at `http://127.0.0.1:8787/mcp` and, if the server has a token, have it send `Authorization: Bearer <TOKEN>`. Sessions opened this way are the API's sessions: `GET /v1/sessions` lists them, and either side can act on them.
+
+| Tool | Does | HTTP call it stands for |
+| :--- | :--- | :--- |
+| `session_open` | Start a session; returns its `session_id` and a summary of who the browser says it is. Takes `proxy`, `platform`, `timezone`, `locale`, `seed`, `profile_dir`, `dialogs`, `blocked_resource_types`, `blocked_domains`. | `POST /v1/sessions` |
+| `session_list` | The open sessions. | `GET /v1/sessions` |
+| `session_close` | Close a session. | `DELETE /v1/sessions/{id}` |
+| `navigate` | Load a URL and wait (`wait_until`, `timeout_ms`). | `POST .../navigate` |
+| `evaluate` | Evaluate JavaScript in the page, or in a frame (`frame_id`), and return the value. This is how a page is read. | `POST .../eval` |
+| `screenshot` | A PNG of the window, as an image for the model. | `GET .../screenshot` |
+| `click`, `mouse_move`, `scroll` | Click at a point, move the pointer there, or turn the wheel. | `POST .../mouse` |
+| `type_text`, `press_key` | Type text, or press one key. | `POST .../keyboard` |
+| `page_list`, `page_open`, `page_close` | The session's tabs and windows. | `.../pages` |
+| `frame_list` | The frames of a page and where each is. | `GET .../frames` |
+| `cookies_get`, `cookies_set`, `cookies_clear` | The session's cookies. | `.../cookies` |
+| `dialog_list` | The dialogs that were answered. | `GET .../dialogs` |
+
+Every tool but the first two takes the `session_id`; those that act on a page take an optional `page_id` for a page other than the one the session started with. A tool does what its HTTP call does, with the same checks and the same limits (see the sections on each).
+
+- **Failures are told to the model.** A session that is gone, a page that did not load, a URL that is not allowed, an argument of the wrong kind: each comes back as the tool's result with `isError: true` and the sentence the API would have answered with, so that the model can correct itself and call again. Only what is not a tool call at all (an unknown tool, a malformed request) is a protocol error.
+- **Sessions outlive calls, not clients' patience.** A session that no tool has used for `--session-idle-ttl-secs` is closed: 1800 seconds under `guise mcp`, where a model thinks and its user reads between two calls, and 300 under `guise serve`. `0` keeps sessions until they are closed. The description of `session_open` tells the model which applies.
+- **Cancelling.** A client that gives up on a call (`notifications/cancelled` on `stdio`, hanging up on HTTP) gets the session back at once: a navigation that has not been answered yet is abandoned, as it is when an HTTP client drops the request (see [Navigation](#navigation)). Calls on different sessions run side by side; calls on one session take their turn. Over HTTP a `notifications/cancelled` from a client of an earlier version is accepted and changes nothing, because nothing ties it to the request it means: hang up instead.
+- **Protocol versions.** `2026-07-28` is served as that version defines it, without a handshake: every request names its version, `server/discover` describes the server, and nothing is kept between requests. Clients of `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05` begin with `initialize` and are served the same tools. A client that tries the new way first and falls back gets either.
+- **Over HTTP** every answer is one JSON object. The server never sends anything of its own accord, so there is no event stream: `GET` and `DELETE` on `/mcp` answer `405`, and no `Mcp-Session-Id` is given out. A request of version `2026-07-28` has to repeat in its headers (`MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` for a tool call) what its body says, or it answers `400`. A request that carries an `Origin` other than the server's own answers `403`: only a browser sends one, and a web page has no business here.
+
+What this does not do:
+
+- It offers tools only: no MCP resources, prompts or notifications. The tool list never changes while a server runs.
+- `session_open` generates the session's fingerprint from the arguments above. A hand-written `profile` and the less common `generate_options` are for the HTTP API.
+- Sessions do not belong to the client that opened them. Over HTTP, whoever has the token sees and can use every session, as with the rest of the API.
+- There is no raw DevTools connection for Playwright or Puppeteer to attach to. Both turn on `Runtime.enable`, which is the very thing pages detect and `guise` keeps off.
+- Nothing limits how often tools are called, other than the pool's capacity and one call at a time per session.
+
+What a page says reaches the model: text read with `evaluate` and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
 
 ## Isolation Modes and Fidelity
 
@@ -378,12 +437,13 @@ curl -X POST http://127.0.0.1:8787/v1/sessions \
 
 A session is a browser running on the host with the rights of the user who started `guise`, so the control API is as sensitive as a shell on that machine.
 
-- **Authentication.** `--api-token <TOKEN>` (or `GUISE_API_TOKEN`) makes every `/v1` request require `Authorization: Bearer <TOKEN>`; anything else answers `401`. `GET /health` stays open for liveness probes. Use a long random token (`openssl rand -hex 32`); prefer the environment variable, since command-line arguments are visible to other users of the machine. Traffic is plain HTTP: put a TLS-terminating proxy in front when the token crosses a network.
+- **Authentication.** `--api-token <TOKEN>` (or `GUISE_API_TOKEN`) makes every `/v1` and `/mcp` request require `Authorization: Bearer <TOKEN>`; anything else answers `401`. `GET /health` stays open for liveness probes. Use a long random token (`openssl rand -hex 32`); prefer the environment variable, since command-line arguments are visible to other users of the machine. Traffic is plain HTTP: put a TLS-terminating proxy in front when the token crosses a network.
 - **Non-loopback addresses need a token.** `guise serve --bind 0.0.0.0:8787` without one refuses to start. `--allow-unauthenticated` overrides that for networks you fully trust.
 - **Loopback without a token** (the default) answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`; another `Host` answers `403`. That stops a web page open in a browser on the same machine from reaching the API through DNS rebinding. Behind a reverse proxy or port forward that sends another host name, set a token.
 - **Web URLs only.** Sessions navigate to `http`, `https`, `data`, `blob` and `javascript` URLs and `about:blank`. `file://`, `view-source:`, `chrome://` and custom protocols answer `403`, because they read the host's files, expose browser internals or launch installed applications. `--allow-local-urls` lifts this and lets API clients read local files.
 - **Downloads are not saved.** The browser is told to refuse them; otherwise they would land in the downloads folder of the user running `guise`.
 - **Profiles stay under `--profile-root`** (see [Persistent profiles](#persistent-profiles)).
+- **`guise mcp` has no network face.** Whoever starts it is its only client. The limits on what sessions may reach (web URLs only, profiles under `--profile-root`) apply to its tools as they do to the API.
 
 What this does not cover: each browser's DevTools port and each session's proxy bridge listen on `127.0.0.1` without credentials, so other local users of a shared machine can reach them. Run `guise` on a host, container or VM that only you can log in to.
 
@@ -400,16 +460,16 @@ What this does not cover: each browser's DevTools port and each session's proxy 
 ## Development
 
 ```bash
-cargo test --workspace                     # unit tests, and the CLI and API tests that need no browser
+cargo test --workspace                     # unit tests, and the CLI, API and MCP tests that need no browser
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 
-# End-to-end tests that drive a real browser through the HTTP API
+# End-to-end tests that drive a real browser through the HTTP API and the MCP tools
 GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
   cargo test -p guise-cli --test browser -- --ignored
 ```
 
-The end-to-end tests are ignored by default because they need a Chromium on the machine. Without `GUISE_BROWSER_PATH` they use the first installed Chrome or Chromium; what only the patched browser can do (the claimed platform, GPU and memory) is then not checked. Each test starts a `guise serve` of its own on a free loopback port, with local stand-ins for the web site and the proxy, and stops it when it ends.
+The end-to-end tests are ignored by default because they need a Chromium on the machine. Without `GUISE_BROWSER_PATH` they use the first installed Chrome or Chromium; what only the patched browser can do (the claimed platform, GPU and memory) is then not checked. Each test starts a `guise serve` of its own on a free loopback port (or a `guise mcp` at the end of a pipe), with local stand-ins for the web site and the proxy, and stops it when it ends.
 
 ## License
 

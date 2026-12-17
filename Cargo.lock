@@ -437,6 +437,7 @@ name = "guise-cli"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "clap",
  "guise-cdp",
  "guise-pool",
@@ -446,6 +447,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",

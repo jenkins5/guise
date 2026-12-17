@@ -1,14 +1,16 @@
-//! Shared helpers for the integration tests: a `guise serve` process, a tiny HTTP client
-//! and the local servers the tests point browsers at. Everything is synchronous and uses
+//! Shared helpers for the integration tests: a `guise serve` process, a tiny HTTP client,
+//! a `guise mcp` process with a client at its pipes, and the local servers the tests
+//! point browsers at. Everything is synchronous and uses
 //! the standard library only, so the tests exercise the real binary over its real API.
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,6 +234,57 @@ impl Server {
             .unwrap_or_else(|err| panic!("{method} {path}: {err}\n{}", self.log()))
     }
 
+    /// Sends a request with this server's token and headers of the caller's choosing.
+    pub fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Response {
+        let bearer = self.token.as_ref().map(|token| format!("Bearer {token}"));
+        let mut headers = extra.to_vec();
+        if let Some(bearer) = &bearer {
+            headers.push(("Authorization", bearer.as_str()));
+        }
+        http(
+            self.addr,
+            method,
+            path,
+            &headers,
+            body,
+            Duration::from_secs(90),
+        )
+        .unwrap_or_else(|err| panic!("{method} {path}: {err}\n{}", self.log()))
+    }
+
+    /// Sends a request to the MCP endpoint the way a client of the current protocol
+    /// does: what it speaks is said in the body and again in the headers.
+    pub fn mcp(&self, method: &str, params: Value) -> Response {
+        let params = with_mcp_meta(params);
+        let mut headers = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("MCP-Protocol-Version", MCP_VERSION),
+            ("Mcp-Method", method),
+        ];
+        if let Some(name) = params["name"].as_str() {
+            headers.push(("Mcp-Name", name));
+        }
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        self.request_with("POST", "/mcp", &headers, Some(body.to_string().as_bytes()))
+    }
+
+    /// Calls a tool through the MCP endpoint and returns its result.
+    pub fn mcp_call(&self, tool: &str, arguments: Value) -> Value {
+        let response = self.mcp(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        assert_eq!(response.status, 200, "{tool}: {}", response.text());
+        response.json()["result"].clone()
+    }
+
     /// Opens a session and returns its id with the whole answer.
     pub fn open(&self, body: Value) -> (String, Value) {
         let response = self.request("POST", "/v1/sessions", Some(&body));
@@ -367,39 +420,245 @@ impl Server {
 
     /// Profile directories of sessions that are still on disk.
     pub fn profile_dirs(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(self.tmp.path())
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with("guise-profile-"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        profile_dirs_in(self.tmp.path())
     }
 
     /// Asks the server to shut down the way Ctrl-C does and returns its exit code.
     pub fn stop(&mut self) -> Option<i32> {
         let mut child = self.child.take()?;
         interrupt(&mut child);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.code(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
+        exit_code_within(&mut child, Duration::from_secs(30))
+    }
+}
+
+/// The profile directories of sessions under a process's `TMPDIR`.
+fn profile_dirs_in(tmp: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(tmp)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("guise-profile-"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Waits for a process to end and returns its exit code; `None` when it had to be killed
+/// or was ended by a signal.
+fn exit_code_within(child: &mut Child, within: Duration) -> Option<i32> {
+    let deadline = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
+    }
+}
+
+/// The MCP protocol version the tests speak when they speak the current one.
+pub const MCP_VERSION: &str = "2026-07-28";
+
+/// Parameters with what a request of the current MCP version says about itself.
+pub fn with_mcp_meta(mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": MCP_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    params
+}
+
+/// The text of a tool's result, which has to be its only content.
+pub fn tool_text(result: &Value) -> String {
+    assert_eq!(
+        result["content"].as_array().map(Vec::len),
+        Some(1),
+        "{result}"
+    );
+    assert_eq!(result["content"][0]["type"], "text", "{result}");
+    result["content"][0]["text"]
+        .as_str()
+        .expect("text")
+        .to_string()
+}
+
+/// The JSON a tool answered with. A tool that failed fails the test with what it said.
+pub fn tool_json(result: &Value) -> Value {
+    let text = tool_text(result);
+    assert_eq!(result["isError"], false, "the tool failed: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {text}"))
+}
+
+/// What a tool that failed told the model.
+pub fn tool_error(result: &Value) -> String {
+    assert_eq!(result["isError"], true, "the tool did not fail: {result}");
+    tool_text(result)
+}
+
+/// A running `guise mcp` and the client at the other end of its pipes. Dropping it
+/// closes the pipes, which ends the process and every browser it started.
+pub struct Agent {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    /// Every line of standard output, as it was written.
+    lines: Receiver<String>,
+    /// The process's `TMPDIR`: the profile directories of its sessions are created here.
+    pub tmp: tempfile::TempDir,
+    next_id: i64,
+}
+
+impl Agent {
+    /// Starts a process that is never asked for a session; see [`Server::without_browser`].
+    pub fn without_browser(args: &[&str]) -> Agent {
+        let mut all = vec!["--browser-path", GUISE];
+        all.extend_from_slice(args);
+        Self::spawn(&all)
+    }
+
+    /// Starts a process for tests that open sessions; see [`Server::with_browser`].
+    pub fn with_browser(args: &[&str]) -> Agent {
+        let mut all = vec!["--allow-stock-chromium"];
+        all.extend_from_slice(args);
+        Self::spawn(&all)
+    }
+
+    fn spawn(args: &[&str]) -> Agent {
+        let tmp = tempfile::tempdir().expect("temporary directory");
+        let log = std::fs::File::create(tmp.path().join("guise.log")).expect("log file");
+        let mut child = Command::new(GUISE)
+            .arg("mcp")
+            .args(args)
+            .env("TMPDIR", tmp.path())
+            .env_remove("GUISE_PROFILE_ROOT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .expect("start guise mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("standard output");
+        let (written, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if written.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Agent {
+            child: Some(child),
+            stdin,
+            lines,
+            tmp,
+            next_id: 0,
+        }
+    }
+
+    /// What the process has written to standard error so far: its log.
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("guise.log")).unwrap_or_default()
+    }
+
+    /// Writes one line to the process as it is.
+    pub fn write_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("the input is open");
+        writeln!(stdin, "{line}").expect("write to guise mcp");
+        stdin.flush().expect("write to guise mcp");
+    }
+
+    /// The next line the process writes, within the given time. Whatever it writes has
+    /// to be a JSON-RPC message: a line that is anything else fails the test.
+    pub fn next(&mut self, within: Duration) -> Option<Value> {
+        let line = match self.lines.recv_timeout(within) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+        };
+        let message: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("standard output carried something else: {line}"));
+        assert_eq!(message["jsonrpc"], "2.0", "{line}");
+        Some(message)
+    }
+
+    /// Sends a request as it is and returns the id it went out under.
+    pub fn send(&mut self, method: &str, params: Value) -> i64 {
+        self.next_id += 1;
+        let request = json!({
+            "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params,
+        });
+        self.write_line(&request.to_string());
+        self.next_id
+    }
+
+    /// Sends a notification, which is not answered.
+    pub fn notify(&mut self, method: &str, params: Value) {
+        let notification = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        self.write_line(&notification.to_string());
+    }
+
+    /// Sends a request as it is and returns its answer.
+    pub fn ask_plainly(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let answer = self
+            .next(Duration::from_secs(90))
+            .unwrap_or_else(|| panic!("{method} was not answered\n{}", self.log()));
+        assert_eq!(answer["id"], id, "{answer}");
+        answer
+    }
+
+    /// Sends a request of the current protocol version and returns its answer.
+    pub fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.ask_plainly(method, with_mcp_meta(params))
+    }
+
+    /// Calls a tool and returns its result.
+    pub fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        let answer = self.ask(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        );
+        assert!(answer["error"].is_null(), "{tool}: {answer}");
+        answer["result"].clone()
+    }
+
+    /// Profile directories of sessions that are still on disk.
+    pub fn profile_dirs(&self) -> Vec<PathBuf> {
+        profile_dirs_in(self.tmp.path())
+    }
+
+    /// The id of the process, for sending it a signal.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().expect("still running").id()
+    }
+
+    /// Closes the input, which is how a client says it is done, and returns the exit
+    /// code of the process.
+    pub fn close(&mut self) -> Option<i32> {
+        drop(self.stdin.take());
+        self.wait()
+    }
+
+    /// Waits for the process to end by itself and returns its exit code.
+    pub fn wait(&mut self) -> Option<i32> {
+        let mut child = self.child.take()?;
+        exit_code_within(&mut child, Duration::from_secs(30))
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

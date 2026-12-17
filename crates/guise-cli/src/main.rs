@@ -1,4 +1,5 @@
 mod access;
+mod mcp;
 mod server;
 
 use std::net::SocketAddr;
@@ -18,6 +19,7 @@ use guise_profile::{
 };
 use guise_proxy::{ExitLocator, ProxyPolicy};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 use crate::access::{AccessOptions, AccessPolicy};
 
@@ -99,67 +101,146 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
-        /// Require `Authorization: Bearer <TOKEN>` on every `/v1` request. Needed to serve
-        /// on anything but loopback.
+        /// Require `Authorization: Bearer <TOKEN>` on every `/v1` and `/mcp` request.
+        /// Needed to serve on anything but loopback.
         #[arg(long, env = "GUISE_API_TOKEN", hide_env_values = true)]
         api_token: Option<String>,
         /// Serve on a non-loopback address without a token. Anyone who can reach the
         /// port can then drive browsers on this machine.
         #[arg(long)]
         allow_unauthenticated: bool,
-        /// Directory that holds persistent profiles. A session's `profile_dir` is a name
-        /// inside it; without this option persistent profiles are disabled.
-        #[arg(long, env = "GUISE_PROFILE_ROOT")]
-        profile_root: Option<PathBuf>,
-        /// Let sessions navigate to URLs that reach this machine (`file://`, `chrome://`,
-        /// `view-source:`). API clients can then read local files.
-        #[arg(long)]
-        allow_local_urls: bool,
-        /// Browser binary to launch. The server refuses to start if it cannot be used;
-        /// without this option the usual install locations are searched.
-        #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = browser_path_arg())]
-        browser_path: Option<PathBuf>,
-        /// Allow launching stock Chrome/Chromium when fingerprint-chromium is unavailable (spoofing will NOT take effect).
-        #[arg(long)]
-        allow_stock_chromium: bool,
-        /// Session isolation strategy (`dedicated` = 1 browser/session; `shared` = N contexts/browser).
-        #[arg(long, value_enum, default_value_t = CliIsolation::Dedicated)]
-        isolation: CliIsolation,
-        #[arg(long, default_value_t = 4)]
-        max_browsers: usize,
-        #[arg(long, default_value_t = 16)]
-        max_contexts_per_browser: usize,
-        #[arg(long, default_value_t = 1800)]
-        max_browser_age_secs: u64,
         /// Automatically close idle HTTP sessions after this many seconds (0 disables reaping).
         #[arg(long, default_value_t = 300)]
         session_idle_ttl_secs: u64,
-        /// How long a session request waits for a free slot before failing with 503
-        /// (0 fails immediately when the pool is full).
-        #[arg(long, default_value_t = 30)]
-        acquire_timeout_secs: u64,
-        /// Launch Chromium with visible windows instead of `--headless=new`.
-        #[arg(long)]
-        headed: bool,
-        /// Pass `--no-sandbox` (useful in unprivileged Linux containers).
-        #[arg(long)]
-        no_sandbox: bool,
-        /// Comma-separated domain suffixes to block at the local proxy layer.
-        #[arg(long, value_delimiter = ',')]
-        block_domains: Vec<String>,
-        /// Comma-separated kinds of requests no page is to make, to save traffic: image,
-        /// media, font, stylesheet, script, xhr (which includes `fetch()`), ping, other.
-        /// A session's own `blocked_resource_types` replaces this list.
-        #[arg(long, value_delimiter = ',', value_name = "TYPES")]
-        block_resource_types: Vec<ResourceType>,
-        /// A service to ask where each session's traffic leaves (through its proxy, or
-        /// directly without one), so that generated profiles get the time zone and
-        /// language of that place instead of New York's. It is sent a GET and has to
-        /// answer with JSON that names a `timezone` and a `country_code`. Without this
-        /// option nothing is asked of anyone.
-        #[arg(long, env = "GUISE_EXIT_LOOKUP_URL", value_name = "URL")]
-        exit_lookup_url: Option<String>,
+        #[command(flatten)]
+        runtime: RuntimeArgs,
     },
+
+    /// Serve one MCP client over standard input and output, so that an AI agent can
+    /// drive browser sessions as tools. The client starts this command itself.
+    Mcp {
+        /// Close sessions that no tool has used for this many seconds (0 keeps them
+        /// until they are closed or the client goes away).
+        #[arg(long, default_value_t = 1800)]
+        session_idle_ttl_secs: u64,
+        #[command(flatten)]
+        runtime: RuntimeArgs,
+    },
+}
+
+/// What `serve` and `mcp` are both told: which browser to run, how many, and what
+/// sessions may reach.
+#[derive(Debug, clap::Args)]
+struct RuntimeArgs {
+    /// Directory that holds persistent profiles. A session's `profile_dir` is a name
+    /// inside it; without this option persistent profiles are disabled.
+    #[arg(long, env = "GUISE_PROFILE_ROOT")]
+    profile_root: Option<PathBuf>,
+    /// Let sessions navigate to URLs that reach this machine (`file://`, `chrome://`,
+    /// `view-source:`). API clients can then read local files.
+    #[arg(long)]
+    allow_local_urls: bool,
+    /// Browser binary to launch. The server refuses to start if it cannot be used;
+    /// without this option the usual install locations are searched.
+    #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = browser_path_arg())]
+    browser_path: Option<PathBuf>,
+    /// Allow launching stock Chrome/Chromium when fingerprint-chromium is unavailable (spoofing will NOT take effect).
+    #[arg(long)]
+    allow_stock_chromium: bool,
+    /// Session isolation strategy (`dedicated` = 1 browser/session; `shared` = N contexts/browser).
+    #[arg(long, value_enum, default_value_t = CliIsolation::Dedicated)]
+    isolation: CliIsolation,
+    #[arg(long, default_value_t = 4)]
+    max_browsers: usize,
+    #[arg(long, default_value_t = 16)]
+    max_contexts_per_browser: usize,
+    #[arg(long, default_value_t = 1800)]
+    max_browser_age_secs: u64,
+    /// How long a request for a session waits for a free slot before it fails (with 503
+    /// over HTTP; 0 fails immediately when the pool is full).
+    #[arg(long, default_value_t = 30)]
+    acquire_timeout_secs: u64,
+    /// Launch Chromium with visible windows instead of `--headless=new`.
+    #[arg(long)]
+    headed: bool,
+    /// Pass `--no-sandbox` (useful in unprivileged Linux containers).
+    #[arg(long)]
+    no_sandbox: bool,
+    /// Comma-separated domain suffixes to block at the local proxy layer.
+    #[arg(long, value_delimiter = ',')]
+    block_domains: Vec<String>,
+    /// Comma-separated kinds of requests no page is to make, to save traffic: image,
+    /// media, font, stylesheet, script, xhr (which includes `fetch()`), ping, other.
+    /// A session's own `blocked_resource_types` replaces this list.
+    #[arg(long, value_delimiter = ',', value_name = "TYPES")]
+    block_resource_types: Vec<ResourceType>,
+    /// A service to ask where each session's traffic leaves (through its proxy, or
+    /// directly without one), so that generated profiles get the time zone and
+    /// language of that place instead of New York's. It is sent a GET and has to
+    /// answer with JSON that names a `timezone` and a `country_code`. Without this
+    /// option nothing is asked of anyone.
+    #[arg(long, env = "GUISE_EXIT_LOOKUP_URL", value_name = "URL")]
+    exit_lookup_url: Option<String>,
+}
+
+/// Stops with a message about something the command line asked for that cannot be done.
+fn refuse(reason: impl std::fmt::Display) -> ! {
+    eprintln!("error: {reason}");
+    std::process::exit(2);
+}
+
+impl RuntimeArgs {
+    /// Checks everything that can be checked before a browser is started, and builds the
+    /// pool that will start them. An unsafe or impossible setup should not run at all.
+    fn into_pool(self, bind: SocketAddr, access: AccessOptions) -> (BrowserPool, AccessPolicy) {
+        let access = AccessPolicy::new(
+            bind,
+            AccessOptions {
+                profile_root: self.profile_root,
+                allow_local_urls: self.allow_local_urls,
+                ..access
+            },
+        )
+        .unwrap_or_else(|reason| refuse(reason));
+
+        // A browser that was named has to be there. Finding that out only when the
+        // first session is created, or quietly running some other browser, would be
+        // worse than not starting.
+        let browser_path =
+            requested_browser_path(self.browser_path.as_deref()).unwrap_or_else(|err| refuse(err));
+
+        let exit_locator = match self.exit_lookup_url.as_deref().map(ExitLocator::new) {
+            Some(Ok(locator)) => {
+                tracing::info!(
+                    service = locator.service(),
+                    "generated profiles take their time zone and language from where each session's traffic leaves"
+                );
+                Some(Arc::new(locator))
+            }
+            Some(Err(reason)) => refuse(format!("--exit-lookup-url cannot be used: {reason}")),
+            None => None,
+        };
+
+        let pool = BrowserPool::new(PoolConfig {
+            executable_path: browser_path,
+            allow_stock_chromium: self.allow_stock_chromium,
+            isolation_mode: self.isolation.into(),
+            max_browsers: self.max_browsers,
+            max_contexts_per_browser: self.max_contexts_per_browser,
+            max_browser_age: Duration::from_secs(self.max_browser_age_secs),
+            acquire_timeout: Duration::from_secs(self.acquire_timeout_secs),
+            headless: !self.headed,
+            low_memory_mode: true,
+            no_sandbox: self.no_sandbox,
+            default_proxy_policy: ProxyPolicy {
+                blocked_domains: self.block_domains,
+                ..Default::default()
+            },
+            default_blocked_resources: self.block_resource_types,
+            exit_locator,
+        });
+        (pool, access)
+    }
 }
 
 /// Accepts any browser path, the empty one included: an environment variable that is set
@@ -172,13 +253,29 @@ fn browser_path_arg() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
+    let cli = Cli::parse();
+
+    // An MCP client reads every line of standard output as a protocol message, so
+    // under `mcp` the log goes to standard error, without the colours a terminal would
+    // get unless it is one.
+    let over_stdio = matches!(cli.command, Commands::Mcp { .. });
+    let (log, colours) = if over_stdio {
+        use std::io::IsTerminal;
+        let stderr = std::io::stderr;
+        (BoxMakeWriter::new(stderr), stderr().is_terminal())
+    } else {
+        (BoxMakeWriter::new(std::io::stdout), true)
+    };
+    let logging = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .init();
-
-    let cli = Cli::parse();
+        .with_writer(log);
+    if colours {
+        logging.init();
+    } else {
+        logging.with_ansi(false).init();
+    }
 
     match cli.command {
         Commands::Doctor { browser_path } => {
@@ -261,83 +358,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bind,
             api_token,
             allow_unauthenticated,
-            profile_root,
-            allow_local_urls,
-            browser_path,
-            allow_stock_chromium,
-            isolation,
-            max_browsers,
-            max_contexts_per_browser,
-            max_browser_age_secs,
             session_idle_ttl_secs,
-            acquire_timeout_secs,
-            headed,
-            no_sandbox,
-            block_domains,
-            block_resource_types,
-            exit_lookup_url,
+            runtime,
         } => {
-            // Checked before any browser is started: an unsafe setup should not run at all.
-            let access = match AccessPolicy::new(
+            let (pool, access) = runtime.into_pool(
                 bind,
                 AccessOptions {
                     api_token,
                     allow_unauthenticated,
-                    profile_root,
-                    allow_local_urls,
-                },
-            ) {
-                Ok(access) => access,
-                Err(reason) => {
-                    eprintln!("error: {reason}");
-                    std::process::exit(2);
-                }
-            };
-
-            // A browser that was named has to be there. Finding that out only when the
-            // first session is created, or quietly running some other browser, would be
-            // worse than not starting.
-            let browser_path = match requested_browser_path(browser_path.as_deref()) {
-                Ok(path) => path,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    std::process::exit(2);
-                }
-            };
-
-            let exit_locator = match exit_lookup_url.as_deref().map(ExitLocator::new) {
-                Some(Ok(locator)) => {
-                    tracing::info!(
-                        service = locator.service(),
-                        "generated profiles take their time zone and language from where each session's traffic leaves"
-                    );
-                    Some(Arc::new(locator))
-                }
-                Some(Err(reason)) => {
-                    eprintln!("error: --exit-lookup-url cannot be used: {reason}");
-                    std::process::exit(2);
-                }
-                None => None,
-            };
-
-            let pool = BrowserPool::new(PoolConfig {
-                executable_path: browser_path,
-                allow_stock_chromium,
-                isolation_mode: isolation.into(),
-                max_browsers,
-                max_contexts_per_browser,
-                max_browser_age: Duration::from_secs(max_browser_age_secs),
-                acquire_timeout: Duration::from_secs(acquire_timeout_secs),
-                headless: !headed,
-                low_memory_mode: true,
-                no_sandbox,
-                default_proxy_policy: ProxyPolicy {
-                    blocked_domains: block_domains,
                     ..Default::default()
                 },
-                default_blocked_resources: block_resource_types,
-                exit_locator,
-            });
+            );
             server::run_server(
                 bind,
                 pool,
@@ -345,6 +376,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 access,
             )
             .await?;
+        }
+
+        Commands::Mcp {
+            session_idle_ttl_secs,
+            runtime,
+        } => {
+            // Nothing listens on the network here; the address only says so to the
+            // access rules, which are left with what a session may reach on this machine.
+            let nowhere = SocketAddr::from(([127, 0, 0, 1], 0));
+            let (pool, access) = runtime.into_pool(nowhere, AccessOptions::default());
+            server::run_mcp_stdio(pool, Duration::from_secs(session_idle_ttl_secs), access).await;
+            // Reading standard input occupies a thread that cannot be interrupted, and
+            // returning would wait for it: for a line the client is never going to send.
+            std::process::exit(0);
         }
     }
 

@@ -6,7 +6,9 @@ mod common;
 use std::process::Command;
 use std::time::Duration;
 
-use common::{GUISE, Origin, Server, dead_end, http};
+use common::{
+    Agent, GUISE, MCP_VERSION, Origin, Server, dead_end, http, tool_error, tool_json, with_mcp_meta,
+};
 use serde_json::{Value, json};
 
 fn guise(args: &[&str]) -> (Option<i32>, String, String) {
@@ -467,4 +469,468 @@ fn profile_root_confines_persistent_profiles() {
 fn server_exits_cleanly_on_interrupt() {
     let mut server = Server::without_browser(&[]);
     assert_eq!(server.stop(), Some(0), "{}", server.log());
+}
+
+/// The names of the tools a `tools/list` answer offers.
+fn tool_names(listed: &Value) -> Vec<&str> {
+    listed["tools"]
+        .as_array()
+        .expect("a list of tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect()
+}
+
+#[test]
+fn mcp_over_stdio_writes_nothing_but_answers_and_ends_with_its_input() {
+    let mut agent = Agent::without_browser(&[]);
+
+    // The current protocol: no handshake, every request says what it speaks.
+    let discovered = agent.ask("server/discover", json!({}));
+    assert_eq!(discovered["result"]["resultType"], "complete");
+    assert_eq!(
+        discovered["result"]["supportedVersions"][0], MCP_VERSION,
+        "{discovered}"
+    );
+    let listed = agent.ask("tools/list", json!({}));
+    let names = tool_names(&listed["result"]);
+    assert_eq!(names.len(), 19, "{names:?}");
+    assert!(
+        names.contains(&"session_open") && names.contains(&"navigate"),
+        "{names:?}"
+    );
+    // Sessions last longer by default here than under `serve`: a model thinks between
+    // two calls, and its user reads.
+    let opening = listed["result"]["tools"][0]["description"]
+        .as_str()
+        .expect("a description");
+    assert!(opening.contains("unused for 30 minutes"), "{opening}");
+
+    // A tool that needs no browser, and one that fails in a way a model can act on.
+    let sessions = agent.call("session_list", json!({}));
+    assert_eq!(tool_json(&sessions), json!([]));
+    let unknown = "0b9f5a3e-7a52-4a0e-9c53-0d5b8f0f6a11";
+    let lost = agent.call(
+        "navigate",
+        json!({ "session_id": unknown, "url": "https://example.com/" }),
+    );
+    assert_eq!(tool_error(&lost), format!("session {unknown} not found"));
+    let local = agent.call(
+        "navigate",
+        json!({ "session_id": unknown, "url": "file:///etc/passwd" }),
+    );
+    assert!(
+        tool_error(&local).contains("`file:` URLs is disabled"),
+        "{local}"
+    );
+    let no_profiles = agent.call("session_open", json!({ "profile_dir": "work" }));
+    assert!(
+        tool_error(&no_profiles).contains("persistent profiles are disabled"),
+        "{no_profiles}"
+    );
+
+    // What is no request gets no answer, and what cannot be read gets one.
+    agent.notify("notifications/cancelled", json!({ "requestId": 99 }));
+    agent.write_line("");
+    agent.write_line("not json");
+    let unreadable = agent.next(Duration::from_secs(10)).expect("an answer");
+    assert_eq!(unreadable["error"]["code"], -32700);
+    let unversioned = agent.ask_plainly("tools/list", json!({}));
+    assert_eq!(unversioned["error"]["code"], -32602, "{unversioned}");
+
+    // Everything has been answered, so nothing more is on its way; the log went
+    // elsewhere all along.
+    assert_eq!(agent.next(Duration::from_millis(300)), None);
+    assert!(agent.log().contains("MCP server ready"), "{}", agent.log());
+
+    assert_eq!(agent.close(), Some(0), "{}", agent.log());
+    assert_eq!(agent.next(Duration::from_millis(300)), None);
+    assert!(
+        agent.log().contains("the client closed the input"),
+        "{}",
+        agent.log()
+    );
+}
+
+#[test]
+fn mcp_over_stdio_takes_the_handshake_of_earlier_versions() {
+    let mut agent = Agent::without_browser(&["--session-idle-ttl-secs", "0"]);
+    let shaken = agent.ask_plainly(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" },
+        }),
+    );
+    assert_eq!(shaken["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(shaken["result"]["serverInfo"]["name"], "guise");
+    assert_eq!(shaken["result"]["capabilities"], json!({ "tools": {} }));
+    agent.notify("notifications/initialized", json!({}));
+
+    assert_eq!(agent.ask_plainly("ping", json!({}))["result"], json!({}));
+    let listed = agent.ask_plainly("tools/list", json!({}));
+    assert_eq!(tool_names(&listed["result"]).len(), 19);
+    assert!(listed["result"].get("resultType").is_none(), "{listed}");
+    let opening = listed["result"]["tools"][0]["description"]
+        .as_str()
+        .expect("a description");
+    assert!(opening.contains("nothing else closes it"), "{opening}");
+
+    let called = agent.ask_plainly("tools/call", json!({ "name": "session_list" }));
+    assert_eq!(tool_json(&called["result"]), json!([]));
+    let unknown = agent.ask_plainly("tools/call", json!({ "name": "teleport" }));
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert_eq!(unknown["error"]["message"], "Unknown tool: teleport");
+    assert_eq!(agent.close(), Some(0), "{}", agent.log());
+}
+
+#[test]
+fn mcp_refuses_to_start_with_what_it_cannot_do_and_says_so_on_stderr() {
+    let (code, stdout, stderr) = guise(&["mcp", "--browser-path", "/nonexistent/chromium"]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("/nonexistent/chromium"), "{stderr}");
+    assert_eq!(stdout, "");
+
+    let (code, stdout, stderr) = guise(&[
+        "mcp",
+        "--browser-path",
+        GUISE,
+        "--exit-lookup-url",
+        "ftp://lookup.example/",
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("--exit-lookup-url"), "{stderr}");
+    assert_eq!(stdout, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_over_stdio_exits_cleanly_when_told_to_stop() {
+    let mut agent = Agent::without_browser(&[]);
+    // Answered, so the process is up and has its signal handlers.
+    agent.ask("server/discover", json!({}));
+    let stopped = Command::new("kill")
+        .args(["-TERM", &agent.pid().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(stopped.success());
+    // Its input is still open: it is the signal that ends it.
+    assert_eq!(agent.wait(), Some(0), "{}", agent.log());
+    assert!(
+        agent.log().contains("received shutdown signal"),
+        "{}",
+        agent.log()
+    );
+}
+
+/// A request to the MCP endpoint as a client of the current protocol sends it, with a
+/// set of headers the test has changed.
+fn mcp_post(server: &Server, headers: &[(&str, &str)], body: &Value) -> common::Response {
+    server.request_with("POST", "/mcp", headers, Some(body.to_string().as_bytes()))
+}
+
+#[test]
+fn mcp_over_http_is_served_behind_the_access_check() {
+    let server = Server::without_browser(&["--api-token", "s3cret-token-for-tests"]);
+    let discover = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+        "params": with_mcp_meta(json!({})),
+    })
+    .to_string();
+    let modern = [
+        ("Content-Type", "application/json"),
+        ("MCP-Protocol-Version", MCP_VERSION),
+        ("Mcp-Method", "server/discover"),
+    ];
+
+    // Without the token, nothing about the endpoint is said, whatever the method.
+    for method in ["POST", "GET", "DELETE"] {
+        let body = (method == "POST").then_some(discover.as_bytes());
+        let refused = http(
+            server.addr,
+            method,
+            "/mcp",
+            &modern,
+            body,
+            Duration::from_secs(5),
+        )
+        .expect("an answer");
+        assert_eq!(refused.status, 401, "{method}");
+    }
+    let mut wrong = modern.to_vec();
+    wrong.push(("Authorization", "Bearer guess"));
+    let refused = http(
+        server.addr,
+        "POST",
+        "/mcp",
+        &wrong,
+        Some(discover.as_bytes()),
+        Duration::from_secs(5),
+    )
+    .expect("an answer");
+    assert_eq!(refused.status, 401);
+
+    // With it, the endpoint answers, and the tools are the API's.
+    let discovered = server.mcp("server/discover", json!({}));
+    assert_eq!(discovered.status, 200, "{}", discovered.text());
+    assert_eq!(
+        discovered.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(discovered.json()["result"]["resultType"], "complete");
+    assert_eq!(
+        tool_json(&server.mcp_call("session_list", json!({}))),
+        json!([])
+    );
+    // Under `serve`, sessions last as long as `serve` lets them.
+    let listed = server.mcp("tools/list", json!({})).json();
+    assert_eq!(tool_names(&listed["result"]).len(), 19);
+    let opening = listed["result"]["tools"][0]["description"]
+        .as_str()
+        .expect("a description");
+    assert!(opening.contains("unused for 5 minutes"), "{opening}");
+
+    // There is no stream to open and no session to end.
+    for method in ["GET", "DELETE", "PUT"] {
+        let refused = server.request_with(method, "/mcp", &[], None);
+        assert_eq!(refused.status, 405, "{method}");
+        assert_eq!(
+            refused.headers.get("allow").map(String::as_str),
+            Some("POST"),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn mcp_over_http_holds_a_request_to_what_it_says_about_itself() {
+    let server = Server::without_browser(&[]);
+    let request = |method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params });
+    let listing = request("tools/list", with_mcp_meta(json!({})));
+    let json_type = ("Content-Type", "application/json");
+    let version = ("MCP-Protocol-Version", MCP_VERSION);
+    let lists = ("Mcp-Method", "tools/list");
+    let calls = ("Mcp-Method", "tools/call");
+
+    let refusal = |headers: &[(&str, &str)], body: &Value| {
+        let response = mcp_post(&server, headers, body);
+        let answer = response.json();
+        (
+            response.status,
+            answer["error"]["code"].as_i64().unwrap_or_default(),
+            answer,
+        )
+    };
+
+    // As it should be.
+    let listed = mcp_post(&server, &[json_type, version, lists], &listing);
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert_eq!(listed.json()["id"], 7);
+
+    // Headers that are missing, or say something else than the body.
+    for headers in [
+        vec![json_type, lists],
+        vec![json_type, version],
+        vec![json_type, ("MCP-Protocol-Version", "2025-11-25"), lists],
+        vec![json_type, version, calls],
+        vec![json_type, version, ("Mcp-Method", "Tools/List")],
+    ] {
+        let (status, code, answer) = refusal(&headers, &listing);
+        assert_eq!((status, code), (400, -32020), "{headers:?}: {answer}");
+        assert_eq!(answer["id"], 7);
+    }
+
+    // The tool a call names has to be in the headers too, plainly or encoded.
+    let calling = request(
+        "tools/call",
+        with_mcp_meta(json!({ "name": "session_list" })),
+    );
+    for name in ["session_list", "=?base64?c2Vzc2lvbl9saXN0?="] {
+        let called = mcp_post(
+            &server,
+            &[json_type, version, calls, ("Mcp-Name", name)],
+            &calling,
+        );
+        assert_eq!(called.status, 200, "{name}: {}", called.text());
+        assert_eq!(tool_json(&called.json()["result"]), json!([]));
+    }
+    for headers in [
+        vec![json_type, version, calls],
+        vec![json_type, version, calls, ("Mcp-Name", "session_close")],
+        vec![json_type, version, calls, ("Mcp-Name", "=?base64?!!!?=")],
+    ] {
+        let (status, code, answer) = refusal(&headers, &calling);
+        assert_eq!((status, code), (400, -32020), "{headers:?}: {answer}");
+    }
+
+    // A version this server does not speak: the answer lists the ones it does.
+    let future = json!({
+        "io.modelcontextprotocol/protocolVersion": "2031-01-01",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let (status, code, answer) = refusal(
+        &[json_type, ("MCP-Protocol-Version", "2031-01-01")],
+        &request("tools/list", json!({ "_meta": future })),
+    );
+    assert_eq!((status, code), (400, -32022), "{answer}");
+    assert_eq!(answer["error"]["data"]["requested"], "2031-01-01");
+    assert_eq!(answer["error"]["data"]["supported"][0], MCP_VERSION);
+    // The same when only the header names it.
+    let (status, code, answer) = refusal(
+        &[json_type, ("MCP-Protocol-Version", "2031-01-01")],
+        &request("tools/list", json!({})),
+    );
+    assert_eq!((status, code), (400, -32022), "{answer}");
+
+    // A body that does not say what it speaks, sent the modern way.
+    let (status, code, answer) = refusal(
+        &[json_type, version, lists],
+        &request("tools/list", json!({})),
+    );
+    assert_eq!((status, code), (400, -32602), "{answer}");
+
+    // A method there is not, and a tool there is not.
+    let (status, code, answer) = refusal(
+        &[json_type, version, ("Mcp-Method", "resources/list")],
+        &request("resources/list", with_mcp_meta(json!({}))),
+    );
+    assert_eq!((status, code), (404, -32601), "{answer}");
+    let (status, code, answer) = refusal(
+        &[json_type, version, calls, ("Mcp-Name", "teleport")],
+        &request("tools/call", with_mcp_meta(json!({ "name": "teleport" }))),
+    );
+    assert_eq!((status, code), (400, -32602), "{answer}");
+
+    // What is no JSON-RPC message at all.
+    let garbled = server.request_with("POST", "/mcp", &[json_type], Some(b"{ not json"));
+    assert_eq!(garbled.status, 400);
+    assert_eq!(garbled.json()["error"]["code"], -32700);
+    let (status, code, _) = refusal(&[json_type], &json!([listing]));
+    assert_eq!((status, code), (400, -32600));
+    let untyped = mcp_post(&server, &[version, lists], &listing);
+    assert_eq!(untyped.status, 415);
+    let as_text = mcp_post(
+        &server,
+        &[("Content-Type", "text/plain"), version, lists],
+        &listing,
+    );
+    assert_eq!(as_text.status, 415);
+
+    // A notification is taken note of and not answered.
+    let noted = mcp_post(
+        &server,
+        &[json_type],
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    assert_eq!(noted.status, 202);
+    assert!(noted.body.is_empty(), "{}", noted.text());
+}
+
+#[test]
+fn mcp_over_http_serves_clients_of_earlier_versions() {
+    let server = Server::without_browser(&[]);
+    let json_type = ("Content-Type", "application/json");
+    let request = |id: u32, method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+
+    let shaken = mcp_post(
+        &server,
+        &[json_type],
+        &request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" },
+            }),
+        ),
+    );
+    assert_eq!(shaken.status, 200, "{}", shaken.text());
+    assert_eq!(shaken.json()["result"]["protocolVersion"], "2025-11-25");
+    // No session is opened for such a client: each of its requests stands alone.
+    assert!(!shaken.headers.contains_key("mcp-session-id"));
+
+    let negotiated = ("MCP-Protocol-Version", "2025-11-25");
+    let listed = mcp_post(
+        &server,
+        &[json_type, negotiated],
+        &request(2, "tools/list", json!({})),
+    );
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert_eq!(tool_names(&listed.json()["result"]).len(), 19);
+    assert!(listed.json()["result"].get("resultType").is_none());
+
+    // Clients older than the version header send none.
+    let called = mcp_post(
+        &server,
+        &[json_type],
+        &request(3, "tools/call", json!({ "name": "session_list" })),
+    );
+    assert_eq!(called.status, 200, "{}", called.text());
+    assert_eq!(tool_json(&called.json()["result"]), json!([]));
+
+    // An error of such a request is an answer like any other.
+    let unknown = mcp_post(
+        &server,
+        &[json_type, negotiated],
+        &request(4, "prompts/list", json!({})),
+    );
+    assert_eq!(unknown.status, 200);
+    assert_eq!(unknown.json()["error"]["code"], -32601);
+    assert_eq!(unknown.json()["id"], 4);
+
+    // A version nobody ever spoke.
+    let odd = mcp_post(
+        &server,
+        &[json_type, ("MCP-Protocol-Version", "2019-01-01")],
+        &request(5, "tools/list", json!({})),
+    );
+    assert_eq!(odd.status, 400);
+    assert_eq!(odd.json()["error"]["code"], -32022);
+}
+
+#[test]
+fn mcp_over_http_turns_away_pages_of_other_sites() {
+    let server = Server::without_browser(&[]);
+    let own = format!("http://{}", server.addr);
+    let listing = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": with_mcp_meta(json!({})),
+    });
+    let headers = |origin: &'static str| {
+        vec![
+            ("Content-Type", "application/json"),
+            ("MCP-Protocol-Version", MCP_VERSION),
+            ("Mcp-Method", "tools/list"),
+            ("Origin", origin),
+        ]
+    };
+
+    for origin in [
+        "https://evil.example",
+        "http://127.0.0.1:1",
+        "http://localhost",
+        "null",
+    ] {
+        let refused = mcp_post(&server, &headers(origin), &listing);
+        assert_eq!(refused.status, 403, "{origin}");
+        assert!(
+            refused.json()["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(origin)),
+            "{}",
+            refused.text()
+        );
+    }
+    // A page this server had served itself would be let through.
+    let mut same = headers("");
+    same.last_mut().expect("the origin").1 = &own;
+    assert_eq!(mcp_post(&server, &same, &listing).status, 200);
+
+    // And a name that only resolves to this machine is not this machine's name.
+    let mut rebound = headers("");
+    rebound.pop();
+    rebound.push(("Host", "attacker.example:8787"));
+    assert_eq!(mcp_post(&server, &rebound, &listing).status, 403);
 }
