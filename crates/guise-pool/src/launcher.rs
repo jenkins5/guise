@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use guise_cdp::{CdpError, StealthCdpClient};
-use guise_profile::{FingerprintProfile, LaunchArgOptions, to_chromium_args};
+use guise_profile::{
+    FingerprintProfile, HostOs, LaunchArgOptions, launch_environment, to_chromium_args,
+};
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -138,9 +140,11 @@ impl BrowserInstance {
 
         // Use `--remote-debugging-port=0` so Chromium binds an OS-ephemeral port itself
         // and announces `DevTools listening on ws://...` on stderr (zero TOCTOU race).
+        let host = HostOs::current();
         let args = to_chromium_args(
             &base_profile,
             &LaunchArgOptions {
+                host,
                 headless: config.headless,
                 remote_debugging_port: 0,
                 user_data_dir: user_data_dir_str,
@@ -154,6 +158,7 @@ impl BrowserInstance {
 
         let mut cmd = Command::new(&capabilities.path);
         cmd.args(&args)
+            .envs(launch_environment(&base_profile, host))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

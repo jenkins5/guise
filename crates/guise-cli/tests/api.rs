@@ -60,6 +60,44 @@ fn profile_command_prints_the_same_device_for_the_same_seed() {
 }
 
 #[test]
+fn profile_command_shows_how_this_machine_tells_a_browser_its_language() {
+    let (code, stdout, stderr) = guise(&[
+        "profile",
+        "--seed",
+        "7",
+        "--platform",
+        "windows",
+        "--locale",
+        "de-DE",
+        "--show-args",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let printed: Value = serde_json::from_str(&stdout).expect("JSON on stdout");
+    let args: Vec<&str> = printed["chromium_args"]
+        .as_array()
+        .expect("chromium_args")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(args.contains(&"--lang=de-DE"), "{args:?}");
+    assert!(
+        args.contains(&"--accept-lang=de-DE,de,en-US,en"),
+        "{args:?}"
+    );
+    // macOS has the list of preferred languages for it, Linux the environment.
+    let listed = args
+        .windows(2)
+        .any(|pair| pair == ["-AppleLanguages", "<array><string>de-DE</string></array>"]);
+    assert_eq!(listed, cfg!(target_os = "macos"), "{args:?}");
+    let environment = &printed["chromium_env"];
+    if cfg!(target_os = "linux") {
+        assert_eq!(*environment, json!({ "LANGUAGE": "de_DE" }));
+    } else {
+        assert_eq!(*environment, Value::Null);
+    }
+}
+
+#[test]
 fn doctor_reports_an_unusable_browser_path() {
     let (code, stdout, _) = guise(&["doctor", "--browser-path", "/nonexistent/browser"]);
     assert_eq!(code, Some(0));

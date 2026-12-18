@@ -14,8 +14,8 @@ pub use devices::{
     seed_fits_a_real_device,
 };
 pub use launch_args::{
-    BrandVersion, ContextOverride, LaunchArgOptions, UserAgentMetadata, screen_info_switch,
-    to_chromium_args, to_context_override, user_agent_metadata,
+    BrandVersion, ContextOverride, HostOs, LaunchArgOptions, UserAgentMetadata, launch_environment,
+    screen_info_switch, to_chromium_args, to_context_override, user_agent_metadata,
 };
 pub use model::{
     BrowserBrand, FingerprintProfile, Geolocation, LocaleTimezone, NoisePolicy, Platform,

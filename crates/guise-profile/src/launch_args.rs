@@ -1,11 +1,37 @@
 use serde::{Deserialize, Serialize};
 
-use crate::locale::language_list;
+use crate::locale::{is_valid_language_tag, language_list};
 use crate::model::{FingerprintProfile, NoisePolicy, SpoofFeature};
+
+/// The operating system a browser is started on. Each has its own way of telling a
+/// browser which language to come up in (see [`to_chromium_args`] and
+/// [`launch_environment`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    MacOs,
+    Linux,
+    /// Windows, and whatever else takes the language from `--lang`.
+    Other,
+}
+
+impl HostOs {
+    /// The system this program runs on, which is the one it starts browsers on.
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+}
 
 /// Additional launch-time knobs for building Chromium command-line arguments.
 #[derive(Debug, Clone)]
 pub struct LaunchArgOptions {
+    /// Where the browser is started.
+    pub host: HostOs,
     pub headless: bool,
     /// Pass `0` to let Chromium pick an OS-ephemeral port and announce its WS URL on stderr.
     pub remote_debugging_port: u16,
@@ -215,6 +241,10 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
             "--fingerprint-hardware-concurrency={}",
             profile.hardware_concurrency
         ),
+        // The language of the browser itself, which `Intl`, the messages of form
+        // controls and its own pages are in. This is the switch Chromium has for it.
+        // On macOS and Linux it does not read it (Chromium 148, 156 and Chrome 159 were
+        // tried) and is told below and in `launch_environment`.
         format!("--lang={}", profile.locale_tz.locale),
         format!(
             "--accept-lang={}",
@@ -298,7 +328,48 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
         args.push(format!("--proxy-server={proxy}"));
     }
 
+    args.extend(macos_language_arguments(profile, opts.host));
+
     args
+}
+
+/// What starts a browser on macOS in the profile's language.
+///
+/// There the browser takes its language from the system's list of preferred languages
+/// and from nowhere else. Cocoa lets a program be given that list on its command line,
+/// as `-AppleLanguages` followed by the list as a property list, and the browser, like
+/// every Cocoa program, then picks the closest language it has an interface in.
+///
+/// The browser also reads its command line itself, and takes the list for the address
+/// of a page to open. Written as `(de-DE)` it would open `http://(de-de)/`. Written as
+/// XML it is no address the browser can make sense of, and is passed over. It stays the
+/// one argument that is not a switch: a headless browser refuses to start with two.
+fn macos_language_arguments(profile: &FingerprintProfile, host: HostOs) -> Vec<String> {
+    let locale = &profile.locale_tz.locale;
+    // Nothing but a language tag goes into the list. A profile with anything else is
+    // turned away when its locale is set on the page.
+    if host != HostOs::MacOs || !is_valid_language_tag(locale) {
+        return Vec::new();
+    }
+    vec![
+        "-AppleLanguages".to_string(),
+        format!("<array><string>{locale}</string></array>"),
+    ]
+}
+
+/// The environment variables that start a browser on `host` in the profile's language,
+/// beside its command line.
+///
+/// On Linux the browser takes its language from the environment, where `LANGUAGE` comes
+/// before the locale variables, and does not read `--lang`. It needs its language pack
+/// for it (the `locales/*.pak` files, which some distributions package separately) and
+/// stays in English without.
+pub fn launch_environment(profile: &FingerprintProfile, host: HostOs) -> Vec<(String, String)> {
+    let locale = &profile.locale_tz.locale;
+    if host != HostOs::Linux || !is_valid_language_tag(locale) {
+        return Vec::new();
+    }
+    vec![("LANGUAGE".to_string(), locale.replace('-', "_"))]
 }
 
 #[cfg(test)]
@@ -317,6 +388,7 @@ mod tests {
         let args = to_chromium_args(
             &profile,
             &LaunchArgOptions {
+                host: HostOs::Other,
                 headless: true,
                 remote_debugging_port: 0,
                 user_data_dir: "/tmp/guise-test".to_string(),
@@ -377,6 +449,7 @@ mod tests {
             to_chromium_args(
                 &profile,
                 &LaunchArgOptions {
+                    host: HostOs::Other,
                     headless: true,
                     remote_debugging_port: 0,
                     user_data_dir: "/tmp/guise-test".to_string(),
@@ -415,9 +488,19 @@ mod tests {
         single_identity: bool,
         headless: bool,
     ) -> Vec<String> {
+        args_on(HostOs::Other, profile, single_identity, headless)
+    }
+
+    fn args_on(
+        host: HostOs,
+        profile: &FingerprintProfile,
+        single_identity: bool,
+        headless: bool,
+    ) -> Vec<String> {
         to_chromium_args(
             profile,
             &LaunchArgOptions {
+                host,
                 headless,
                 remote_debugging_port: 0,
                 user_data_dir: "/tmp/guise-test".to_string(),
@@ -462,6 +545,65 @@ mod tests {
         ] {
             assert!(shared.iter().all(|a| !a.starts_with(switch)), "{switch}");
         }
+    }
+
+    /// The arguments that are not switches: what a browser takes for pages to open.
+    fn not_switches(args: &[String]) -> Vec<&String> {
+        args.iter().filter(|arg| !arg.starts_with('-')).collect()
+    }
+
+    #[test]
+    fn each_system_is_told_the_language_of_the_browser_in_its_own_way() {
+        let profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(77),
+            platform: Some(Platform::Windows),
+            locale: Some("de-DE".to_string()),
+            ..Default::default()
+        });
+        let env = |host| launch_environment(&profile, host);
+
+        // The switch is there for every system, and is all that Windows needs.
+        let plain = args_on(HostOs::Other, &profile, true, true);
+        assert!(plain.contains(&"--lang=de-DE".to_string()));
+        assert!(plain.iter().all(|arg| !arg.contains("AppleLanguages")));
+        assert!(not_switches(&plain).is_empty(), "{plain:?}");
+        assert!(env(HostOs::Other).is_empty());
+
+        // macOS: the list of preferred languages, as the last two arguments.
+        for single_identity in [true, false] {
+            let mac = args_on(HostOs::MacOs, &profile, single_identity, true);
+            assert_eq!(
+                mac[mac.len() - 2..],
+                [
+                    "-AppleLanguages".to_string(),
+                    "<array><string>de-DE</string></array>".to_string()
+                ]
+            );
+            assert!(mac.contains(&"--lang=de-DE".to_string()));
+            // A headless browser does not start with more than one argument that is
+            // not a switch, and this one is nothing it could open.
+            assert_eq!(
+                not_switches(&mac),
+                ["<array><string>de-DE</string></array>"]
+            );
+        }
+        assert!(env(HostOs::MacOs).is_empty());
+
+        // Linux: the environment, and nothing more on the command line.
+        assert_eq!(args_on(HostOs::Linux, &profile, true, true), plain);
+        assert_eq!(
+            env(HostOs::Linux),
+            [("LANGUAGE".to_string(), "de_DE".to_string())]
+        );
+
+        // Only a language tag is passed on: this would end the list and start another
+        // element in it.
+        let mut odd = profile.clone();
+        odd.locale_tz.locale = "de</string><string>x".to_string();
+        let mac = args_on(HostOs::MacOs, &odd, true, true);
+        assert!(mac.iter().all(|arg| !arg.contains("AppleLanguages")));
+        assert!(not_switches(&mac).is_empty(), "{mac:?}");
+        assert!(launch_environment(&odd, HostOs::Linux).is_empty());
     }
 
     #[test]

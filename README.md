@@ -123,20 +123,21 @@ What a page says reaches the model: text read with `evaluate` and whatever a scr
 
 ## Isolation Modes and Fidelity
 
-**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set on the command line (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a focused window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
+**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set when the browser is started (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`, and the language the browser itself is in, see [Language of the browser](#language-of-the-browser)), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a focused window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
 
 **Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory (see [Memory](#memory)) and is less convincing:
 
 - Canvas, audio, font and WebGL fingerprints, the claimed platform and the core count come from the process, so all sessions on a worker share those of its first profile.
 - Per-page overrides reach the tabs and windows of a session (see [Pages and frames](#pages-and-frames)), but not frames from other sites or service workers: those tell the time zone of the machine and not the session's screen.
 - The contexts are off-the-record ones, in which the browser exposes a single language to workers.
+- The browser itself is in the language of the session it was started for. Each page is given the locale of its own session, but what no page setting reaches is in that first language for every session on the worker: frames from other sites, service workers and the messages of form controls.
 - `screen.availHeight` equals `screen.height`, and the window has no browser chrome.
 
 Limits that apply to both modes:
 
 - **Linux profiles need a Linux host.** `fingerprint-chromium` picks a WebGL identity from the seed for Windows and macOS profiles only; a Linux profile would show the host's real GPU, so it is rejected with `400` elsewhere.
 - **Headed mode shows the real display.** `--screen-info` works in headless mode only; with `--headed` pages see the screen of the machine.
-- **On a macOS host the browser's own UI language follows the system**, so workers and frames from other sites report the system locale through `Intl` even though the page itself is overridden.
+- **A browser is only in a language it has an interface in**, and on Linux only with its language packs installed. Otherwise the locale is set on its pages alone (see [Language of the browser](#language-of-the-browser)).
 - **The claimed version follows the browser.** Generated profiles take their Chromium version from the binary being launched (`generate_options.chromium_version` overrides it); a profile claiming another major version only gets a warning in the log.
 - **All spoofing features are on by default**, also for profiles that claim the host's own OS. Turning canvas or audio noise off (`noise_policy`) makes every such session on one machine report the same canvas and audio fingerprint.
 
@@ -261,7 +262,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/eval -H 'content-type: applic
 What does not hold up:
 
 - **The page that opens a window is not told it left the front.** It turns `hidden` and loses focus, as it would, but without the `blur` and `visibilitychange` events: the browser drops them while the new window is held back to be given its identity. It does get `visibilitychange` and `focus` when it comes forward again.
-- **A window opened for another site reads the browser's own locale while its first document loads** (`Intl`, `toLocaleString()`), where the locale is set per page: in shared mode, and on a macOS host in either mode. The window starts in the process of its opener, which takes its locale from the opener alone, and is told again only after it has moved. `navigator.language`, the `Accept-Language` header and the time zone are right from the start, and so is the locale of a window opened with `noopener`.
+- **A window opened for another site reads the browser's own locale while its first document loads** (`Intl`, `toLocaleString()`), where the locale is set per page: in shared mode, and in a browser that did not start in the session's language (see [Language of the browser](#language-of-the-browser)). The window starts in the process of its opener, which takes its locale from the opener alone, and is told again only after it has moved. `navigator.language`, the `Accept-Language` header and the time zone are right from the start, and so is the locale of a window opened with `noopener`.
 - With stock Chromium (`--allow-stock-chromium`), which has its identity from guise instead of its command line, the first request of a `noopener` window names the machine's real platform in `Sec-CH-UA-Platform`, and in shared mode the pointer does not reach frames from other sites (the browser draws them at another scale than it looks for them).
 
 ## Dialogs
@@ -400,6 +401,19 @@ curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/
 - **One route is asked about once in five minutes.** Sessions that use the same proxy URL within that time share the answer. A proxy that hands out a new exit for every connection may therefore have moved on, within those five minutes or within one session; a time zone can only be right for a proxy that stays in one place.
 - A lookup adds the time of one request through the proxy to creating a session, a few tenths of a second on a fast route.
 - Geolocation is not set from the exit: a page that asks for the visitor's position is refused, as before.
+
+## Language of the Browser
+
+A browser is in a language of its own, apart from the languages it tells sites it prefers: the one its interface is in. `Intl` and `toLocaleString()` write dates and numbers in it, form controls speak it ("Fülle dieses Feld aus." under a required field left empty), and date fields are as wide as it needs.
+
+- **A dedicated session's browser is started in the `locale` of its profile**, so every page, frame from another site, worker, service worker and window has it from its first moment. Each system has its own way: macOS takes the list of preferred languages (`-AppleLanguages`), Linux the `LANGUAGE` environment variable, Windows `--lang`. `guise profile --show-args` prints what this machine would use.
+- **`Intl` names the locale as a browser in that language does**, which is by the language of its interface and not by the profile's `locale`. A German browser says `de`, in Germany and Austria alike, a Japanese one `ja`, an Australian one `en-GB`, a Mexican one `es-419`. `navigator.language` and the `Accept-Language` header are the profile's (`de-DE`).
+- **Each browser is asked at its start what it came up in.** If that is not the session's language, the locale is set on its pages one by one instead, under the profile's name for it (`mt-MT`), and the log says so once. Dates and numbers are then right on the page, but frames from other sites and service workers write them the browser's way, and the browser's own words stay in its language. This happens in two cases:
+  - The browser has no interface in the language. No Chromium has one in Maltese or Irish; Chrome 159 has none in Icelandic or Georgian, `fingerprint-chromium` 148 has.
+  - On Linux, the browser's language packs are not installed (the `locales/*.pak` files beside the binary; Debian and Ubuntu package them separately as `chromium-l10n`). Every browser then comes up in English.
+- **In shared mode** the browser is in the language of the session it was started for, and each page is given the locale of its own session.
+
+Measured with `fingerprint-chromium` 148 and Chrome 159 on macOS, where the tests run, and with Debian's Chromium 156 on Linux started by hand in a container. Windows was not measured; a browser there is asked at its start like any other.
 
 ## Input and Locale Fidelity
 

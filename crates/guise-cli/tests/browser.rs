@@ -817,10 +817,12 @@ fn a_profile_follows_where_its_traffic_leaves() {
         "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
     );
     assert_eq!(server.navigate(&direct, &origin.url("/page")).status, 200);
+    // The locale has the name a browser in that language gives it (see
+    // `a_browser_of_its_own_is_in_the_language_of_its_session`).
     assert_eq!(
         place_seen_by_the_page(&server, &direct),
         json!({
-            "zone": "Asia/Tokyo", "locale": "ja-JP", "language": "ja-JP",
+            "zone": "Asia/Tokyo", "locale": "ja", "language": "ja-JP",
             "languages": "ja-JP,ja,en-US,en", "january": -540
         })
     );
@@ -844,7 +846,7 @@ fn a_profile_follows_where_its_traffic_leaves() {
     assert_eq!(
         place_seen_by_the_page(&server, &through),
         json!({
-            "zone": "Europe/Berlin", "locale": "de-DE", "language": "de-DE",
+            "zone": "Europe/Berlin", "locale": "de", "language": "de-DE",
             "languages": "de-DE,de,en-US,en", "january": -60
         })
     );
@@ -925,6 +927,173 @@ fn sessions_of_one_browser_follow_each_their_own_exit() {
 
 /// Where, in what `/noting` notes, the date is that is written the way of a locale.
 const DATE_AS_WRITTEN: usize = 7;
+
+/// What a document or a worker reads of the language its browser is in: the name of the
+/// locale, and a date and a number written its way. The date is the same in every time
+/// zone: a browser that has no switch for its time zone has it set on its pages, and
+/// its frames from other sites tell the time of the machine.
+const TONGUE: &str = "[Intl.DateTimeFormat().resolvedOptions().locale, \
+                      new Date(Date.UTC(2026, 0, 15, 12)).toLocaleString(undefined, { timeZone: 'UTC' }), \
+                      (1234.5).toLocaleString()]";
+
+/// [`TONGUE`] as a worker of the page reads it.
+fn tongue_of_a_worker(server: &Server, id: &str) -> Value {
+    let asked = format!(
+        "new Promise(done => {{ \
+         const worker = new Worker(URL.createObjectURL(new Blob([`postMessage({TONGUE})`]))); \
+         worker.onmessage = said => done(said.data); }})"
+    );
+    server.eval(id, &asked)
+}
+
+/// [`TONGUE`] as a service worker of the page's site reads it.
+fn tongue_of_a_service_worker(server: &Server, id: &str) -> Value {
+    let asked = format!(
+        "(async () => {{ \
+         const registered = await navigator.serviceWorker.register('/answering.js'); \
+         const worker = registered.installing || registered.waiting || registered.active; \
+         const line = new MessageChannel(); \
+         return await new Promise(done => {{ \
+           line.port1.onmessage = said => done(said.data); \
+           worker.postMessage(`{TONGUE}`, [line.port2]); }}); }})()"
+    );
+    server.eval(id, &asked)
+}
+
+/// [`TONGUE`] as the frame from another site reads it that `/nest` has.
+fn tongue_of_a_frame_from_elsewhere(server: &Server, id: &str) -> Value {
+    let frames = server.frames(id, None);
+    let far = frame(&frames, "/nest-inner", "")["frame_id"]
+        .as_str()
+        .expect("a frame id")
+        .to_string();
+    server.eval_in(id, None, Some(&far), TONGUE)
+}
+
+/// What the browser tells someone who left a required field empty: words of its own,
+/// in its own language.
+const REMINDER: &str = "(() => { const field = document.createElement('input'); \
+                        field.required = true; return field.validationMessage; })()";
+
+fn speaking(seed: u32, locale: &str, timezone: &str) -> Value {
+    let mut body = windows(seed);
+    body["generate_options"]["locale"] = json!(locale);
+    body["generate_options"]["timezone"] = json!(timezone);
+    body
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_browser_of_its_own_is_in_the_language_of_its_session() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(speaking(3, "de-DE", "Europe/Berlin"));
+
+    // What tells the browser its language is not taken for a page to open: there is
+    // the one page a browser starts with, and it has gone nowhere.
+    let pages = server.pages(&id);
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    let shown = pages[0]["url"].as_str().unwrap_or_default();
+    assert!(
+        shown == "about:blank" || shown.starts_with("chrome://"),
+        "{pages:?}"
+    );
+
+    assert_eq!(server.navigate(&id, &origin.url("/nest")).status, 200);
+    // The name a German browser has for its locale, which is that of its interface,
+    // and its way of writing.
+    let german = json!(["de", "15.1.2026, 12:00:00", "1.234,5"]);
+    assert_eq!(server.eval(&id, TONGUE), german);
+    assert_eq!(server.eval(&id, "navigator.language"), "de-DE");
+    // The same wherever it is read: nothing was set on the page that the rest of the
+    // browser would not have.
+    assert_eq!(tongue_of_a_worker(&server, &id), german);
+    assert_eq!(tongue_of_a_service_worker(&server, &id), german);
+    assert_eq!(tongue_of_a_frame_from_elsewhere(&server, &id), german);
+    // A window for another site reads it while its first document loads.
+    let far = origin.url_on_localhost("/noting?elsewhere");
+    server.eval(&id, &format!("window.open('{far}'); 0"));
+    assert!(eventually(Duration::from_secs(5), || {
+        page_at(&server, &id, "/noting?elsewhere").is_some()
+    }));
+    let popup = page_at(&server, &id, "/noting?elsewhere").unwrap();
+    assert!(eventually(Duration::from_secs(5), || {
+        server.eval_in(&id, Some(&popup), None, "document.readyState") == "complete"
+    }));
+    let noted = server.eval_in(
+        &id,
+        Some(&popup),
+        None,
+        "JSON.parse(document.documentElement.dataset.noted)",
+    );
+    assert_eq!(noted[DATE_AS_WRITTEN], "1.1.1970, 01:00:00", "{noted}");
+    // And the browser speaks it, where a locale set on a page changes only how dates
+    // and numbers are written.
+    let reminder = server.eval(&id, REMINDER);
+    let reminder = reminder.as_str().unwrap_or_default();
+    assert!(reminder.contains("Feld"), "{reminder}");
+    assert!(
+        !server.log().contains("did not start in the language"),
+        "{}",
+        server.log()
+    );
+    assert_eq!(server.close(&id).status, 204);
+
+    // No browser has an interface in Maltese. One that is started in it comes up in
+    // English, and its page is given the locale, which is all that can be done.
+    let (id, _) = server.open(speaking(4, "mt-MT", "Europe/Malta"));
+    assert_eq!(server.pages(&id).len(), 1);
+    assert_eq!(server.navigate(&id, &origin.url("/nest")).status, 200);
+    let page = server.eval(&id, TONGUE);
+    assert!(
+        page[0].as_str().is_some_and(|name| name.starts_with("mt")),
+        "{page}"
+    );
+    assert_eq!(server.eval(&id, "navigator.language"), "mt-MT");
+    let elsewhere = tongue_of_a_frame_from_elsewhere(&server, &id);
+    assert_ne!(elsewhere[0], page[0], "{elsewhere}");
+    let log = server.log();
+    assert!(
+        log.contains("did not start in the language of its profile"),
+        "{log}"
+    );
+    assert!(log.contains("mt-MT"), "{log}");
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_shared_browser_is_in_the_language_of_its_first_session() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+    let (host, first) = server.open(speaking(1, "ja-JP", "Asia/Tokyo"));
+    let (guest, second) = server.open(speaking(7, "de-DE", "Europe/Berlin"));
+    assert_eq!(first["browser_id"], second["browser_id"]);
+
+    // Each page is given the locale of its session, under the name the session has
+    // for it.
+    for (id, locale, written) in [
+        (&host, "ja-JP", "2026/1/15 12:00:00"),
+        (&guest, "de-DE", "15.1.2026, 12:00:00"),
+    ] {
+        assert_eq!(server.navigate(id, &origin.url("/nest")).status, 200);
+        let page = server.eval(id, TONGUE);
+        assert_eq!((&page[0], &page[1]), (&json!(locale), &json!(written)));
+        assert_eq!(tongue_of_a_worker(&server, id), page);
+    }
+    // What no page setting reaches is in the language the browser was started in,
+    // which is that of the session it was started for.
+    for id in [&host, &guest] {
+        assert_eq!(tongue_of_a_frame_from_elsewhere(&server, id)[0], "ja");
+        let reminder = server.eval(id, REMINDER);
+        let reminder = reminder.as_str().unwrap_or_default();
+        assert!(
+            !reminder.is_empty() && !reminder.contains("field"),
+            "{reminder}"
+        );
+    }
+}
 
 /// Whether a page is the one in front and has the keyboard.
 const IN_FRONT: &str = "[document.visibilityState, document.hasFocus()]";

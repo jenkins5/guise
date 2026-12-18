@@ -309,6 +309,11 @@ pub struct OverrideScope {
     /// Override the screen and viewport size. This pins the window to the viewport, so
     /// `outerHeight` equals `innerHeight` and `screen.availHeight` equals `screen.height`.
     pub device_metrics: bool,
+    /// Override the locale that `Intl` and the `toLocale...String()` methods use. Left
+    /// out for a browser that was started in the profile's language: it has the locale
+    /// in every page, frame and worker by itself, and under the name a browser of that
+    /// language gives it (`de`, where the profile says `de-DE`).
+    pub locale: bool,
 }
 
 impl OverrideScope {
@@ -316,6 +321,7 @@ impl OverrideScope {
     pub const ALL: Self = Self {
         user_agent: true,
         device_metrics: true,
+        locale: true,
     };
 }
 
@@ -471,7 +477,7 @@ impl TargetSession {
     }
 
     /// Applies the parts of a profile that `scope` asks for to this page via CDP
-    /// `Emulation` APIs. Timezone, locale and core count are always applied.
+    /// `Emulation` APIs. Timezone and core count are always applied.
     ///
     /// These overrides reach only this page (and the workers of its process), not popups
     /// or service workers, so whatever the browser can be given on its command line
@@ -1359,7 +1365,7 @@ impl TargetSession {
 }
 
 /// The commands that give a page the parts of a profile `scope` asks for, in the order
-/// they are sent. Timezone, locale and core count are always among them.
+/// they are sent. Timezone and core count are always among them.
 ///
 /// They hold for the page they are sent to and for as long as the session they were sent
 /// through stays attached to it.
@@ -1397,10 +1403,12 @@ pub fn override_commands(
         "Emulation.setTimezoneOverride",
         json!({ "timezoneId": ov.timezone }),
     ));
-    commands.push((
-        "Emulation.setLocaleOverride",
-        json!({ "locale": ov.locale }),
-    ));
+    if scope.locale {
+        commands.push((
+            "Emulation.setLocaleOverride",
+            json!({ "locale": ov.locale }),
+        ));
+    }
     commands.push((
         "Emulation.setHardwareConcurrencyOverride",
         json!({ "hardwareConcurrency": ov.hardware_concurrency }),

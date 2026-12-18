@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use guise_cdp::{
     CdpError, DialogLog, DialogPolicy, OverrideScope, PageInfo, PageReport, PageRules,
     ResourceType, StealthCdpClient, TargetSession, override_commands,
 };
-use guise_profile::locale::{is_plausible_timezone, locale_for_country};
+use guise_profile::locale::{browser_speaks, is_plausible_timezone, locale_for_country};
 use guise_profile::{
     CoherenceSeverity, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     to_context_override, validate_coherence,
@@ -576,9 +576,10 @@ impl BrowserPool {
         // process already has its user agent and screen from the command line, for every
         // page, popup and worker alike. Stock Chromium has no switch for the claimed
         // platform, and a shared worker hosts several identities at once.
-        let scope = OverrideScope {
+        let mut scope = OverrideScope {
             user_agent: !(dedicated && picked.kind == BrowserKind::FingerprintChromium),
             device_metrics: !dedicated,
+            locale: true,
         };
 
         // A pointer is on a pixel of the display. Windows and Linux position it by
@@ -587,16 +588,12 @@ impl BrowserPool {
             Platform::MacOs => 1.0,
             Platform::Windows | Platform::Linux => profile.screen.device_scale_factor,
         };
-        // The pages that come later (tabs that are opened, windows a page opens) are
-        // given the same before they run anything.
         let overrides = to_context_override(&profile);
-        page_rules.setup = override_commands(&overrides, scope).map_err(PoolError::Cdp)?;
-        let page_setup = page_rules.setup.clone();
 
         // Set as soon as an isolated context exists, so a failure later in the setup can
         // still dispose it.
         let mut created_context: Option<String> = None;
-        let setup_res: Result<(String, TargetSession, PageReport), PoolError> = async {
+        let setup_res: Result<(String, TargetSession, PageReport, PageSetup), PoolError> = async {
             // Downloads are refused before any page can start one: they would be written
             // to the downloads folder of whoever runs this process.
             let (target_id, ctx_id) = if dedicated {
@@ -609,14 +606,28 @@ impl BrowserPool {
                 let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
                 (target_id, ctx_id)
             };
+            // A browser that serves this profile alone was started in its language, and
+            // is asked whether it came up in it. The page is still the blank one the
+            // browser opened by itself.
+            let mut first_page = None;
+            if dedicated {
+                let page = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
+                scope.locale = !started_in_language_of(&page, &profile).await;
+                first_page = Some(page);
+            }
+            // The pages that come later (tabs that are opened, windows a page opens) are
+            // given the same as this one before they run anything.
+            page_rules.setup = override_commands(&overrides, scope)?;
+            let page_setup = page_rules.setup.clone();
             // Settled before the page loads anything: how dialogs are answered and what
             // is not loaded, in the page, the popups it opens and the frames it embeds.
             let pages = cdp.set_page_rules(&ctx_id, page_rules).await?;
-            let target = cdp
-                .attach_flat(&target_id, Some(ctx_id.clone()))
-                .await?
-                .with_pointer_grid(pointer_grid)
-                .with_setup(page_setup.clone());
+            let target = match first_page {
+                Some(page) => page,
+                None => cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?,
+            }
+            .with_pointer_grid(pointer_grid)
+            .with_setup(page_setup.clone());
             target.enable_page().await?;
             target.apply_context_override(&overrides, scope).await?;
             if dedicated {
@@ -625,11 +636,11 @@ impl BrowserPool {
                 // site sees the focus arrive.
                 target.bring_to_front().await?;
             }
-            Ok((ctx_id, target, pages))
+            Ok((ctx_id, target, pages, page_setup))
         }
         .await;
 
-        let (browser_context_id, target, pages) = match setup_res {
+        let (browser_context_id, target, pages, page_setup) = match setup_res {
             Ok(done) => done,
             Err(err) => {
                 if let Some(ctx_id) = created_context {
@@ -973,6 +984,49 @@ async fn default_context_page(cdp: &StealthCdpClient) -> Result<(String, String)
     })?;
     let context_id = page.browser_context_id.unwrap_or_default();
     Ok((page.target_id, context_id))
+}
+
+/// What every page of a session is told about who it is: the commands, in their order.
+type PageSetup = Vec<(&'static str, serde_json::Value)>;
+
+/// Asks a browser that was started for `profile` alone whether it came up in the
+/// profile's language (see [`browser_speaks`]).
+///
+/// It then has the locale by itself in every page, frame from another site, worker and
+/// window, and in what it says in its own words, such as the messages of form controls.
+/// Setting the locale on its pages would only give them another name for it than the
+/// rest of the browser uses. A browser that did not come up in the language (on Linux
+/// its language pack may not be installed, and no browser has an interface in every
+/// language) has its pages told the locale one by one, which is all that can be done.
+async fn started_in_language_of(page: &TargetSession, profile: &FingerprintProfile) -> bool {
+    /// Whether the log has said once what it means that a browser did not.
+    static EXPLAINED: AtomicBool = AtomicBool::new(false);
+
+    let locale = &profile.locale_tz.locale;
+    let own = match page
+        .eval_isolated("Intl.DateTimeFormat().resolvedOptions().locale")
+        .await
+    {
+        Ok(serde_json::Value::String(own)) => own,
+        other => {
+            debug!(?other, "the browser did not say what locale it started in");
+            return false;
+        }
+    };
+    if browser_speaks(&own, locale) {
+        debug!(%own, %locale, "the browser started in the language of its profile");
+        return true;
+    }
+    if EXPLAINED.swap(true, Ordering::Relaxed) {
+        debug!(%own, %locale, "the browser did not start in the language of its profile");
+    } else {
+        warn!(
+            %own,
+            %locale,
+            "the browser did not start in the language of its profile (it may have no language pack for it); pages are given the locale one by one, which leaves frames from other sites, service workers and the browser's own messages in the browser's language"
+        );
+    }
+    false
 }
 
 /// Owned handle to a single isolated browser session (`BrowserContext` + page target).

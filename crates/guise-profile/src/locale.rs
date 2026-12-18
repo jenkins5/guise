@@ -66,6 +66,64 @@ pub fn primary_language(locale: &str) -> &str {
     locale.split('-').next().unwrap_or(locale)
 }
 
+/// The region subtag of a locale (`US` for `en-US`, `419` for `es-419`, `TW` for
+/// `zh-Hant-TW`), if it names one.
+pub fn region(locale: &str) -> Option<&str> {
+    locale.split('-').skip(1).find(|subtag| {
+        (subtag.len() == 2 && subtag.chars().all(|c| c.is_ascii_alphabetic()))
+            || (subtag.len() == 3 && subtag.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// Whether a browser that names `own` as its locale is one set to the language of
+/// `locale`: whether `own` is what a browser reports on a machine whose language is
+/// `locale`.
+///
+/// A browser reports the language its interface is in, and has an interface in fewer
+/// languages than there are locales. Most languages come in one form, named without a
+/// region: `de` on a German, an Austrian and a Swiss machine alike. A few come in two,
+/// and every region is served by one of them. Measured on Chrome 159 and Chromium 148
+/// on macOS and on Chromium 156 on Linux:
+///
+/// - English is `en-US` or `en-GB`: `en-GB` outside the United States, except that
+///   macOS gives Canada and the Philippines `en-US`.
+/// - Spanish is `es` (`es-ES` to Chromium 148) or Latin American, which is named
+///   `es-419` or, by Chromium 148, `es-MX`.
+/// - Portuguese is `pt-BR` or `pt-PT`, the latter everywhere outside Brazil.
+/// - Chinese is `zh-CN` or `zh-TW`, the latter also in Hong Kong and Macao, where
+///   Chromium 148 has `zh-HK` instead.
+///
+/// A browser in another form of the language than its region is served by (`en-US` on
+/// a British machine) was not set to that locale, and neither was one in another
+/// language altogether, which is what a browser falls back to that has no interface in
+/// the language at all.
+pub fn browser_speaks(own: &str, locale: &str) -> bool {
+    if !primary_language(own).eq_ignore_ascii_case(primary_language(locale)) {
+        return false;
+    }
+    let (Some(own_region), Some(region)) = (region(own), region(locale)) else {
+        // `de` serves every German locale, and a locale that names no region is served
+        // by whichever form the browser has.
+        return true;
+    };
+    let region = region.to_ascii_uppercase();
+    let own_region = own_region.to_ascii_uppercase();
+    if own_region == region {
+        return true;
+    }
+    let language = primary_language(locale).to_ascii_lowercase();
+    match (language.as_str(), own_region.as_str()) {
+        ("en", "GB") => region != "US",
+        ("en", "US") => matches!(region.as_str(), "CA" | "PH"),
+        ("es", "419" | "MX") => region != "ES",
+        ("pt", "PT") => region != "BR",
+        ("zh", "TW") => matches!(region.as_str(), "HK" | "MO"),
+        ("zh", "HK") => region == "MO",
+        ("zh", "CN") => region == "SG",
+        _ => false,
+    }
+}
+
 /// Checks that `tag` has the shape of a BCP 47 language tag such as `en`, `en-US` or
 /// `zh-Hant-TW`. It does not check that the language exists.
 pub fn is_valid_language_tag(tag: &str) -> bool {
@@ -291,6 +349,76 @@ mod tests {
                 locale.ends_with(&format!("-{country}")),
                 "{country}: {locale}"
             );
+        }
+    }
+
+    #[test]
+    fn finds_the_region_of_a_locale() {
+        assert_eq!(region("en-US"), Some("US"));
+        assert_eq!(region("es-419"), Some("419"));
+        assert_eq!(region("zh-Hant-TW"), Some("TW"));
+        assert_eq!(region("sr-Latn"), None);
+        assert_eq!(region("de"), None);
+        // A language of three letters is not taken for a region.
+        assert_eq!(region("fil"), None);
+        assert_eq!(region("fil-PH"), Some("PH"));
+    }
+
+    #[test]
+    fn tells_a_browser_set_to_a_locale_from_one_that_is_not() {
+        // (what the browser reports, the locale of the profile)
+        for (own, locale) in [
+            ("de", "de-DE"),
+            ("de", "de-AT"),
+            ("ja", "ja-JP"),
+            ("fr", "fr-CA"),
+            ("fr-CA", "fr-CA"),
+            ("en-US", "en-US"),
+            ("en-GB", "en-GB"),
+            ("en-GB", "en-AU"),
+            ("en-GB", "en-CA"),
+            ("en-US", "en-CA"),
+            ("en-US", "en-PH"),
+            ("es", "es-ES"),
+            ("es-ES", "es-ES"),
+            ("es-419", "es-MX"),
+            ("es-MX", "es-AR"),
+            ("pt-BR", "pt-BR"),
+            ("pt-PT", "pt-AO"),
+            ("zh-CN", "zh-CN"),
+            ("zh-TW", "zh-HK"),
+            ("zh-HK", "zh-HK"),
+            ("zh-HK", "zh-MO"),
+            ("zh-CN", "zh-SG"),
+            ("zh-TW", "zh-Hant-TW"),
+            ("en-US", "en"),
+            ("pt-BR", "pt"),
+            ("DE", "de-de"),
+        ] {
+            assert!(browser_speaks(own, locale), "{own} for {locale}");
+        }
+        for (own, locale) in [
+            // Another language: what a browser without the language pack falls back to.
+            ("en-US", "de-DE"),
+            ("en-US", "is-IS"),
+            ("en-US", "ja-JP"),
+            // The form of the language that serves other regions.
+            ("en-US", "en-GB"),
+            ("en-US", "en-AU"),
+            ("en-GB", "en-US"),
+            ("es-419", "es-ES"),
+            ("es-MX", "es-ES"),
+            ("es-ES", "es-MX"),
+            ("pt-BR", "pt-PT"),
+            ("pt-PT", "pt-BR"),
+            ("zh-CN", "zh-TW"),
+            ("zh-CN", "zh-HK"),
+            ("zh-TW", "zh-CN"),
+            ("zh-HK", "zh-TW"),
+            ("fr-CA", "fr-FR"),
+            ("", "de-DE"),
+        ] {
+            assert!(!browser_speaks(own, locale), "{own} for {locale}");
         }
     }
 

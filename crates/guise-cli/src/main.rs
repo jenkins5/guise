@@ -14,8 +14,8 @@ use guise_pool::{
     resolve_browser_binary,
 };
 use guise_profile::{
-    GenerateOptions, LaunchArgOptions, Platform, ProfileGenerator, to_chromium_args,
-    validate_coherence,
+    GenerateOptions, HostOs, LaunchArgOptions, Platform, ProfileGenerator, launch_environment,
+    to_chromium_args, validate_coherence,
 };
 use guise_proxy::{ExitLocator, ProxyPolicy};
 use tracing_subscriber::EnvFilter;
@@ -334,9 +334,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "coherence_issues": issues,
             });
             if show_args {
+                // As this machine would start it: each system is told the language of
+                // the browser in its own way.
+                let host = HostOs::current();
                 let args = to_chromium_args(
                     &profile,
                     &LaunchArgOptions {
+                        host,
                         headless: true,
                         remote_debugging_port: 0,
                         user_data_dir: "/tmp/guise-preview".to_string(),
@@ -350,6 +354,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 );
                 out["chromium_args"] = serde_json::json!(args);
+                // On Linux the language is in the environment and not among the arguments.
+                let environment: serde_json::Map<String, serde_json::Value> =
+                    launch_environment(&profile, host)
+                        .into_iter()
+                        .map(|(name, value)| (name, value.into()))
+                        .collect();
+                if !environment.is_empty() {
+                    out["chromium_env"] = environment.into();
+                }
             }
             println!("{}", serde_json::to_string_pretty(&out)?);
         }

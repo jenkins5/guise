@@ -838,6 +838,11 @@ const tell = () => parent.postMessage(String(pic.naturalWidth), '*');
 pic.addEventListener('load', tell); pic.addEventListener('error', tell);
 </script>"#;
 
+/// A service worker that answers what it is asked: the value of the expression it is
+/// sent, through the port that comes with it.
+const ANSWERING_WORKER: &str =
+    "onmessage = asked => asked.ports[0].postMessage(new Function('return ' + asked.data)());";
+
 /// A web site for browsers to visit:
 ///
 /// - `/slow?ms=N` answers after `N` milliseconds,
@@ -847,6 +852,7 @@ pic.addEventListener('load', tell); pic.addEventListener('error', tell);
 ///   (its own path plus `.png`, `.css`, `.js` and `.json`), a worker that fetches one
 ///   more (`-worker.js` and `-worker.json`) and a frame from another site,
 /// - `/noting` notes who the browser is while it loads,
+/// - `/answering.js` is a service worker that answers with the value of what it is sent,
 /// - `/nest` is a page with frames in it, one inside another and from two sites,
 /// - `/where` answers as a lookup service that sees its visitor in Tokyo, and
 ///   `/where-unsure` as one that knows the address and nothing else,
@@ -878,6 +884,9 @@ impl Origin {
             let other = match path.rsplit_once('.').map(|(_, extension)| extension) {
                 Some("js") if path.ends_with("-worker.js") => {
                     Some(file("text/javascript", GALLERY_WORKER.as_bytes()))
+                }
+                Some("js") if path == "/answering.js" => {
+                    Some(file("text/javascript", ANSWERING_WORKER.as_bytes()))
                 }
                 Some("png") => Some(file("image/png", PNG)),
                 Some("css") => Some(file("text/css", b"body { background: rgb(1, 2, 3); }")),
