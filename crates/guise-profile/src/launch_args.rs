@@ -1,16 +1,17 @@
 use serde::{Deserialize, Serialize};
 
-use crate::locale::{is_valid_language_tag, language_list};
+use crate::locale::{is_plausible_timezone, is_valid_language_tag, language_list};
 use crate::model::{FingerprintProfile, NoisePolicy, SpoofFeature};
 
 /// The operating system a browser is started on. Each has its own way of telling a
-/// browser which language to come up in (see [`to_chromium_args`] and
-/// [`launch_environment`]).
+/// browser which language to come up in and which time zone it is in (see
+/// [`to_chromium_args`] and [`launch_environment`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostOs {
     MacOs,
     Linux,
-    /// Windows, and whatever else takes the language from `--lang`.
+    /// Windows, and whatever else takes the language from `--lang` and has no variable
+    /// for the time zone.
     Other,
 }
 
@@ -357,19 +358,35 @@ fn macos_language_arguments(profile: &FingerprintProfile, host: HostOs) -> Vec<S
     ]
 }
 
-/// The environment variables that start a browser on `host` in the profile's language,
-/// beside its command line.
+/// The environment variables that start a browser on `host` as the profile's own, beside
+/// its command line: in its language, and in its time zone.
 ///
 /// On Linux the browser takes its language from the environment, where `LANGUAGE` comes
 /// before the locale variables, and does not read `--lang`. It needs its language pack
 /// for it (the `locales/*.pak` files, which some distributions package separately) and
 /// stays in English without.
+///
+/// `TZ` is where a program on macOS or Linux is told its time zone, and a browser there
+/// takes it for the zone of the machine. Every page, frame and worker is then in it by
+/// itself, where a zone that is set on a page (`Emulation.setTimezoneOverride`) reaches
+/// that page's process only: a frame from another site lives in a process of its own and
+/// would tell the zone of the machine. Stock Chrome has nothing else for it.
+/// `fingerprint-chromium` has `--timezone`, which comes before this where both are
+/// given. On Windows the variable means something else to the C runtime (`PST8PDT`,
+/// not `America/Los_Angeles`) and is left alone.
 pub fn launch_environment(profile: &FingerprintProfile, host: HostOs) -> Vec<(String, String)> {
+    let mut environment = Vec::new();
     let locale = &profile.locale_tz.locale;
-    if host != HostOs::Linux || !is_valid_language_tag(locale) {
-        return Vec::new();
+    if host == HostOs::Linux && is_valid_language_tag(locale) {
+        environment.push(("LANGUAGE".to_string(), locale.replace('-', "_")));
     }
-    vec![("LANGUAGE".to_string(), locale.replace('-', "_"))]
+    let timezone = &profile.locale_tz.timezone;
+    // Nothing but the name of a zone is passed on. A profile with anything else is
+    // turned away when its zone is set on the page.
+    if matches!(host, HostOs::MacOs | HostOs::Linux) && is_plausible_timezone(timezone) {
+        environment.push(("TZ".to_string(), timezone.clone()));
+    }
+    environment
 }
 
 #[cfg(test)]
@@ -560,7 +577,12 @@ mod tests {
             locale: Some("de-DE".to_string()),
             ..Default::default()
         });
-        let env = |host| launch_environment(&profile, host);
+        // The time zone is told another way (see the next test).
+        let env = |host| {
+            let mut told = launch_environment(&profile, host);
+            told.retain(|(name, _)| name != "TZ");
+            told
+        };
 
         // The switch is there for every system, and is all that Windows needs.
         let plain = args_on(HostOs::Other, &profile, true, true);
@@ -603,7 +625,55 @@ mod tests {
         let mac = args_on(HostOs::MacOs, &odd, true, true);
         assert!(mac.iter().all(|arg| !arg.contains("AppleLanguages")));
         assert!(not_switches(&mac).is_empty(), "{mac:?}");
-        assert!(launch_environment(&odd, HostOs::Linux).is_empty());
+        let told = launch_environment(&odd, HostOs::Linux);
+        assert!(told.iter().all(|(name, _)| name != "LANGUAGE"), "{told:?}");
+    }
+
+    #[test]
+    fn a_browser_is_told_its_time_zone_where_the_system_has_a_variable_for_it() {
+        let mut profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(77),
+            platform: Some(Platform::Windows),
+            timezone: Some("America/Argentina/Buenos_Aires".to_string()),
+            ..Default::default()
+        });
+        let zone = |profile: &FingerprintProfile, host| {
+            let told = launch_environment(profile, host);
+            let zones: Vec<String> = told
+                .into_iter()
+                .filter(|(name, _)| name == "TZ")
+                .map(|(_, value)| value)
+                .collect();
+            assert!(zones.len() <= 1, "{zones:?}");
+            zones.into_iter().next()
+        };
+        let named = Some("America/Argentina/Buenos_Aires".to_string());
+        assert_eq!(zone(&profile, HostOs::MacOs), named);
+        assert_eq!(zone(&profile, HostOs::Linux), named);
+        // To the C runtime of Windows the variable is a rule (`PST8PDT`), not a name.
+        assert_eq!(zone(&profile, HostOs::Other), None);
+
+        // A browser of its own gets the switch as well, which is the one that
+        // `fingerprint-chromium` goes by. One that is shared has the variable only, and
+        // is in the zone of the session it was started for.
+        let alone = args_on(HostOs::MacOs, &profile, true, true);
+        let shared = args_on(HostOs::MacOs, &profile, false, true);
+        let switch = "--timezone=America/Argentina/Buenos_Aires".to_string();
+        assert!(alone.contains(&switch));
+        assert!(!shared.contains(&switch));
+
+        // Only the name of a zone is passed on: `TZ` can also be a rule or name a file.
+        for odd in [
+            ":/etc/passwd",
+            "/etc/localtime",
+            "",
+            "Europe/Ber lin",
+            "<+03>-3",
+        ] {
+            profile.locale_tz.timezone = odd.to_string();
+            assert_eq!(zone(&profile, HostOs::Linux), None, "{odd}");
+            assert_eq!(zone(&profile, HostOs::MacOs), None, "{odd}");
+        }
     }
 
     #[test]

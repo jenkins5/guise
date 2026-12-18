@@ -930,24 +930,33 @@ const DATE_AS_WRITTEN: usize = 7;
 
 /// What a document or a worker reads of the language its browser is in: the name of the
 /// locale, and a date and a number written its way. The date is the same in every time
-/// zone: a browser that has no switch for its time zone has it set on its pages, and
-/// its frames from other sites tell the time of the machine.
+/// zone, which is another matter (see [`ZONE`]).
 const TONGUE: &str = "[Intl.DateTimeFormat().resolvedOptions().locale, \
                       new Date(Date.UTC(2026, 0, 15, 12)).toLocaleString(undefined, { timeZone: 'UTC' }), \
                       (1234.5).toLocaleString()]";
 
-/// [`TONGUE`] as a worker of the page reads it.
-fn tongue_of_a_worker(server: &Server, id: &str) -> Value {
+/// What a document or a worker reads of the time zone it is in: its name, and how many
+/// minutes behind UTC it is in January and in July.
+const ZONE: &str = "[Intl.DateTimeFormat().resolvedOptions().timeZone, \
+                    new Date(2026, 0, 15).getTimezoneOffset(), \
+                    new Date(2026, 6, 15).getTimezoneOffset()]";
+
+/// Whether a browser on this machine can be told its time zone when it is started,
+/// whatever browser it is: `fingerprint-chromium` has a switch for it everywhere.
+const ZONE_IS_TOLD_AT_START: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
+/// The value of `what` as a worker of the page reads it.
+fn read_by_a_worker(server: &Server, id: &str, what: &str) -> Value {
     let asked = format!(
         "new Promise(done => {{ \
-         const worker = new Worker(URL.createObjectURL(new Blob([`postMessage({TONGUE})`]))); \
+         const worker = new Worker(URL.createObjectURL(new Blob([`postMessage({what})`]))); \
          worker.onmessage = said => done(said.data); }})"
     );
     server.eval(id, &asked)
 }
 
-/// [`TONGUE`] as a service worker of the page's site reads it.
-fn tongue_of_a_service_worker(server: &Server, id: &str) -> Value {
+/// The value of `what` as a service worker of the page's site reads it.
+fn read_by_a_service_worker(server: &Server, id: &str, what: &str) -> Value {
     let asked = format!(
         "(async () => {{ \
          const registered = await navigator.serviceWorker.register('/answering.js'); \
@@ -955,19 +964,35 @@ fn tongue_of_a_service_worker(server: &Server, id: &str) -> Value {
          const line = new MessageChannel(); \
          return await new Promise(done => {{ \
            line.port1.onmessage = said => done(said.data); \
-           worker.postMessage(`{TONGUE}`, [line.port2]); }}); }})()"
+           worker.postMessage(`{what}`, [line.port2]); }}); }})()"
     );
     server.eval(id, &asked)
 }
 
-/// [`TONGUE`] as the frame from another site reads it that `/nest` has.
-fn tongue_of_a_frame_from_elsewhere(server: &Server, id: &str) -> Value {
+/// The frame from another site that `/nest` has.
+fn frame_from_elsewhere(server: &Server, id: &str) -> String {
     let frames = server.frames(id, None);
-    let far = frame(&frames, "/nest-inner", "")["frame_id"]
+    frame(&frames, "/nest-inner", "")["frame_id"]
         .as_str()
         .expect("a frame id")
-        .to_string();
-    server.eval_in(id, None, Some(&far), TONGUE)
+        .to_string()
+}
+
+/// The value of `what` as the frame from another site reads it that `/nest` has.
+fn read_by_a_frame_from_elsewhere(server: &Server, id: &str, what: &str) -> Value {
+    let far = frame_from_elsewhere(server, id);
+    server.eval_in(id, None, Some(&far), what)
+}
+
+/// The value of `what` as a worker reads it that the frame from another site starts.
+fn read_by_a_worker_from_elsewhere(server: &Server, id: &str, what: &str) -> Value {
+    let far = frame_from_elsewhere(server, id);
+    let asked = format!(
+        "new Promise(done => {{ \
+         const worker = new Worker(URL.createObjectURL(new Blob([`postMessage({what})`]))); \
+         worker.onmessage = said => done(said.data); }})"
+    );
+    server.eval_in(id, None, Some(&far), &asked)
 }
 
 /// What the browser tells someone who left a required field empty: words of its own,
@@ -1008,9 +1033,9 @@ fn a_browser_of_its_own_is_in_the_language_of_its_session() {
     assert_eq!(server.eval(&id, "navigator.language"), "de-DE");
     // The same wherever it is read: nothing was set on the page that the rest of the
     // browser would not have.
-    assert_eq!(tongue_of_a_worker(&server, &id), german);
-    assert_eq!(tongue_of_a_service_worker(&server, &id), german);
-    assert_eq!(tongue_of_a_frame_from_elsewhere(&server, &id), german);
+    assert_eq!(read_by_a_worker(&server, &id, TONGUE), german);
+    assert_eq!(read_by_a_service_worker(&server, &id, TONGUE), german);
+    assert_eq!(read_by_a_frame_from_elsewhere(&server, &id, TONGUE), german);
     // A window for another site reads it while its first document loads.
     let far = origin.url_on_localhost("/noting?elsewhere");
     server.eval(&id, &format!("window.open('{far}'); 0"));
@@ -1051,7 +1076,7 @@ fn a_browser_of_its_own_is_in_the_language_of_its_session() {
         "{page}"
     );
     assert_eq!(server.eval(&id, "navigator.language"), "mt-MT");
-    let elsewhere = tongue_of_a_frame_from_elsewhere(&server, &id);
+    let elsewhere = read_by_a_frame_from_elsewhere(&server, &id, TONGUE);
     assert_ne!(elsewhere[0], page[0], "{elsewhere}");
     let log = server.log();
     assert!(
@@ -1080,18 +1105,115 @@ fn a_shared_browser_is_in_the_language_of_its_first_session() {
         assert_eq!(server.navigate(id, &origin.url("/nest")).status, 200);
         let page = server.eval(id, TONGUE);
         assert_eq!((&page[0], &page[1]), (&json!(locale), &json!(written)));
-        assert_eq!(tongue_of_a_worker(&server, id), page);
+        assert_eq!(read_by_a_worker(&server, id, TONGUE), page);
     }
     // What no page setting reaches is in the language the browser was started in,
     // which is that of the session it was started for.
     for id in [&host, &guest] {
-        assert_eq!(tongue_of_a_frame_from_elsewhere(&server, id)[0], "ja");
+        assert_eq!(read_by_a_frame_from_elsewhere(&server, id, TONGUE)[0], "ja");
         let reminder = server.eval(id, REMINDER);
         let reminder = reminder.as_str().unwrap_or_default();
         assert!(
             !reminder.is_empty() && !reminder.contains("field"),
             "{reminder}"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_browser_of_its_own_is_in_the_time_zone_of_its_session() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+
+    // A zone with summer time, one that is 45 minutes off the hour, and one that the
+    // browser has under an older name. None of them is where a machine that runs this
+    // is likely to be.
+    for (seed, zone, as_read) in [
+        (3, "Europe/Berlin", json!(["Europe/Berlin", -60, -120])),
+        (4, "Asia/Kathmandu", json!(["Asia/Katmandu", -345, -345])),
+        (
+            5,
+            "Australia/Lord_Howe",
+            json!(["Australia/Lord_Howe", -660, -630]),
+        ),
+    ] {
+        let (id, _) = server.open(speaking(seed, "en-US", zone));
+        assert_eq!(server.navigate(&id, &origin.url("/nest")).status, 200);
+        assert_eq!(server.eval(&id, ZONE), as_read);
+        assert_eq!(read_by_a_worker(&server, &id, ZONE), as_read);
+        assert_eq!(read_by_a_service_worker(&server, &id, ZONE), as_read);
+        // A frame from another site runs in a process of its own, which nothing that
+        // is set on the page reaches: it is in the zone the browser was started in.
+        if ZONE_IS_TOLD_AT_START {
+            assert_eq!(read_by_a_frame_from_elsewhere(&server, &id, ZONE), as_read);
+            assert_eq!(read_by_a_worker_from_elsewhere(&server, &id, ZONE), as_read);
+        }
+        assert_eq!(server.close(&id).status, 204);
+    }
+
+    // A zone no browser knows is turned away, although a browser that is started in
+    // one takes the name on its pages without complaint, and then has no zone at all.
+    let nowhere = server.request(
+        "POST",
+        "/v1/sessions",
+        Some(&speaking(9, "en-US", "Mars/Olympus_Mons")),
+    );
+    assert_eq!(nowhere.status, 400, "{}", nowhere.text());
+    assert!(
+        nowhere.error().contains("timezone `Mars/Olympus_Mons`"),
+        "{}",
+        nowhere.error()
+    );
+    let health = server.request("GET", "/health", None).json();
+    assert_eq!(health["pool"]["active_browsers"], 0, "{health}");
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_shared_browser_is_in_the_time_zone_of_its_first_session() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+
+    // A session in a zone no browser knows is turned away. The browser that was
+    // started for it, in that zone, is not kept for the sessions that follow: it would
+    // tell their frames that it has no time zone at all.
+    let nowhere = server.request(
+        "POST",
+        "/v1/sessions",
+        Some(&speaking(9, "en-US", "Mars/Olympus_Mons")),
+    );
+    assert_eq!(nowhere.status, 400, "{}", nowhere.text());
+    assert!(
+        nowhere.error().contains("Mars/Olympus_Mons"),
+        "{}",
+        nowhere.error()
+    );
+    let browsers =
+        || server.request("GET", "/health", None).json()["pool"]["active_browsers"].clone();
+    assert_eq!(browsers(), 0);
+
+    let (host, first) = server.open(speaking(1, "ja-JP", "Asia/Tokyo"));
+    let (guest, second) = server.open(speaking(7, "de-DE", "Europe/Berlin"));
+    assert_eq!(first["browser_id"], second["browser_id"]);
+    assert_eq!(browsers(), 1);
+
+    // Each page is in the zone of its session.
+    let tokyo = json!(["Asia/Tokyo", -540, -540]);
+    let berlin = json!(["Europe/Berlin", -60, -120]);
+    for (id, zone) in [(&host, &tokyo), (&guest, &berlin)] {
+        assert_eq!(server.navigate(id, &origin.url("/nest")).status, 200);
+        assert_eq!(server.eval(id, ZONE), *zone);
+        assert_eq!(read_by_a_worker(&server, id, ZONE), *zone);
+    }
+    // What no page setting reaches is in the zone the browser was started in, which
+    // is that of the session it was started for, and not where this machine is.
+    if ZONE_IS_TOLD_AT_START {
+        for id in [&host, &guest] {
+            assert_eq!(read_by_a_frame_from_elsewhere(&server, id, ZONE), tokyo);
+        }
     }
 }
 

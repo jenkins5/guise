@@ -181,6 +181,10 @@ struct ManagedBrowser {
     instance: BrowserInstance,
     dir_lease: Option<ProfileDirLease>,
     active_contexts: usize,
+    /// Takes no further sessions and goes when the ones it has are closed: the session
+    /// it was started for could not be set up in it (see
+    /// [`BrowserPool::retire_when_idle`]).
+    retiring: bool,
 }
 
 impl ManagedBrowser {
@@ -228,6 +232,9 @@ struct PickedBrowser {
     kind: BrowserKind,
     worker_seed: u32,
     persistent: bool,
+    /// Started just now, for the session that asked: as that session's, in its language
+    /// and time zone.
+    fresh: bool,
 }
 
 enum Placement {
@@ -637,6 +644,7 @@ impl BrowserPool {
             .with_setup(page_setup.clone());
             target.enable_page().await?;
             target.apply_context_override(&overrides, scope).await?;
+            in_a_time_zone(&target, &profile).await?;
             if dedicated {
                 // The tab a browser opens at launch is not focused, unlike the pages a
                 // shared worker creates. It still shows its blank start document, so no
@@ -652,6 +660,9 @@ impl BrowserPool {
             Err(err) => {
                 if let Some(ctx_id) = created_context {
                     let _ = cdp.dispose_browser_context(&ctx_id).await;
+                }
+                if picked.fresh {
+                    self.retire_when_idle(picked.id).await;
                 }
                 self.release_browser_slot(picked.id).await;
                 return Err(err);
@@ -833,6 +844,7 @@ impl BrowserPool {
             kind: instance.capabilities().kind,
             worker_seed: instance.base_profile().seed,
             persistent: instance.is_persistent(),
+            fresh: true,
         };
         state.browsers.insert(
             picked.id,
@@ -843,6 +855,7 @@ impl BrowserPool {
                 instance,
                 dir_lease,
                 active_contexts: 1,
+                retiring: false,
             },
         );
         info!(
@@ -875,6 +888,7 @@ impl BrowserPool {
                 .iter()
                 .filter(|(_, b)| {
                     !b.dedicated
+                        && !b.retiring
                         && b.platform == profile.platform
                         && b.active_contexts < config.max_contexts_per_browser
                         && b.instance.age() < config.max_browser_age
@@ -894,6 +908,7 @@ impl BrowserPool {
                     kind: worker.instance.capabilities().kind,
                     worker_seed: worker.instance.base_profile().seed,
                     persistent: false,
+                    fresh: false,
                 });
             }
 
@@ -935,7 +950,7 @@ impl BrowserPool {
                 let dead = !worker.instance.is_alive();
                 let idle = worker.active_contexts == 0;
                 let expired = worker.instance.age() >= self.inner.config.max_browser_age;
-                if (dead || (idle && (worker.dedicated || expired)))
+                if (dead || (idle && (worker.dedicated || expired || worker.retiring)))
                     && let Some(removed) = state.browsers.remove(&browser_id)
                 {
                     to_shutdown = Some(removed);
@@ -944,8 +959,23 @@ impl BrowserPool {
         }
         self.inner.changed.notify_waiters();
         if let Some(old) = to_shutdown {
-            debug!(%browser_id, "shutting down dead, dedicated or expired idle browser worker");
+            debug!(%browser_id, "shutting down dead, dedicated, expired or retiring idle browser worker");
             old.shutdown().await;
+        }
+    }
+
+    /// Keeps a browser from being given to further sessions, after the session it was
+    /// started for could not be set up in it.
+    ///
+    /// The browser was started as that session's own: in its language and, through
+    /// the environment, in its time zone. Whatever the session asked for that could not
+    /// be done may be in the browser too. Started in a time zone it does not know, a
+    /// browser has none, and every frame from another site would say so for as long as
+    /// the browser is kept.
+    async fn retire_when_idle(&self, browser_id: Uuid) {
+        let mut state = self.inner.state.lock().await;
+        if let Some(worker) = state.browsers.get_mut(&browser_id) {
+            worker.retiring = true;
         }
     }
 
@@ -1034,6 +1064,39 @@ async fn started_in_language_of(page: &TargetSession, profile: &FingerprintProfi
         );
     }
     false
+}
+
+/// Checks that a page that was told its time zone is in one.
+///
+/// A browser turns down a zone it does not know when the zone is set on a page, with one
+/// exception. A browser that was itself started in that zone (see `launch_environment`)
+/// has no time zone at all, and then takes the same name on its pages without a word:
+/// they would say that they are in no zone, at the time of UTC. So the page is asked,
+/// and a session that asks for such a zone is turned away as it is by any other browser.
+async fn in_a_time_zone(
+    page: &TargetSession,
+    profile: &FingerprintProfile,
+) -> Result<(), PoolError> {
+    let zone = page
+        .eval_isolated("Intl.DateTimeFormat().resolvedOptions().timeZone")
+        .await?;
+    if names_a_time_zone(&zone) {
+        return Ok(());
+    }
+    Err(CdpError::InvalidOverride {
+        field: "timezone",
+        value: profile.locale_tz.timezone.clone(),
+        reason: "it knows no such time zone".to_string(),
+    }
+    .into())
+}
+
+/// Whether what a page gave as the name of its time zone is one. A browser without a
+/// zone gives none (Chrome 159 and `fingerprint-chromium` 148 on macOS) or the name
+/// that stands for not knowing (Chromium 156 on Linux).
+fn names_a_time_zone(said: &serde_json::Value) -> bool {
+    said.as_str()
+        .is_some_and(|name| !name.is_empty() && name != "Etc/Unknown")
 }
 
 /// Owned handle to a single isolated browser session (`BrowserContext` + page target).
@@ -1307,6 +1370,18 @@ impl Drop for SessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_without_a_time_zone_is_told_from_one_with() {
+        use serde_json::json;
+        for said in [json!("Europe/Berlin"), json!("UTC"), json!("Etc/GMT+5")] {
+            assert!(names_a_time_zone(&said), "{said}");
+        }
+        // What a browser says that was started in a zone it does not know.
+        for said in [json!(null), json!("Etc/Unknown"), json!(""), json!(0)] {
+            assert!(!names_a_time_zone(&said), "{said}");
+        }
+    }
     use guise_profile::WebGlMode;
 
     #[test]

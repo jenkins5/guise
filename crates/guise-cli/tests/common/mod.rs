@@ -70,10 +70,12 @@ pub fn http(
         request.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes())?;
-    if let Some(body) = body {
-        stream.write_all(body)?;
-    }
+    // Head and body go out together. A server may answer from the head alone and close
+    // (a request it turns away), and a body that arrives after that resets the
+    // connection, which can take the answer with it.
+    let mut request = request.into_bytes();
+    request.extend_from_slice(body.unwrap_or_default());
+    stream.write_all(&request)?;
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;

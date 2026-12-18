@@ -123,12 +123,12 @@ What a page says reaches the model: text read with `evaluate` and whatever a scr
 
 ## Isolation Modes and Fidelity
 
-**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set when the browser is started (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`, and the language the browser itself is in, see [Language of the browser](#language-of-the-browser)), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a focused window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
+**Dedicated (default)** gives each session a browser process and profile directory of its own, running in that browser's ordinary default context. The whole identity is set when the browser is started (`--fingerprint*`, `--user-agent`, `--accept-lang`, `--timezone`, `--screen-info`, `--window-size`, and the language and time zone the browser itself is in, see [Language of the browser](#language-of-the-browser) and [Time zone of the browser](#time-zone-of-the-browser)), so the page, its iframes, web workers, service workers, popups and the request headers all report the same thing: user agent, `Sec-CH-UA` client hints, languages, timezone, core count, screen size, usable screen area and a focused window with real browser chrome. Verified against `fingerprint-chromium` 148.0.7778.215.
 
 **Shared** multiplexes several sessions onto one browser process, each in its own browser context with its own cookies, storage, proxy, timezone, locale, user agent and screen size, applied per page over CDP. It uses far less memory (see [Memory](#memory)) and is less convincing:
 
 - Canvas, audio, font and WebGL fingerprints, the claimed platform and the core count come from the process, so all sessions on a worker share those of its first profile.
-- Per-page overrides reach the tabs and windows of a session (see [Pages and frames](#pages-and-frames)), but not frames from other sites or service workers: those tell the time zone of the machine and not the session's screen.
+- Per-page overrides reach the tabs and windows of a session (see [Pages and frames](#pages-and-frames)), but not frames from other sites or service workers: those do not tell the session's screen, and are in the time zone the browser was started in, which is that of the session it was started for (see [Time zone of the browser](#time-zone-of-the-browser)).
 - The contexts are off-the-record ones, in which the browser exposes a single language to workers.
 - The browser itself is in the language of the session it was started for. Each page is given the locale of its own session, but what no page setting reaches is in that first language for every session on the worker: frames from other sites, service workers and the messages of form controls.
 - `screen.availHeight` equals `screen.height`, and the window has no browser chrome.
@@ -439,6 +439,20 @@ A browser is in a language of its own, apart from the languages it tells sites i
 - **In shared mode** the browser is in the language of the session it was started for, and each page is given the locale of its own session.
 
 Measured with `fingerprint-chromium` 148 and Chrome 159 on macOS, where the tests run, and with Debian's Chromium 156 on Linux started by hand in a container. Windows was not measured; a browser there is asked at its start like any other.
+
+## Time Zone of the Browser
+
+A time zone that is set on a page reaches the process that page runs in, and no further. A frame from another site runs in a process of its own, with the workers it starts, and tells the time zone the browser itself is in. So the browser is started in the zone of its session's profile:
+
+- **On macOS and Linux through the `TZ` environment variable**, which a browser there takes for the zone of the machine. It is all stock Chrome has: without it, a frame from another site told where the machine really is. `guise profile --show-args` prints it under `chromium_env`.
+- **`fingerprint-chromium` has `--timezone`**, on every system, and goes by the switch where both are given.
+- **On Windows with stock Chrome** nothing tells the browser at its start (the variable means something else there), and frames from other sites tell the zone of the machine.
+- **In shared mode** the browser is in the zone of the session it was started for. Each page is in the zone of its own session; frames from other sites are in that first zone for every session on the worker, and no longer in the machine's.
+- **The zone is still set on every page** as well, so a page is right whatever became of the browser's start.
+- **A zone the browser does not know is refused with `400`**, and the browser that was started for that session is not kept for others: started in a zone it does not know, a browser has none at all.
+- **The browser has its own name for some zones**, as every Chrome does: `Intl` says `Asia/Calcutta` for `Asia/Kolkata`, `Europe/Kiev` for `Europe/Kyiv`, `America/Buenos_Aires` for `America/Argentina/Buenos_Aires`. The times are the same.
+
+Measured with `fingerprint-chromium` 148 and Chrome 159 on macOS, where the tests run, and with Debian's Chromium 156 on Linux started by hand in a container. Windows was not measured.
 
 ## Input and Locale Fidelity
 

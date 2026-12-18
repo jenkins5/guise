@@ -91,9 +91,16 @@ fn profile_command_shows_how_this_machine_tells_a_browser_its_language() {
         .windows(2)
         .any(|pair| pair == ["-AppleLanguages", "<array><string>de-DE</string></array>"]);
     assert_eq!(listed, cfg!(target_os = "macos"), "{args:?}");
+    // Both have the environment for the time zone, which here is the one a profile
+    // has when nothing names another.
     let environment = &printed["chromium_env"];
     if cfg!(target_os = "linux") {
-        assert_eq!(*environment, json!({ "LANGUAGE": "de_DE" }));
+        assert_eq!(
+            *environment,
+            json!({ "LANGUAGE": "de_DE", "TZ": "America/New_York" })
+        );
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(*environment, json!({ "TZ": "America/New_York" }));
     } else {
         assert_eq!(*environment, Value::Null);
     }
