@@ -9,7 +9,7 @@ A cross-platform, low-memory, high-concurrency stealth Chromium runtime written 
 | Crate | Responsibility |
 | :--- | :--- |
 | `crates/guise-profile` | Deterministic device profile synthesis aligned with `fingerprint-chromium` 148 (a device catalogue built around the GPU and `deviceMemory` the browser derives from the seed, coherence checks, effective Chromium CLI flags). |
-| `crates/guise-proxy` | Embedded async local HTTP/CONNECT proxy bridge supporting authenticated HTTP and SOCKS5 (`ATYP=0x03` remote DNS) upstreams, domain blocking, traffic counters, and explained failures. |
+| `crates/guise-proxy` | Embedded async local HTTP/CONNECT proxy bridge supporting authenticated HTTP, HTTPS (TLS to the proxy) and SOCKS5 (`ATYP=0x03` remote DNS) upstreams, domain blocking, traffic counters, and explained failures. |
 | `crates/guise-cdp` | Multiplexed stealth CDP client over a single WebSocket (`flatten: true`), blocking `Runtime.enable` at the transport boundary, evaluating scripts in isolated worlds, and dispatching realistic mouse/keyboard input. |
 | `crates/guise-pool` | Cross-platform Chromium process pool with binary capability probing, `Dedicated` vs `Shared` isolation modes, ephemeral or persistent `profile_dir`, zero-race `--remote-debugging-port=0` stderr discovery, and OS process-tree cleanup. |
 | `crates/guise-cli` | `guise` CLI (`doctor`, `profile`, `serve`, `mcp`), the Axum HTTP/JSON control API with automatic idle session TTL reaping, and the same API as MCP tools for AI agents. |
@@ -353,7 +353,8 @@ curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/
   -d '{"proxy": "socks5://user:p%40ss@203.0.113.7:1080", "blocked_domains": ["doubleclick.net"]}'
 ```
 
-- **Schemes**: `http://` (default port 8080) and `socks5://` or `socks5h://` (default port 1080). An explicit port is always used as written.
+- **Schemes**: `http://` (default port 8080), `https://` (default port 443) and `socks5://` or `socks5h://` (default port 1080). An explicit port is always used as written.
+- **`https://`** is an HTTP proxy that is spoken to inside TLS, so the proxy's username and password and the names of the sites asked for cross the network encrypted. See [HTTPS proxies](#https-proxies) for whose certificate is accepted.
 - **Credentials** are percent-decoded, so write `@`, `:`, `/`, `%` and spaces in a username or password as `%40`, `%3A`, `%2F`, `%25` and `%20`.
 - **IPv6** proxy addresses go in brackets: `socks5://[2001:db8::7]:1080`.
 - **DNS** for a SOCKS5 proxy is resolved by the proxy: host names are passed on as names, IP addresses as addresses.
@@ -363,7 +364,7 @@ Each such session gets a small proxy of its own on `127.0.0.1` that the browser 
 | Answer | When |
 | :--- | :--- |
 | `403` | The host is on the session's `blocked_domains`. |
-| `502` | The upstream proxy is unreachable, rejected the configured credentials, refused the target or closed the connection; or, without an upstream proxy, the target itself is unreachable. |
+| `502` | The upstream proxy is unreachable, rejected the configured credentials, refused the target or closed the connection; an `https://` proxy presented a certificate that is not accepted, or did not answer in TLS; or, without an upstream proxy, the target itself is unreachable. |
 | `504` | The upstream proxy or the target did not answer within 15 seconds. |
 | `400` | The request is not a proxy request. |
 
@@ -377,6 +378,30 @@ A page load that hits one of these fails: `navigate` answers `502` with Chromium
 ```
 
 The same reason is the `details` of the `Proxy-Status` header on the answer the browser received, and it is kept per session: `proxy_metrics` in `GET /v1/sessions` counts `total_requests`, `blocked_requests`, `failed_requests`, `bytes_tx` and `bytes_rx`, and carries the most recent reason as `last_error`. A broken upstream proxy is also logged as a warning, once per distinct reason. Reasons never include the proxy password.
+
+### HTTPS proxies
+
+```bash
+guise serve --proxy-ca-file /etc/guise/proxy-ca.pem     # or GUISE_PROXY_CA_FILE; only for a proxy with a private authority
+curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/json' \
+  -d '{"proxy": "https://user:pass@proxy.example.net"}'
+```
+
+- **The proxy has to be who its certificate says.** The certificate is checked against the name or address in the proxy URL, its dates, and the public certificate authorities built into guise (Mozilla's list; the machine's own certificate store is not read). Nothing is sent to a proxy that fails the check, the credentials least of all, and there is no option that skips it: a proxy that anyone can stand in for is worse than one that says plainly it is not encrypted.
+- **A proxy of your own** with a certificate from a private authority: name a PEM file with that authority's certificate (or several) in `--proxy-ca-file`. They are trusted in addition to the public ones, and only for proxies: which sites a page trusts stays the browser's business. The server does not start when the file cannot be read or holds no certificate.
+- **A certificate that signs itself** can be named as its own authority if it is an ordinary server certificate. One marked as a certificate authority is refused as a server's own, and `openssl req -x509` marks them that way unless told `-addext basicConstraints=critical,CA:FALSE`. Making a small authority and a server certificate issued by it avoids the question.
+- **What fails is said**, as `proxy_error` and in the log like any other proxy failure:
+
+  | Reason | Meaning |
+  | :--- | :--- |
+  | `presented a certificate from an authority that is not trusted` | Not issued by a public authority or one in `--proxy-ca-file`. |
+  | `presented a certificate that is for another name` | The URL names the proxy differently than its certificate does (an IP address instead of the host name, say). |
+  | `presented a certificate that has expired` / `that is not valid yet` | Its dates, by this machine's clock. |
+  | `did not answer in TLS` | The port speaks something else: most often a plain HTTP proxy, which is named with `http://`. |
+  | `answered in TLS`, or `closed the connection without answering (an HTTPS proxy does that when it is named with http://)` | The reverse: an `http://` URL for a proxy that expects TLS. Some say so in TLS; others, Squid among them, hang up without a word, which a proxy may also do for reasons of its own. |
+
+- **What the proxy sees** is a TLS connection made by guise, not by the browser, so its TLS fingerprint is that of a Rust program. Sites do not see this connection: to them the browser's own TLS arrives through the tunnel, as with any other proxy. A proxy that looks at how its clients speak TLS can tell that it is not being spoken to by Chrome.
+- HTTP/1.1 is spoken inside the TLS. Proxies that only take HTTP/2 or HTTP/3 (`h2`, QUIC, MASQUE) are not supported.
 
 ## Time Zone and Language of the Proxy Exit
 

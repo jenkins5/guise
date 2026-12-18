@@ -17,6 +17,14 @@ pub enum UpstreamProxy {
         username: Option<String>,
         password: Option<String>,
     },
+    /// An HTTP proxy that is spoken to inside TLS, so that neither the credentials nor
+    /// the names of the sites asked for cross the network in the clear.
+    Https {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
     Socks5 {
         host: String,
         port: u16,
@@ -27,11 +35,12 @@ pub enum UpstreamProxy {
 
 impl UpstreamProxy {
     /// Parses a standard proxy URL such as `http://user:pass@1.2.3.4:8080`,
-    /// `socks5://user:pass@1.2.3.4:1080` (or `socks5h://...`) or `socks5://[2001:db8::1]:1080`.
+    /// `https://user:pass@proxy.example`, `socks5://user:pass@1.2.3.4:1080` (or
+    /// `socks5h://...`) or `socks5://[2001:db8::1]:1080`.
     ///
     /// Credentials are percent-decoded, so a password holding `@`, `:`, `/` or `%` is
-    /// written `p%40ss%3Aw%25rd`. Without a port, HTTP proxies default to 8080 and SOCKS5
-    /// proxies to 1080.
+    /// written `p%40ss%3Aw%25rd`. Without a port, HTTP proxies default to 8080, HTTPS
+    /// proxies to 443 and SOCKS5 proxies to 1080.
     ///
     /// Errors never repeat the URL, because it may carry a password.
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -68,6 +77,12 @@ impl UpstreamProxy {
                 username,
                 password,
             }),
+            "https" => Ok(Self::Https {
+                host,
+                port: port(443),
+                username,
+                password,
+            }),
             "socks5" | "socks5h" => Ok(Self::Socks5 {
                 host,
                 port: port(1080),
@@ -75,7 +90,7 @@ impl UpstreamProxy {
                 password,
             }),
             other => Err(format!(
-                "unsupported proxy scheme `{other}` (expected http, socks5 or socks5h)"
+                "unsupported proxy scheme `{other}` (expected http, https, socks5 or socks5h)"
             )),
         }
     }
@@ -223,6 +238,15 @@ mod tests {
         }
     }
 
+    fn https(host: &str, port: u16, user: Option<&str>, pass: Option<&str>) -> UpstreamProxy {
+        UpstreamProxy::Https {
+            host: host.to_string(),
+            port,
+            username: user.map(str::to_string),
+            password: pass.map(str::to_string),
+        }
+    }
+
     fn socks5(host: &str, port: u16, user: Option<&str>, pass: Option<&str>) -> UpstreamProxy {
         UpstreamProxy::Socks5 {
             host: host.to_string(),
@@ -329,10 +353,40 @@ mod tests {
     }
 
     #[test]
+    fn an_https_proxy_is_one_of_its_own_kind_on_port_443() {
+        assert_eq!(
+            UpstreamProxy::parse("https://proxy.example"),
+            Ok(https("proxy.example", 443, None, None))
+        );
+        assert_eq!(
+            UpstreamProxy::parse("https://user:p%40ss@proxy.example:8443"),
+            Ok(https("proxy.example", 8443, Some("user"), Some("p@ss")))
+        );
+        // A port that is written out is kept, whichever scheme it is the usual one of.
+        assert_eq!(
+            UpstreamProxy::parse("https://proxy.example:443/"),
+            Ok(https("proxy.example", 443, None, None))
+        );
+        assert_eq!(
+            UpstreamProxy::parse("https://proxy.example:80"),
+            Ok(https("proxy.example", 80, None, None))
+        );
+        assert_eq!(
+            UpstreamProxy::parse("http://proxy.example:443"),
+            Ok(http("proxy.example", 443, None, None))
+        );
+        assert_eq!(
+            UpstreamProxy::parse("HTTPS://u:p@[2001:db8::2]"),
+            Ok(https("2001:db8::2", 443, Some("u"), Some("p")))
+        );
+    }
+
+    #[test]
     fn unusable_urls_are_refused_without_repeating_them() {
         for raw in [
             "socks5://user:hunter2@:1080",
-            "https://user:hunter2@h:443",
+            "https://user:hunter2@:443",
+            "ftp://user:hunter2@h:21",
             "user:hunter2@h:8080",
             "http://user:hunter2@h:99999",
             "socks4://user:hunter2@h",

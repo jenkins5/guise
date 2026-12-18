@@ -13,7 +13,9 @@ use guise_profile::{
     CoherenceSeverity, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     to_context_override, validate_coherence,
 };
-use guise_proxy::{ExitLocation, ExitLocator, LocalProxyBridge, ProxyPolicy, UpstreamProxy};
+use guise_proxy::{
+    ExitLocation, ExitLocator, LocalProxyBridge, ProxyPolicy, TlsTrust, UpstreamProxy,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -68,6 +70,9 @@ pub struct PoolConfig {
     /// Where to ask for the place a session's traffic leaves, so that generated profiles
     /// get its time zone and language. `None` asks nobody: profiles get the defaults.
     pub exit_locator: Option<Arc<ExitLocator>>,
+    /// Whose word is taken for the certificate of an `https://` proxy: the public
+    /// authorities, and any that were added to them.
+    pub proxy_trust: TlsTrust,
 }
 
 impl Default for PoolConfig {
@@ -86,6 +91,7 @@ impl Default for PoolConfig {
             default_proxy_policy: ProxyPolicy::default(),
             default_blocked_resources: Vec::new(),
             exit_locator: None,
+            proxy_trust: TlsTrust::public(),
         }
     }
 }
@@ -547,7 +553,8 @@ impl BrowserPool {
         let need_bridge = upstream_proxy.is_some() || !policy.blocked_domains.is_empty();
         let proxy_bridge = if need_bridge {
             let upstream = upstream_proxy.unwrap_or(UpstreamProxy::Direct);
-            Some(LocalProxyBridge::start(upstream, policy).await?)
+            let trust = self.inner.config.proxy_trust.clone();
+            Some(LocalProxyBridge::start_trusting(upstream, policy, trust).await?)
         } else {
             None
         };

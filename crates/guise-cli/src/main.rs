@@ -17,7 +17,7 @@ use guise_profile::{
     GenerateOptions, HostOs, LaunchArgOptions, Platform, ProfileGenerator, launch_environment,
     to_chromium_args, validate_coherence,
 };
-use guise_proxy::{ExitLocator, ProxyPolicy};
+use guise_proxy::{ExitLocator, ProxyPolicy, TlsTrust};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -74,7 +74,7 @@ enum Commands {
     Doctor {
         /// Browser binary to inspect. A path that cannot be used is reported as such;
         /// no other browser is looked for.
-        #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = browser_path_arg())]
+        #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = path_arg())]
         browser_path: Option<PathBuf>,
     },
 
@@ -142,7 +142,7 @@ struct RuntimeArgs {
     allow_local_urls: bool,
     /// Browser binary to launch. The server refuses to start if it cannot be used;
     /// without this option the usual install locations are searched.
-    #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = browser_path_arg())]
+    #[arg(long, env = "GUISE_BROWSER_PATH", value_parser = path_arg())]
     browser_path: Option<PathBuf>,
     /// Allow launching stock Chrome/Chromium when fingerprint-chromium is unavailable (spoofing will NOT take effect).
     #[arg(long)]
@@ -181,6 +181,11 @@ struct RuntimeArgs {
     /// option nothing is asked of anyone.
     #[arg(long, env = "GUISE_EXIT_LOOKUP_URL", value_name = "URL")]
     exit_lookup_url: Option<String>,
+    /// A PEM file of certificate authorities to trust, besides the public ones, for
+    /// the certificate an `https://` proxy presents: the authority a proxy of your own
+    /// was issued its certificate by. It says nothing about the sites pages visit.
+    #[arg(long, env = "GUISE_PROXY_CA_FILE", value_name = "FILE", value_parser = path_arg())]
+    proxy_ca_file: Option<PathBuf>,
 }
 
 /// Stops with a message about something the command line asked for that cannot be done.
@@ -209,8 +214,31 @@ impl RuntimeArgs {
         let browser_path =
             requested_browser_path(self.browser_path.as_deref()).unwrap_or_else(|err| refuse(err));
 
+        // An environment variable that is set but empty names no file.
+        let proxy_ca_file = self
+            .proxy_ca_file
+            .filter(|file| !file.as_os_str().is_empty());
+        let proxy_trust = match &proxy_ca_file {
+            Some(file) => match TlsTrust::with_authorities_in(file) {
+                Ok(trust) => {
+                    tracing::info!(
+                        file = %file.display(),
+                        authorities = trust.added(),
+                        "https:// proxies may also present certificates from the authorities in this file"
+                    );
+                    trust
+                }
+                Err(reason) => refuse(format!(
+                    "--proxy-ca-file {} cannot be used: {reason}",
+                    file.display()
+                )),
+            },
+            None => TlsTrust::public(),
+        };
+
         let exit_locator = match self.exit_lookup_url.as_deref().map(ExitLocator::new) {
             Some(Ok(locator)) => {
+                let locator = locator.trusting_proxies_of(proxy_trust.clone());
                 tracing::info!(
                     service = locator.service(),
                     "generated profiles take their time zone and language from where each session's traffic leaves"
@@ -238,15 +266,16 @@ impl RuntimeArgs {
             },
             default_blocked_resources: self.block_resource_types,
             exit_locator,
+            proxy_trust,
         });
         (pool, access)
     }
 }
 
-/// Accepts any browser path, the empty one included: an environment variable that is set
-/// but empty means "not given", which the default path parser would reject as a missing
+/// Accepts any path, the empty one included: an environment variable that is set but
+/// empty means "not given", which the default path parser would reject as a missing
 /// value.
-fn browser_path_arg() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+fn path_arg() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
     use clap::builder::TypedValueParser;
     clap::builder::OsStringValueParser::new().map(PathBuf::from)
 }

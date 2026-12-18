@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -17,13 +17,12 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
-use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use url::{Host, Url};
 
 use crate::bridge::LocalProxyBridge;
 use crate::config::{ProxyPolicy, UpstreamProxy};
+use crate::tls::TlsTrust;
 
 /// How long one lookup may take, from connecting to the last byte of the answer.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -151,7 +150,9 @@ impl Service {
 /// Asks a lookup service where traffic leaves, once per route and a while.
 pub struct ExitLocator {
     service: Service,
-    tls: TlsConnector,
+    /// Who may certify an `https://` proxy on the way to the service. The service
+    /// itself has to be certified by a public authority.
+    proxy_trust: TlsTrust,
     /// What was found for a route, and when.
     kept: Mutex<HashMap<UpstreamProxy, (Instant, ExitLocation)>>,
 }
@@ -169,20 +170,18 @@ impl ExitLocator {
     /// with a JSON object [`ExitLocation::from_answer`] understands.
     pub fn new(url: &str) -> Result<Self, String> {
         let service = Service::parse(url)?;
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|err| format!("TLS cannot be set up: {err}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         Ok(Self {
             service,
-            tls: TlsConnector::from(Arc::new(tls)),
+            proxy_trust: TlsTrust::public(),
             kept: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Lets `trust` say who may certify an `https://` proxy that a lookup goes through,
+    /// as it does for the sessions that use the proxy.
+    pub fn trusting_proxies_of(mut self, trust: TlsTrust) -> Self {
+        self.proxy_trust = trust;
+        self
     }
 
     /// Scheme and host of the service, without what else its URL holds.
@@ -249,9 +248,13 @@ impl ExitLocator {
         let bridge = match upstream {
             UpstreamProxy::Direct => None,
             upstream => Some(
-                LocalProxyBridge::start(upstream.clone(), ProxyPolicy::default())
-                    .await
-                    .map_err(|err| err.to_string())?,
+                LocalProxyBridge::start_trusting(
+                    upstream.clone(),
+                    ProxyPolicy::default(),
+                    self.proxy_trust.clone(),
+                )
+                .await
+                .map_err(|err| err.to_string())?,
             ),
         };
         let mut stream = match &bridge {
@@ -282,8 +285,8 @@ impl ExitLocator {
         let answer = if service.https {
             let name = ServerName::try_from(service.host.clone())
                 .map_err(|_| "its host is no name a certificate can be for".to_string())?;
-            let stream = self
-                .tls
+            let stream = TlsTrust::public()
+                .connector()
                 .connect(name, stream)
                 .await
                 .map_err(|err| io_error("TLS", err))?;
@@ -465,6 +468,7 @@ fn unchunk(mut rest: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
     use tokio::net::TcpListener;
 
     #[test]
@@ -663,6 +667,42 @@ mod tests {
             "{}",
             asked[0]
         );
+    }
+
+    #[tokio::test]
+    async fn a_route_through_an_https_proxy_is_asked_about_inside_tls() {
+        use crate::tls::testing::{self as tls, Authority, Goodbye, Validity};
+
+        let authority = Authority::new("guise test authority");
+        let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+        let (port, mut asked) =
+            tls::serve(acceptor, BERLIN.as_bytes().to_vec(), Goodbye::Unsaid).await;
+        let upstream = UpstreamProxy::Https {
+            host: "localhost".to_string(),
+            port,
+            username: Some("user".to_string()),
+            password: Some("secret".to_string()),
+        };
+
+        // The proxy has to be certified to those who look up as to those who browse.
+        let wary = ExitLocator::new("http://lookup.invalid/where").unwrap();
+        let err = wary.locate(&upstream).await.unwrap_err().to_string();
+        assert!(err.contains("upstream HTTPS proxy localhost"), "{err}");
+        assert!(err.contains("authority that is not trusted"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        assert!(asked.try_recv().is_err());
+
+        let locator = ExitLocator::new("http://lookup.invalid/where")
+            .unwrap()
+            .trusting_proxies_of(authority.trust());
+        let found = locator.locate(&upstream).await.unwrap();
+        assert_eq!(found.country.as_deref(), Some("DE"));
+        let asked = asked.recv().await.unwrap();
+        assert!(
+            asked.starts_with("GET http://lookup.invalid/where HTTP/1.1\r\n"),
+            "{asked}"
+        );
+        assert!(asked.contains("Proxy-Authorization: Basic "), "{asked}");
     }
 
     #[tokio::test]

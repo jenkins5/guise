@@ -619,7 +619,8 @@ struct CreateSessionBody {
     profile: Option<FingerprintProfile>,
     #[serde(default)]
     generate_options: GenerateOptions,
-    /// Optional proxy URL (`http://user:pass@host:port` or `socks5://user:pass@host:port`).
+    /// Optional proxy URL (`http://user:pass@host:port`, `https://…` for an HTTP proxy
+    /// spoken to in TLS, or `socks5://user:pass@host:port`).
     #[serde(default)]
     proxy: Option<String>,
     /// Optional domain suffixes to block for RAM/bandwidth savings.

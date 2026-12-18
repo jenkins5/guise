@@ -371,7 +371,8 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
                 text(
                     "proxy",
                     "Proxy that all of the session's traffic goes through: \
-                     `http://user:pass@host:port` or `socks5://user:pass@host:port`. Left \
+                     `http://user:pass@host:port`, `https://…` (an HTTP proxy spoken to in \
+                     TLS) or `socks5://user:pass@host:port`. Left \
                      out, the session connects directly.",
                 ),
                 choice(

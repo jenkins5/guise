@@ -1,22 +1,26 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_rustls::client::TlsStream;
 use tracing::{debug, warn};
 use url::{Host, Url};
 
 use crate::config::{ProxyMetrics, ProxyPolicy, UpstreamProxy};
+use crate::tls::TlsTrust;
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -27,7 +31,7 @@ pub enum ProxyError {
 }
 
 /// Lightweight local HTTP/CONNECT proxy that bridges Chromium traffic to
-/// direct, authenticated HTTP, or authenticated SOCKS5 upstreams.
+/// direct, authenticated HTTP (plain or inside TLS), or authenticated SOCKS5 upstreams.
 ///
 /// A request the bridge cannot forward is answered with an HTTP error (`400`, `403`,
 /// `502` or `504`) whose `Proxy-Status` header says why; the reason is also kept in
@@ -40,15 +44,28 @@ pub struct LocalProxyBridge {
 }
 
 impl LocalProxyBridge {
-    /// Starts the local proxy on an OS-allocated loopback port (`127.0.0.1:0`).
+    /// Starts the local proxy on an OS-allocated loopback port (`127.0.0.1:0`). An
+    /// `https://` upstream has to be certified by a public authority.
     pub async fn start(upstream: UpstreamProxy, policy: ProxyPolicy) -> Result<Self, ProxyError> {
+        Self::start_trusting(upstream, policy, TlsTrust::public()).await
+    }
+
+    /// [`start`](Self::start), with a say in who may certify an `https://` upstream.
+    pub async fn start_trusting(
+        upstream: UpstreamProxy,
+        policy: ProxyPolicy,
+        trust: TlsTrust,
+    ) -> Result<Self, ProxyError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let listen_addr = listener.local_addr()?;
         let metrics = Arc::new(ProxyMetrics::default());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        let upstream = Arc::new(upstream);
-        let policy = Arc::new(policy);
+        let route = Arc::new(Route {
+            upstream,
+            policy,
+            trust,
+        });
         let task_metrics = Arc::clone(&metrics);
 
         let accept_task = tokio::spawn(async move {
@@ -62,10 +79,9 @@ impl LocalProxyBridge {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
-                                let u = Arc::clone(&upstream);
-                                let p = Arc::clone(&policy);
-                                let m = Arc::clone(&task_metrics);
-                                tokio::spawn(handle_client(stream, u, p, m));
+                                let route = Arc::clone(&route);
+                                let metrics = Arc::clone(&task_metrics);
+                                tokio::spawn(handle_client(stream, route, metrics));
                             }
                             Err(err) => {
                                 warn!("proxy accept error: {err}");
@@ -110,6 +126,86 @@ impl Drop for LocalProxyBridge {
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.accept_task.take() {
             task.abort();
+        }
+    }
+}
+
+/// Where a bridge sends what it is asked for, and under which rules.
+struct Route {
+    upstream: UpstreamProxy,
+    policy: ProxyPolicy,
+    /// Who may certify an `https://` upstream.
+    trust: TlsTrust,
+}
+
+/// A connection to the upstream side: to the target or a proxy as it is, or to an
+/// `https://` proxy inside TLS.
+enum Remote {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl Remote {
+    /// Whether the proxy is spoken to without TLS.
+    fn is_plain(&self) -> bool {
+        matches!(self, Remote::Plain(_))
+    }
+}
+
+/// What may be behind a proxy named with `http://` that hangs up on the first request
+/// without a word. Not every server that expects TLS says so in TLS: Squid does this.
+const PERHAPS_HTTPS: &str = "(an HTTPS proxy does that when it is named with `http://`)";
+
+/// What a proxy named with `http://` is told that answers in TLS.
+const NAME_IT_HTTPS: &str = "(if it is an HTTPS proxy, name it with `https://`)";
+
+impl AsyncRead for Remote {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            // A proxy that hangs up without the closing message of TLS has ended the
+            // stream all the same, and many do. Reported as an error, it would cost the
+            // browser the last bytes read before it: a relay stops at an error without
+            // passing on what it holds. Nothing is lost by taking it for the end. What
+            // a proxy carries is either encrypted once more by the browser, which
+            // notices a cut for itself, or plain HTTP, which this layer never protected.
+            Self::Tls(stream) => match Pin::new(stream.as_mut()).poll_read(cx, buf) {
+                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    Poll::Ready(Ok(()))
+                }
+                polled => polled,
+            },
+        }
+    }
+}
+
+impl AsyncWrite for Remote {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -307,12 +403,7 @@ impl Request {
     }
 }
 
-async fn handle_client(
-    mut client: TcpStream,
-    upstream: Arc<UpstreamProxy>,
-    policy: Arc<ProxyPolicy>,
-    metrics: Arc<ProxyMetrics>,
-) {
+async fn handle_client(mut client: TcpStream, route: Arc<Route>, metrics: Arc<ProxyMetrics>) {
     let request = match read_request(&mut client).await {
         Ok(Some(request)) => Ok(request),
         // The browser opened a connection it did not use.
@@ -322,7 +413,7 @@ async fn handle_client(
     metrics.total_requests.fetch_add(1, Ordering::Relaxed);
 
     let outcome = match request {
-        Ok(request) => serve(&mut client, &request, &upstream, &policy, &metrics).await,
+        Ok(request) => serve(&mut client, &request, &route, &metrics).await,
         Err(failure) => Err(failure),
     };
     if let Err(failure) = outcome {
@@ -359,10 +450,12 @@ async fn read_request(client: &mut TcpStream) -> Result<Option<Request>, Failure
 async fn serve(
     client: &mut TcpStream,
     request: &Request,
-    upstream: &UpstreamProxy,
-    policy: &ProxyPolicy,
+    route: &Route,
     metrics: &ProxyMetrics,
 ) -> Result<(), Failure> {
+    let Route {
+        upstream, policy, ..
+    } = route;
     let head = std::str::from_utf8(request.head())
         .map_err(|_| Failure::bad_request("the request head is not valid UTF-8".to_string()))?;
     let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
@@ -379,13 +472,14 @@ async fn serve(
         if policy.is_blocked(&host) {
             return Err(Failure::blocked(&host));
         }
-        let (mut remote, early) = open_tunnel(upstream, &host, port, deadline).await?;
+        let (mut remote, early) = open_tunnel(route, &host, port, deadline).await?;
         let relayed = async {
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
             client.write_all(&early).await?;
             remote.write_all(request.rest()).await?;
+            remote.flush().await?;
             tokio::io::copy_bidirectional(&mut *client, &mut remote).await
         }
         .await;
@@ -401,18 +495,18 @@ async fn serve(
 
     match upstream {
         UpstreamProxy::Http {
-            host: proxy_host,
-            port: proxy_port,
-            username,
-            password,
+            username, password, ..
+        }
+        | UpstreamProxy::Https {
+            username, password, ..
         } => {
-            let hop = Hop::upstream("upstream proxy", proxy_host, *proxy_port);
-            let mut remote = connect(proxy_host, *proxy_port, &hop, deadline).await?;
+            let (mut remote, hop) = connect_to_http_proxy(route, deadline).await?;
             let auth = format_basic_auth(username.as_deref(), password.as_deref());
             let rewritten = proxy_request_head(head, auth.as_deref());
             let sent = async {
                 remote.write_all(rewritten.as_bytes()).await?;
-                remote.write_all(request.rest()).await
+                remote.write_all(request.rest()).await?;
+                remote.flush().await
             }
             .await;
             if let Err(err) = sent {
@@ -426,11 +520,12 @@ async fn serve(
             account(metrics, rewritten.len() + request.rest().len(), 0, relayed);
         }
         UpstreamProxy::Direct | UpstreamProxy::Socks5 { .. } => {
-            let (mut remote, _) = open_tunnel(upstream, &host, port, deadline).await?;
+            let (mut remote, _) = open_tunnel(route, &host, port, deadline).await?;
             let rewritten = origin_request_head(method, &path, version, head);
             let relayed = async {
                 remote.write_all(rewritten.as_bytes()).await?;
                 remote.write_all(request.rest()).await?;
+                remote.flush().await?;
                 tokio::io::copy_bidirectional(&mut *client, &mut remote).await
             }
             .await;
@@ -495,12 +590,13 @@ fn account(
 /// Returns the bytes relayed to and from the proxy.
 async fn relay_through_http_proxy(
     client: &mut TcpStream,
-    remote: &mut TcpStream,
+    remote: &mut Remote,
     hop: &Hop,
     has_credentials: bool,
 ) -> Result<io::Result<(u64, u64)>, Failure> {
+    let plain = remote.is_plain();
     let (mut client_rd, mut client_wr) = client.split();
-    let (mut remote_rd, mut remote_wr) = remote.split();
+    let (mut remote_rd, mut remote_wr) = tokio::io::split(remote);
 
     let upload = async {
         let copied = tokio::io::copy(&mut client_rd, &mut remote_wr).await;
@@ -521,11 +617,23 @@ async fn relay_through_http_proxy(
         }
     };
     let start = match start {
+        Ok(start) if plain && answers_in_tls(&[], &start) => {
+            return Err(hop.fail(
+                "http_protocol_error",
+                format!("{} answered in TLS {NAME_IT_HTTPS}", hop.label),
+            ));
+        }
         Ok(start) if !start.is_empty() => start,
         Ok(_) => {
+            let perhaps = if plain { PERHAPS_HTTPS } else { "" };
             return Err(hop.fail(
                 "connection_terminated",
-                format!("{} closed the connection without answering", hop.label),
+                format!(
+                    "{} closed the connection without answering {perhaps}",
+                    hop.label
+                )
+                .trim_end()
+                .to_string(),
             ));
         }
         Err(err) => {
@@ -593,24 +701,24 @@ fn credentials_refusal(has_credentials: bool) -> &'static str {
 /// Opens a byte stream to `host:port` through the configured upstream. Also returns any
 /// bytes of that stream that arrived together with the upstream proxy's answer.
 async fn open_tunnel(
-    upstream: &UpstreamProxy,
+    route: &Route,
     host: &str,
     port: u16,
     deadline: Deadline,
-) -> Result<(TcpStream, Vec<u8>), Failure> {
-    match upstream {
+) -> Result<(Remote, Vec<u8>), Failure> {
+    match &route.upstream {
         UpstreamProxy::Direct => {
             let hop = Hop::target(host, port);
-            Ok((connect(host, port, &hop, deadline).await?, Vec::new()))
+            let stream = connect(host, port, &hop, deadline).await?;
+            Ok((Remote::Plain(stream), Vec::new()))
         }
         UpstreamProxy::Http {
-            host: proxy_host,
-            port: proxy_port,
-            username,
-            password,
+            username, password, ..
+        }
+        | UpstreamProxy::Https {
+            username, password, ..
         } => {
-            let hop = Hop::upstream("upstream proxy", proxy_host, *proxy_port);
-            let mut stream = connect(proxy_host, *proxy_port, &hop, deadline).await?;
+            let (mut stream, hop) = connect_to_http_proxy(route, deadline).await?;
             let auth = format_basic_auth(username.as_deref(), password.as_deref());
             let target = authority(host, port);
             let early = handshake(
@@ -641,7 +749,35 @@ async fn open_tunnel(
                 ),
             )
             .await?;
-            Ok((stream, Vec::new()))
+            Ok((Remote::Plain(stream), Vec::new()))
+        }
+    }
+}
+
+/// Connects to the HTTP proxy of a route, and starts TLS with it if it is an `https://`
+/// one. Also returns the name the proxy goes by in error reports.
+async fn connect_to_http_proxy(
+    route: &Route,
+    deadline: Deadline,
+) -> Result<(Remote, Hop), Failure> {
+    match &route.upstream {
+        UpstreamProxy::Http { host, port, .. } => {
+            let hop = Hop::upstream("upstream proxy", host, *port);
+            let stream = connect(host, *port, &hop, deadline).await?;
+            Ok((Remote::Plain(stream), hop))
+        }
+        UpstreamProxy::Https { host, port, .. } => {
+            let hop = Hop::upstream("upstream HTTPS proxy", host, *port);
+            let stream = connect(host, *port, &hop, deadline).await?;
+            let secured = handshake(&hop, deadline, async {
+                let stream = route.trust.connect_to_proxy(host, stream).await;
+                stream.map_err(|failure| Refusal::upstream(failure.kind, failure.what))
+            })
+            .await?;
+            Ok((Remote::Tls(Box::new(secured)), hop))
+        }
+        UpstreamProxy::Direct | UpstreamProxy::Socks5 { .. } => {
+            unreachable!("asked for the HTTP proxy of a route that has none")
         }
     }
 }
@@ -712,7 +848,7 @@ async fn handshake<T>(
 /// Asks an HTTP proxy for a tunnel to `target` (`host:port`). Returns the bytes that
 /// followed the proxy's answer, which already belong to the tunnel.
 async fn http_connect(
-    stream: &mut TcpStream,
+    stream: &mut Remote,
     target: &str,
     auth: Option<&str>,
 ) -> Result<Vec<u8>, Refusal> {
@@ -722,11 +858,24 @@ async fn http_connect(
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
 
     let mut response = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     let head_len = loop {
         let n = stream.read(&mut chunk).await?;
+        if stream.is_plain() && answers_in_tls(&response, &chunk[..n]) {
+            return Err(Refusal::upstream(
+                "http_protocol_error",
+                format!("answered CONNECT in TLS {NAME_IT_HTTPS}"),
+            ));
+        }
+        if n == 0 && response.is_empty() && stream.is_plain() {
+            return Err(Refusal::upstream(
+                "connection_terminated",
+                format!("closed the connection without answering CONNECT {PERHAPS_HTTPS}"),
+            ));
+        }
         if n == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -757,6 +906,17 @@ async fn http_connect(
             "did not answer CONNECT with an HTTP response",
         )),
     }
+}
+
+/// Whether what a proxy sent first in answer to a plain request, `so_far` and then
+/// `next`, starts like a TLS record that tells of a failed handshake: an alert (`0x15`)
+/// of a TLS version (`0x03`, then `0x00` to `0x04`). That is what a server that expects
+/// TLS makes of a request in plain HTTP.
+fn answers_in_tls(so_far: &[u8], next: &[u8]) -> bool {
+    let mut first = so_far.iter().chain(next).copied();
+    first.next() == Some(0x15)
+        && first.next() == Some(0x03)
+        && first.next().is_some_and(|minor| minor <= 0x04)
 }
 
 /// RFC 1928 + RFC 1929 SOCKS5 handshake asking for a connection to `host:port`.
@@ -1076,6 +1236,7 @@ fn proxy_request_head(raw_head: &str, auth: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::testing::{self as tls, Authority, Goodbye, Validity};
     use tokio::sync::mpsc;
 
     const OK_RESPONSE: &[u8] =
@@ -1523,6 +1684,336 @@ mod tests {
         assert_eq!(head.matches("Proxy-Authorization").count(), 1, "{head}");
 
         assert_eq!(bridge.metrics().snapshot().failed_requests, 0);
+        bridge.shutdown().await;
+    }
+
+    /// A bridge in front of the HTTPS proxy on `port`, which `trust` may vouch for.
+    async fn bridge_to_https(port: u16, credentials: &str, trust: TlsTrust) -> LocalProxyBridge {
+        let upstream = UpstreamProxy::parse(&format!("https://{credentials}localhost:{port}"));
+        let policy = ProxyPolicy {
+            connect_timeout_ms: 3_000,
+            ..Default::default()
+        };
+        LocalProxyBridge::start_trusting(upstream.expect("proxy url"), policy, trust)
+            .await
+            .expect("bridge start")
+    }
+
+    #[tokio::test]
+    async fn an_https_upstream_is_spoken_to_inside_tls() {
+        let authority = Authority::new("guise test authority");
+        let acceptor = authority.acceptor(&["localhost", "127.0.0.1"], Validity::Now);
+        let (port, mut seen) = tls::serve(
+            acceptor,
+            b"HTTP/1.1 200 OK\r\n\r\nEARLY".to_vec(),
+            Goodbye::Said,
+        )
+        .await;
+        let bridge = bridge_to_https(port, "user:p%40ss%3Aw%25rd@", authority.trust()).await;
+        let expected_auth = format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            BASE64.encode("user:p@ss:w%rd")
+        );
+
+        // The proxy is asked for a tunnel the way a plain one is, inside TLS.
+        let answer = ask(&bridge, &connect_to("example.com:443")).await;
+        assert_eq!(answer, "HTTP/1.1 200 Connection Established\r\n\r\nEARLY");
+        let head = seen.recv().await.expect("seen");
+        assert!(
+            head.starts_with("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n"),
+            "{head}"
+        );
+        assert!(head.contains(&expected_auth), "{head}");
+
+        let request = b"GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\
+                        Proxy-Authorization: Basic c3RyYXk=\r\n\r\n";
+        let answer = ask(&bridge, request).await;
+        assert_eq!(answer, "HTTP/1.1 200 OK\r\n\r\nEARLY");
+        let head = seen.recv().await.expect("seen");
+        assert!(
+            head.starts_with("GET http://example.com/x HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains(&expected_auth), "{head}");
+        assert_eq!(head.matches("Proxy-Authorization").count(), 1, "{head}");
+        assert_eq!(bridge.metrics().snapshot().failed_requests, 0);
+        bridge.shutdown().await;
+
+        // A proxy named by its address has a certificate for that address.
+        let by_address = LocalProxyBridge::start_trusting(
+            UpstreamProxy::parse(&format!("https://127.0.0.1:{port}")).unwrap(),
+            ProxyPolicy::default(),
+            authority.trust(),
+        )
+        .await
+        .unwrap();
+        let answer = ask(&by_address, &get("http://example.com/")).await;
+        assert_eq!(answer, "HTTP/1.1 200 OK\r\n\r\nEARLY");
+        by_address.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_https_upstream_has_to_be_who_its_certificate_says() {
+        let authority = Authority::new("guise test authority");
+        let answer = || b"HTTP/1.1 200 OK\r\n\r\nok".to_vec();
+        let refused = |answer: &str, error: &str, why: &str| {
+            assert_refused(answer, "502 Bad Gateway", error);
+            assert!(answer.contains(why), "{answer}");
+            assert!(
+                answer.contains("upstream HTTPS proxy localhost:"),
+                "{answer}"
+            );
+            assert!(!answer.contains("hunter2"), "{answer}");
+        };
+
+        // Certified by an authority nobody was told to trust.
+        let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+        let (port, mut seen) = tls::serve(acceptor, answer(), Goodbye::Said).await;
+        let bridge = bridge_to_https(port, "user:hunter2@", TlsTrust::public()).await;
+        for request in [connect_to("example.com:443"), get("http://example.com/")] {
+            refused(
+                &ask(&bridge, &request).await,
+                "tls_certificate_error",
+                "presented a certificate from an authority that is not trusted",
+            );
+        }
+        // Nothing was said to a proxy that is not known to be the right one.
+        assert!(seen.try_recv().is_err());
+        assert_eq!(bridge.metrics().snapshot().failed_requests, 2);
+        bridge.shutdown().await;
+        // Nor by another authority than the one that is trusted.
+        let other = Authority::new("another authority");
+        let bridge = bridge_to_https(port, "", other.trust()).await;
+        refused(
+            &ask(&bridge, &connect_to("example.com:443")).await,
+            "tls_certificate_error",
+            "from an authority that is not trusted",
+        );
+        bridge.shutdown().await;
+
+        for (names, validity, why) in [
+            (["proxy.example"], Validity::Now, "that is for another name"),
+            (["localhost"], Validity::Past, "that has expired"),
+            (["localhost"], Validity::NotYet, "that is not valid yet"),
+        ] {
+            let acceptor = authority.acceptor(&names, validity);
+            let (port, _seen) = tls::serve(acceptor, answer(), Goodbye::Said).await;
+            let bridge = bridge_to_https(port, "user:hunter2@", authority.trust()).await;
+            for request in [connect_to("example.com:443"), get("http://example.com/")] {
+                refused(&ask(&bridge, &request).await, "tls_certificate_error", why);
+            }
+            bridge.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_vouches_for_itself_is_taken_at_its_word_when_told_to() {
+        let answer = || b"HTTP/1.1 200 OK\r\n\r\nok".to_vec();
+        // A certificate signed with its own key, named as the authority to trust.
+        let (acceptor, pem) = tls::self_signed("localhost", false);
+        let (port, _seen) = tls::serve(acceptor, answer(), Goodbye::Said).await;
+        let trust = TlsTrust::with_authorities(pem.as_bytes()).unwrap();
+        let bridge = bridge_to_https(port, "", trust).await;
+        let answered = ask(&bridge, &get("http://example.com/")).await;
+        assert_eq!(answered, "HTTP/1.1 200 OK\r\n\r\nok");
+        bridge.shutdown().await;
+
+        // One that is marked as an authority's, which is what `openssl req -x509` makes
+        // unless told otherwise, is not accepted as a server's own.
+        let (acceptor, pem) = tls::self_signed("localhost", true);
+        let (port, _seen) = tls::serve(acceptor, answer(), Goodbye::Said).await;
+        let trust = TlsTrust::with_authorities(pem.as_bytes()).unwrap();
+        let bridge = bridge_to_https(port, "", trust).await;
+        let answered = ask(&bridge, &get("http://example.com/")).await;
+        assert_refused(&answered, "502 Bad Gateway", "tls_certificate_error");
+        assert!(
+            answered.contains("that is an authority's own, not a server's"),
+            "{answered}"
+        );
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_https_upstream_that_does_not_speak_tls_is_reported() {
+        // A plain HTTP proxy, which answers the start of TLS with an error of its own.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut hello = [0u8; 4096];
+                let _ = stream.read(&mut hello).await;
+                let refusal = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                let _ = stream.write_all(refusal).await;
+                let _ = stream.shutdown().await;
+                drain(&mut stream).await;
+            }
+        });
+        let bridge = bridge_to_https(port, "user:hunter2@", TlsTrust::public()).await;
+        for request in [connect_to("example.com:443"), get("http://example.com/")] {
+            let answer = ask(&bridge, &request).await;
+            assert_refused(&answer, "502 Bad Gateway", "tls_protocol_error");
+            assert!(answer.contains("did not answer in TLS"), "{answer}");
+            assert!(answer.contains("`http://`"), "{answer}");
+        }
+        bridge.shutdown().await;
+
+        // One that says nothing.
+        let bridge_with_patience = |port: u16| async move {
+            let policy = ProxyPolicy {
+                connect_timeout_ms: 300,
+                ..Default::default()
+            };
+            let upstream = UpstreamProxy::parse(&format!("https://localhost:{port}")).unwrap();
+            bridge_with(upstream, policy).await
+        };
+        let silent = bridge_with_patience(silent_server().await).await;
+        let answer = ask(&silent, &connect_to("example.com:443")).await;
+        assert_refused(&answer, "504 Gateway Timeout", "connection_timeout");
+        assert!(answer.contains("did not answer within 300 ms"), "{answer}");
+        silent.shutdown().await;
+
+        // One that hangs up.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let hanging_up = bridge_with_patience(port).await;
+        let answer = ask(&hanging_up, &get("http://example.com/")).await;
+        assert_refused(&answer, "502 Bad Gateway", "connection_terminated");
+        assert!(answer.contains("while TLS was being set up"), "{answer}");
+        hanging_up.shutdown().await;
+
+        // One that sets up TLS and then hangs up on every request. It was named as
+        // what it is, so nothing is said about how it might have been named.
+        let authority = Authority::new("guise test authority");
+        let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+        let (port, _seen) = tls::serve(acceptor, Vec::new(), Goodbye::Said).await;
+        let wordless = bridge_to_https(port, "", authority.trust()).await;
+        for request in [connect_to("example.com:443"), get("http://example.com/")] {
+            let answer = ask(&wordless, &request).await;
+            assert_refused(&answer, "502 Bad Gateway", "connection_terminated");
+            assert!(answer.contains("closed the connection"), "{answer}");
+            assert!(!answer.contains("HTTPS proxy does that"), "{answer}");
+        }
+        wordless.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_upstream_that_answers_in_tls_is_reported() {
+        // An HTTPS proxy that was named as a plain one.
+        let authority = Authority::new("guise test authority");
+        let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+        let (port, _seen) = tls::serve(acceptor, Vec::new(), Goodbye::Said).await;
+        let bridge = bridge(&format!("http://localhost:{port}")).await;
+        let answer = ask(&bridge, &connect_to("example.com:443")).await;
+        assert_refused(&answer, "502 Bad Gateway", "http_protocol_error");
+        assert!(answer.contains("answered CONNECT in TLS"), "{answer}");
+        assert!(answer.contains("`https://`"), "{answer}");
+        // A request that is forwarded gets the same answer, which is not passed on to
+        // the browser as if it were a page.
+        let answer = ask(&bridge, &get("http://example.com/")).await;
+        assert_refused(&answer, "502 Bad Gateway", "http_protocol_error");
+        assert!(answer.contains("answered in TLS"), "{answer}");
+        assert!(answer.contains("`https://`"), "{answer}");
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_upstream_that_hangs_up_in_silence_may_be_an_https_one() {
+        // Not every server that expects TLS says so: Squid reads a request in plain
+        // HTTP on its TLS port and closes the connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.shutdown().await;
+                    while matches!(stream.read(&mut request).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let named_plain = bridge(&format!("http://127.0.0.1:{port}")).await;
+        for request in [get("http://example.com/"), connect_to("example.com:443")] {
+            let answer = ask(&named_plain, &request).await;
+            assert_refused(&answer, "502 Bad Gateway", "connection_terminated");
+            assert!(
+                answer.contains("closed the connection without answering"),
+                "{answer}"
+            );
+            assert!(
+                answer.contains("an HTTPS proxy does that when it is named with `http://`"),
+                "{answer}"
+            );
+        }
+        named_plain.shutdown().await;
+
+        // A SOCKS5 proxy that does the same is not taken for one.
+        let socks = bridge(&format!("socks5://127.0.0.1:{port}")).await;
+        let answer = ask(&socks, &connect_to("example.com:443")).await;
+        assert_refused(&answer, "502 Bad Gateway", "connection_terminated");
+        assert!(!answer.contains("HTTPS proxy"), "{answer}");
+        socks.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_https_upstream_that_hangs_up_without_goodbye_loses_nothing() {
+        let authority = Authority::new("guise test authority");
+        // More than a relay holds at a time, so the end arrives while there is still
+        // something to pass on.
+        let body = "0123456789abcdef".repeat(40_000);
+        let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+        for goodbye in [Goodbye::Unsaid, Goodbye::Said] {
+            let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+            let (port, _seen) = tls::serve(acceptor, response.clone().into_bytes(), goodbye).await;
+            let bridge = bridge_to_https(port, "", authority.trust()).await;
+
+            let answer = ask(&bridge, &get("http://example.com/big")).await;
+            assert_eq!(answer.len(), response.len());
+            assert!(answer == response);
+            // Counted like any other answer.
+            let counted = bridge.metrics().snapshot();
+            assert_eq!(counted.bytes_rx, response.len() as u64);
+            assert_eq!(counted.failed_requests, 0);
+
+            // The same inside a tunnel, where the proxy's own answer comes first.
+            let tunnel = format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+            let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+            let (port, _seen) = tls::serve(acceptor, tunnel.into_bytes(), goodbye).await;
+            let bridge = bridge_to_https(port, "", authority.trust()).await;
+            let answer = ask(&bridge, &connect_to("example.com:443")).await;
+            let expected = format!("HTTP/1.1 200 Connection Established\r\n\r\n{body}");
+            assert!(answer == expected, "{} of {}", answer.len(), expected.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_upstream_rejecting_the_credentials_is_reported_as_502() {
+        let authority = Authority::new("guise test authority");
+        let acceptor = authority.acceptor(&["localhost"], Validity::Now);
+        let (port, _seen) = tls::serve(
+            acceptor,
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+              Proxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+            Goodbye::Said,
+        )
+        .await;
+        let bridge = bridge_to_https(port, "user:hunter2@", authority.trust()).await;
+        for request in [connect_to("example.com:443"), get("http://example.com/")] {
+            let answer = ask(&bridge, &request).await;
+            assert_refused(&answer, "502 Bad Gateway", "proxy_configuration_error");
+            assert!(
+                answer.contains("rejected the configured username and password"),
+                "{answer}"
+            );
+            assert!(!answer.contains("Proxy-Authenticate"), "{answer}");
+            assert!(!answer.contains("hunter2"), "{answer}");
+        }
         bridge.shutdown().await;
     }
 

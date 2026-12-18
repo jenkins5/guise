@@ -1969,6 +1969,91 @@ fn a_proxy_gets_decoded_credentials_and_failures_are_explained() {
 
 #[test]
 #[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn an_https_proxy_is_spoken_to_in_tls_and_has_to_be_who_it_says() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let (proxy, authority) = FakeProxy::start_in_tls();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let authority_file = dir.path().join("proxy-ca.pem");
+    std::fs::write(&authority_file, authority).expect("write the authority");
+    let through_it = || {
+        json!({
+            "generate_options": { "seed": 1, "platform": "windows" },
+            "proxy": format!("https://user:p%40ss@{}", proxy.addr)
+        })
+    };
+
+    // Told whose word to take, the server asks where the route leaves and loads pages
+    // along it, both inside TLS.
+    let server = Server::with_browser(&[
+        "--proxy-ca-file",
+        authority_file.to_str().expect("a path in UTF-8"),
+        "--exit-lookup-url",
+        &origin.url("/where"),
+    ]);
+    let (id, created) = server.open(through_it());
+    assert_eq!(created["exit"]["country"], "DE", "{created}");
+    assert_eq!(created["profile"]["locale_tz"]["timezone"], "Europe/Berlin");
+    let through = server.navigate(&id, "http://guise-e2e.test:8080/hello");
+    assert_eq!(through.status, 200, "{}", through.text());
+    assert_eq!(server.eval(&id, "document.title"), "via proxy");
+    let request = proxy
+        .request_for("guise-e2e.test:8080/hello")
+        .expect("request at the proxy");
+    assert_eq!(
+        request
+            .headers
+            .get("proxy-authorization")
+            .map(String::as_str),
+        Some("Basic dXNlcjpwQHNz"), // base64 of `user:p@ss`
+    );
+    // A page behind TLS of its own is asked for through a tunnel, which this proxy
+    // refuses: the refusal is the proxy's, read inside TLS, and not a failure of it.
+    let refused = server.navigate(&id, "https://guise-e2e.test/hello");
+    assert_eq!(refused.status, 502, "{}", refused.text());
+    let reason = refused.json()["proxy_error"].to_string();
+    assert!(reason.contains("upstream HTTPS proxy"), "{reason}");
+    assert!(reason.contains("502"), "{reason}");
+    assert!(proxy.request_for("CONNECT guise-e2e.test:443").is_some());
+    assert_eq!(server.close(&id).status, 204);
+    drop(server);
+
+    // Not told, it does not take the proxy's word: nothing is sent to it, the
+    // credentials least of all.
+    let asked_before = proxy.count();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(through_it());
+    let failed = server.navigate(&id, "http://guise-e2e.test:8080/hello");
+    assert_eq!(failed.status, 502, "{}", failed.text());
+    let reason = failed.json()["proxy_error"].to_string();
+    assert!(
+        reason.contains("an authority that is not trusted"),
+        "{reason}"
+    );
+    assert!(reason.contains("--proxy-ca-file"), "{reason}");
+    assert!(
+        !reason.contains("p@ss") && !reason.contains("p%40ss"),
+        "{reason}"
+    );
+    assert_eq!(server.close(&id).status, 204);
+    drop(server);
+
+    // A session whose exit cannot be asked about is not started at all.
+    let server = Server::with_browser(&["--exit-lookup-url", &origin.url("/where")]);
+    let turned_away = server.request("POST", "/v1/sessions", Some(&through_it()));
+    assert_eq!(turned_away.status, 502, "{}", turned_away.text());
+    assert!(
+        turned_away
+            .error()
+            .contains("an authority that is not trusted"),
+        "{}",
+        turned_away.error()
+    );
+    assert_eq!(proxy.count(), asked_before);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
 fn a_full_pool_turns_requests_away_and_shutdown_leaves_nothing_behind() {
     let _machine = alongside_others();
     let mut server = Server::with_browser(&["--max-browsers", "1", "--acquire-timeout-secs", "1"]);

@@ -7,7 +7,9 @@
 pub mod bridge;
 pub mod config;
 pub mod exit;
+pub mod tls;
 
 pub use bridge::{LocalProxyBridge, ProxyError};
 pub use config::{ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
 pub use exit::{ExitError, ExitLocation, ExitLocator};
+pub use tls::TlsTrust;

@@ -173,6 +173,8 @@ impl Server {
             .env("NO_COLOR", "1")
             .env_remove("GUISE_API_TOKEN")
             .env_remove("GUISE_PROFILE_ROOT")
+            .env_remove("GUISE_PROXY_CA_FILE")
+            .env_remove("GUISE_EXIT_LOOKUP_URL")
             .stdin(Stdio::null())
             .stdout(log.try_clone().expect("log handle"))
             .stderr(log)
@@ -541,6 +543,8 @@ impl Agent {
             .args(args)
             .env("TMPDIR", tmp.path())
             .env_remove("GUISE_PROFILE_ROOT")
+            .env_remove("GUISE_PROXY_CA_FILE")
+            .env_remove("GUISE_EXIT_LOOKUP_URL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(log)
@@ -698,10 +702,7 @@ pub struct Seen {
     pub headers: HashMap<String, String>,
 }
 
-fn read_head(stream: &mut TcpStream) -> Option<Seen> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok()?;
+fn read_head(stream: &mut impl Read) -> Option<Seen> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 2048];
     while find(&raw, b"\r\n\r\n").is_none() {
@@ -721,13 +722,13 @@ fn read_head(stream: &mut TcpStream) -> Option<Seen> {
     Some(Seen { line, headers })
 }
 
-fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn respond(stream: &mut impl Write, status: &str, content_type: &str, body: &[u8]) {
     respond_with(stream, status, content_type, "", body);
 }
 
 /// Like [`respond`], with more header lines (each ending in `\r\n`).
 fn respond_with(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: &str,
     content_type: &str,
     more_headers: &str,
@@ -749,6 +750,8 @@ fn serve(handle: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
     let handle = Arc::new(handle);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            // Nobody waits for ever on a client that says nothing.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let handle = Arc::clone(&handle);
             std::thread::spawn(move || handle(stream));
         }
@@ -996,25 +999,87 @@ impl FakeProxy {
     pub fn start() -> FakeProxy {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
-        let addr = serve(move |mut stream| {
-            let Some(request) = read_head(&mut stream) else {
+        let addr = serve(move |mut stream| Self::answer(&mut stream, &record));
+        FakeProxy { addr, seen }
+    }
+
+    /// The same proxy, spoken to in TLS (an `https://` proxy). Its certificate is for
+    /// the address it listens on and comes from an authority made up for the occasion,
+    /// whose own certificate is returned as the PEM a `--proxy-ca-file` holds.
+    pub fn start_in_tls() -> (FakeProxy, String) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+        let authority_key = KeyPair::generate().expect("a key");
+        let mut authority = CertificateParams::default();
+        authority
+            .distinguished_name
+            .push(DnType::CommonName, "guise test authority");
+        authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let authority_pem = authority
+            .self_signed(&authority_key)
+            .expect("a certificate")
+            .pem();
+        let issuer = Issuer::new(authority, authority_key);
+
+        let key = KeyPair::generate().expect("a key");
+        let certificate = CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .expect("a name")
+            .signed_by(&key, &issuer)
+            .expect("a certificate");
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .expect("a certificate that fits its key");
+        let config = Arc::new(config);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let addr = serve(move |stream| {
+            let Ok(session) = ServerConnection::new(Arc::clone(&config)) else {
                 return;
             };
-            let connect = request.line.starts_with("CONNECT ");
-            let lookup = request.line.contains("/where ");
-            record.lock().unwrap().push(request);
-            if connect {
-                respond(&mut stream, "502 Bad Gateway", "text/plain", b"");
-            } else if lookup {
-                let berlin =
-                    br#"{"ip":"203.0.113.9","country_code":"DE","timezone":"Europe/Berlin"}"#;
-                respond(&mut stream, "200 OK", "application/json", berlin);
-            } else {
-                let page = b"<!doctype html><title>via proxy</title>via proxy";
-                respond(&mut stream, "200 OK", "text/html", page);
-            }
+            let mut stream = StreamOwned::new(session, stream);
+            Self::answer(&mut stream, &record);
+            // The closing message of TLS, and then whatever the client still says:
+            // closing on unread bytes would reset the connection and take the answer
+            // along.
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+            let mut rest = [0u8; 1024];
+            while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
         });
-        FakeProxy { addr, seen }
+        (FakeProxy { addr, seen }, authority_pem)
+    }
+
+    fn answer(stream: &mut (impl Read + Write), record: &Mutex<Vec<Seen>>) {
+        let Some(request) = read_head(stream) else {
+            return;
+        };
+        let connect = request.line.starts_with("CONNECT ");
+        let lookup = request.line.contains("/where ");
+        record.lock().unwrap().push(request);
+        if connect {
+            respond(stream, "502 Bad Gateway", "text/plain", b"");
+        } else if lookup {
+            let berlin = br#"{"ip":"203.0.113.9","country_code":"DE","timezone":"Europe/Berlin"}"#;
+            respond(stream, "200 OK", "application/json", berlin);
+        } else {
+            let page = b"<!doctype html><title>via proxy</title>via proxy";
+            respond(stream, "200 OK", "text/html", page);
+        }
+    }
+
+    /// How many requests it has been sent.
+    pub fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
     }
 
     /// The most recent request whose request line contains `needle`.

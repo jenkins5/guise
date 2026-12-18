@@ -16,6 +16,8 @@ fn guise(args: &[&str]) -> (Option<i32>, String, String) {
         .args(args)
         .env_remove("GUISE_BROWSER_PATH")
         .env_remove("GUISE_API_TOKEN")
+        .env_remove("GUISE_PROXY_CA_FILE")
+        .env_remove("GUISE_EXIT_LOOKUP_URL")
         .output()
         .expect("run guise");
     (
@@ -462,6 +464,51 @@ fn a_session_is_not_started_when_its_exit_cannot_be_found_out() {
     let both = json!({ "generate_options": { "timezone": "Asia/Tokyo", "locale": "ja-JP" } });
     let past = server.request("POST", "/v1/sessions", Some(&both));
     assert_ne!(past.status, 502, "{}", past.text());
+}
+
+#[test]
+fn serve_refuses_a_file_of_proxy_authorities_it_cannot_use() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let key_only = dir.path().join("key.pem");
+    std::fs::write(
+        &key_only,
+        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+    )
+    .expect("write");
+    let missing = dir.path().join("missing.pem");
+    for (file, why) in [
+        (&missing, "No such file"),
+        (&key_only, "holds no certificate"),
+    ] {
+        let file = file.to_str().expect("a path in UTF-8");
+        let (code, _, stderr) = guise(&[
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--browser-path",
+            GUISE,
+            "--proxy-ca-file",
+            file,
+        ]);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(
+            stderr.contains(&format!("--proxy-ca-file {file} cannot be used")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(why), "{stderr}");
+    }
+
+    // A variable that is set to nothing names no file. (`mcp` ends at once here: there
+    // is nobody on its standard input.)
+    let output = Command::new(GUISE)
+        .args(["mcp", "--browser-path", GUISE])
+        .env("GUISE_PROXY_CA_FILE", "")
+        .env_remove("GUISE_EXIT_LOOKUP_URL")
+        .output()
+        .expect("run guise");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("proxy-ca-file"), "{stderr}");
 }
 
 #[test]
