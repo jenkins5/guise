@@ -332,6 +332,14 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
     }
 
     args.extend(macos_language_arguments(profile, opts.host));
+    // A browser that is given no page opens its start page, and for some builds that is
+    // a web site: Debian's Chromium goes to a search engine, in the name of the session
+    // and through its proxy, before anyone has asked for anything. On macOS the one
+    // argument that is not a switch is taken (see above), and the start page is one of
+    // the browser's own.
+    if opts.host != HostOs::MacOs {
+        args.push("about:blank".to_string());
+    }
 
     args
 }
@@ -363,6 +371,12 @@ fn macos_language_arguments(profile: &FingerprintProfile, host: HostOs) -> Vec<S
 /// The environment variables that start a browser on `host` as the profile's own, beside
 /// its command line: in its language, and in its time zone.
 ///
+/// On Linux it is also told that text is UTF-8. A service or a container often runs
+/// without a locale, and a browser started there cannot name a file in anything but
+/// ASCII: a download called `résumé.csv` is saved without its name, and a page is not
+/// given a file that has such a one. `C.UTF-8` is there on every current distribution
+/// and says nothing about a language.
+///
 /// On Linux the browser takes its language from the environment, where `LANGUAGE` comes
 /// before the locale variables, and does not read `--lang`. It needs its language pack
 /// for it (the `locales/*.pak` files, which some distributions package separately) and
@@ -381,6 +395,9 @@ pub fn launch_environment(profile: &FingerprintProfile, host: HostOs) -> Vec<(St
     let locale = &profile.locale_tz.locale;
     if host == HostOs::Linux && is_valid_language_tag(locale) {
         environment.push(("LANGUAGE".to_string(), locale.replace('-', "_")));
+    }
+    if host == HostOs::Linux {
+        environment.push(("LC_ALL".to_string(), "C.UTF-8".to_string()));
     }
     let timezone = &profile.locale_tz.timezone;
     // Nothing but the name of a zone is passed on. A profile with anything else is
@@ -590,7 +607,8 @@ mod tests {
         let plain = args_on(HostOs::Other, &profile, true, true);
         assert!(plain.contains(&"--lang=de-DE".to_string()));
         assert!(plain.iter().all(|arg| !arg.contains("AppleLanguages")));
-        assert!(not_switches(&plain).is_empty(), "{plain:?}");
+        // Started on an empty page, and not on whatever the browser would open.
+        assert_eq!(not_switches(&plain), ["about:blank"]);
         assert!(env(HostOs::Other).is_empty());
 
         // macOS: the list of preferred languages, as the last two arguments.
@@ -617,7 +635,10 @@ mod tests {
         assert_eq!(args_on(HostOs::Linux, &profile, true, true), plain);
         assert_eq!(
             env(HostOs::Linux),
-            [("LANGUAGE".to_string(), "de_DE".to_string())]
+            [
+                ("LANGUAGE".to_string(), "de_DE".to_string()),
+                ("LC_ALL".to_string(), "C.UTF-8".to_string())
+            ]
         );
 
         // Only a language tag is passed on: this would end the list and start another

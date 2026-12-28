@@ -244,6 +244,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/reload \
 ```
 
 - They take `wait_until` and `timeout_ms`, and `reload` takes `ignore_cache` as well. All of it is optional, and so is the body. The wait, the answer and the errors are those of `navigate`.
+- The first page of a session can have an empty one before it (`about:blank`), except on macOS, where that is a page of the browser's own and going back to it answers `409`.
 - Going back or forward loads the page again: the back/forward cache is switched off to save memory, so what was typed into a page may be gone. Within a document (`#fragment`, `history.pushState`) nothing is loaded and the `outcome` is `same_document`.
 - **A page that was the answer to a form sends the form again** when it is reloaded, without the question a browser window would ask. That can place an order twice.
 
@@ -697,6 +698,16 @@ cargo fmt --all --check
 # End-to-end tests that drive a real browser through the HTTP API and the MCP tools
 GUISE_BROWSER_PATH=/path/to/fingerprint-chromium \
   cargo test -p guise-cli --test browser -- --ignored
+```
+
+All of them pass on macOS (Apple silicon) and on Linux (Debian 13, ARM). On another machine, or from a Mac, Linux can be had in a container. The tests expect the language packs, which Debian packages separately, and the browser's sandbox needs what Docker's default seccomp profile keeps from it:
+
+```bash
+docker run -it --init --shm-size 2g --security-opt seccomp=unconfined -v "$PWD":/src:ro rust:1.95-trixie bash
+apt-get update && apt-get install -y chromium chromium-l10n
+useradd -m tester && cp -r /src /work && chown -R tester /work && su tester
+cd /work && export PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/home/tester/.cargo CARGO_TARGET_DIR=/home/tester/target
+GUISE_BROWSER_PATH=/usr/bin/chromium cargo test -p guise-cli --test browser -- --ignored --test-threads 5
 ```
 
 The end-to-end tests are ignored by default because they need a Chromium on the machine. Without `GUISE_BROWSER_PATH` they use the first installed Chrome or Chromium; what only the patched browser can do (the claimed platform, GPU and memory) is then not checked. Each test starts a `guise serve` of its own on a free loopback port (or a `guise mcp` at the end of a pipe), with local stand-ins for the web site and the proxy, and stops it when it ends.

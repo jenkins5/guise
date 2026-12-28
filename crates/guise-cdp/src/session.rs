@@ -582,6 +582,11 @@ impl TargetSession {
                 ("Emulation.setTimezoneOverride", Err(err)) => {
                     return Err(rejected_override("timezone", &ov.timezone, err));
                 }
+                // The process has a locale already, which it takes from one session only.
+                // The one that minds the pages of this context sets the same when a page
+                // moves on, and a browser's start page may do so at this very moment.
+                ("Emulation.setLocaleOverride", Err(err))
+                    if is_locale_taken(&err) && self.has_locale(&ov.locale).await => {}
                 ("Emulation.setLocaleOverride", Err(err)) => {
                     return Err(rejected_override("locale", &ov.locale, err));
                 }
@@ -592,6 +597,13 @@ impl TargetSession {
             }
         }
         Ok(())
+    }
+
+    /// Whether the page writes dates and numbers the way `locale` does.
+    async fn has_locale(&self, locale: &str) -> bool {
+        let name = |of: &str| format!("new Intl.DateTimeFormat({of}).resolvedOptions().locale");
+        let same = format!("{} === {}", name(&json!(locale).to_string()), name(""));
+        matches!(self.eval_isolated(&same).await, Ok(Value::Bool(true)))
     }
 
     /// Says once more, through this session, what a page was told when it started
@@ -1736,6 +1748,11 @@ fn rect_around(quad: &[f64]) -> Option<FrameRect> {
         width: right - left,
         height: bottom - top,
     })
+}
+
+/// Whether a locale was refused because another session has set one for the process.
+fn is_locale_taken(err: &CdpError) -> bool {
+    matches!(err, CdpError::Protocol { message, .. } if message.contains("already in effect"))
 }
 
 /// Reports a value the browser refused as such; any other failure is passed through.

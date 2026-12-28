@@ -219,6 +219,7 @@ impl Drop for ChildGuard {
 #[cfg(all(test, unix))]
 mod tests {
     use std::process::Stdio;
+    #[cfg(target_os = "macos")]
     use std::time::Instant;
 
     use super::*;

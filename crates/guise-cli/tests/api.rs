@@ -86,6 +86,9 @@ fn profile_command_shows_how_this_machine_tells_a_browser_its_language() {
         args.contains(&"--accept-lang=de-DE,de,en-US,en"),
         "{args:?}"
     );
+    // Nothing is opened that nobody asked for. (On macOS no page can be named.)
+    let empty = args.contains(&"about:blank");
+    assert_eq!(empty, !cfg!(target_os = "macos"), "{args:?}");
     // macOS has the list of preferred languages for it, Linux the environment.
     let listed = args
         .windows(2)
@@ -97,7 +100,7 @@ fn profile_command_shows_how_this_machine_tells_a_browser_its_language() {
     if cfg!(target_os = "linux") {
         assert_eq!(
             *environment,
-            json!({ "LANGUAGE": "de_DE", "TZ": "America/New_York" })
+            json!({ "LANGUAGE": "de_DE", "LC_ALL": "C.UTF-8", "TZ": "America/New_York" })
         );
     } else if cfg!(target_os = "macos") {
         assert_eq!(*environment, json!({ "TZ": "America/New_York" }));

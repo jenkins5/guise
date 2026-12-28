@@ -2520,14 +2520,25 @@ fn a_page_goes_back_and_forward() {
     assert_eq!(nothing.status, 409, "{}", nothing.text());
     assert_eq!(nothing.error(), "there is no page to go back to");
 
-    // The browser's own first page is in the history, but no place to go back to.
+    // On macOS a browser starts on a page of its own, which is in the history but no
+    // place to go back to. Elsewhere it is an empty one.
+    let start = if cfg!(target_os = "macos") {
+        "chrome:complete"
+    } else {
+        "about:complete"
+    };
     assert!(eventually(Duration::from_secs(5), || {
-        let shown = server.eval(&id, "location.protocol + document.readyState");
-        shown == "chrome:complete"
+        server.eval(&id, "location.protocol + document.readyState") == start
     }));
     assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
     assert_eq!(server.eval(&id, "history.length"), 2);
-    assert_eq!(server.go(&id, "back").status, 409);
+    let before = server.go(&id, "back");
+    if cfg!(target_os = "macos") {
+        assert_eq!(before.status, 409, "{}", before.text());
+    } else {
+        assert_eq!(before.json()["url"], "about:blank", "{}", before.text());
+        assert_eq!(server.go(&id, "forward").status, 200);
+    }
     let second = server.navigate(&id, &origin.url_on_localhost("/second"));
     assert_eq!(second.json()["url"], origin.url_on_localhost("/second"));
     assert_eq!(server.go(&id, "forward").status, 409);
