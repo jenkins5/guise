@@ -4,6 +4,7 @@ use tokio::process::{Child, Command};
 use tracing::{debug, warn};
 
 /// How long the helper processes of a browser that was killed are given to be gone.
+#[cfg(unix)]
 const GROUP_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Configures OS-level parent-death and process-group isolation on `cmd`
@@ -153,8 +154,8 @@ pub async fn terminate_and_reap(child: &mut Child) {
 
 /// Best-effort synchronous kill used inside `Drop` when async teardown was skipped.
 pub fn terminate_sync(child: &mut Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id() {
-        #[cfg(unix)]
         unsafe {
             let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }

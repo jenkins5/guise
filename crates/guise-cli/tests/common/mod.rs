@@ -172,6 +172,7 @@ impl Server {
             .args(["--bind", "127.0.0.1:0"])
             .args(args)
             .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path()) // what Windows calls it
             .env("NO_COLOR", "1")
             .env_remove("GUISE_API_TOKEN")
             .env_remove("GUISE_PROFILE_ROOT")
@@ -593,6 +594,7 @@ impl Agent {
             .arg("mcp")
             .args(args)
             .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path()) // what Windows calls it
             .env_remove("GUISE_PROFILE_ROOT")
             .env_remove("GUISE_PROXY_CA_FILE")
             .env_remove("GUISE_EXIT_LOOKUP_URL")

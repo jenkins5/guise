@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes the run of the one before it pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.95.0"
+
+jobs:
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      # What fails on one system says nothing about the others.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            browser: /usr/bin/google-chrome
+            browser_tests_required: true
+          - name: macOS
+            os: macos-latest
+            browser: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+            browser_tests_required: true
+          # The browser tests have never passed there yet. They run to show what is
+          # missing, and do not fail the job.
+          - name: Windows
+            os: windows-latest
+            browser: C:\Program Files\Google\Chrome\Application\chrome.exe
+            browser_tests_required: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        run: cargo test --workspace --locked --no-run
+      - name: Tests that need no browser
+        run: cargo test --workspace --locked --no-fail-fast
+      # Left out: the test of how input is timed, which needs a machine to itself.
+      - name: Tests with Chrome
+        if: ${{ !cancelled() }}
+        continue-on-error: ${{ !matrix.browser_tests_required }}
+        timeout-minutes: 20
+        env:
+          GUISE_BROWSER_PATH: ${{ matrix.browser }}
+        run: >-
+          cargo test -p guise-cli --test browser --locked --
+          --ignored --test-threads 2 --skip input_arrives
