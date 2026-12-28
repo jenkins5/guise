@@ -4366,15 +4366,19 @@ fn a_page_that_crashes_says_so_and_can_be_loaded_again() {
         let ask = |operation: &str, body: Value| {
             server.request("POST", &Server::on_page(&id, None, operation), Some(&body))
         };
-        // The browser is done with this address once it has told the page to crash, which
-        // may take the page a moment.
+        // The browser is done with this address once it has told the page to end, which may
+        // take the page a moment. (Not `chrome://crash`: on GitHub's Linux machines the
+        // browser had not noticed that one after 20 seconds, probably because a copy of
+        // what crashed is written first.)
         let crash = || {
-            assert_eq!(server.navigate(&id, "chrome://crash").status, 502);
+            assert_eq!(server.navigate(&id, "chrome://kill").status, 502);
             assert!(
                 eventually(Duration::from_secs(20), || {
-                    ask("eval", json!({ "expression": "1" })).status == 502
+                    let asked = ask("eval", json!({ "expression": "1" }));
+                    asked.error().contains("the page has crashed")
                 }),
-                "{isolation}"
+                "{isolation}: {}",
+                server.log()
             );
         };
         crash();
