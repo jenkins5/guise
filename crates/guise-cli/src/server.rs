@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use axum::extract::{FromRequestParts, Path, RawPathParams, Request, State};
+use axum::extract::{FromRequestParts, Path, Query, RawPathParams, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -14,8 +14,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use guise_cdp::navigation::url_for_error;
 use guise_cdp::{
-    CdpError, DialogPolicy, DialogRecord, FrameInfo, MouseButton, Navigation, PageInfo, PageReport,
-    ResourceType, WaitUntil,
+    CdpError, DialogPolicy, DialogRecord, ElementReport, ElementState, ElementTarget, FrameInfo,
+    MouseButton, Navigation, PageInfo, PageReport, ResourceType, Snapshot, SnapshotOptions,
+    WaitUntil,
 };
 use guise_pool::{
     BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
@@ -36,8 +37,15 @@ use crate::mcp::{self, McpServer};
 /// How often idle and dead sessions are looked for.
 const REAP_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Longest navigation a request may ask for. A session is busy for the whole wait.
+/// Longest navigation, or wait for an element, a request may ask for. A session is busy
+/// for the whole wait.
 const MAX_NAV_TIMEOUT_MS: u64 = 600_000;
+
+/// How long an element is waited for unless a request says otherwise.
+const DEFAULT_ELEMENT_TIMEOUT_MS: u64 = 10_000;
+
+/// Longest outline of a page unless a request says otherwise.
+const DEFAULT_SNAPSHOT_CHARS: usize = 50_000;
 
 /// The DevTools protocol's code for a command whose parameters the browser rejects.
 const INVALID_PARAMS: i64 = -32602;
@@ -264,6 +272,8 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/sessions/{id}/mouse", post(mouse_session))
         .route("/v1/sessions/{id}/keyboard", post(keyboard_session))
         .route("/v1/sessions/{id}/frames", get(session_frames))
+        .route("/v1/sessions/{id}/snapshot", get(snapshot_session))
+        .route("/v1/sessions/{id}/element", post(element_session))
         // The same on any other page of the session: a tab that was opened, or a
         // window one of its pages opened.
         .route(
@@ -294,6 +304,14 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/v1/sessions/{id}/pages/{page_id}/frames",
             get(session_frames),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/snapshot",
+            get(snapshot_session),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/element",
+            post(element_session),
         )
         .route("/v1/sessions/{id}/dialogs", get(session_dialogs))
         .route(
@@ -829,9 +847,9 @@ async fn lock_session(state: &AppState, id: Uuid) -> Result<SessionGuard, ApiErr
 /// A failure on a session whose browser is gone cannot be retried, so that session is
 /// closed here (freeing its pool slot) and reported as `410 Gone`. Otherwise the session
 /// stays open: a request the browser could not be asked to carry out is `400 Bad Request`,
-/// a navigation that ran out of time is `504 Gateway Timeout`, and any other failure is
-/// `502 Bad Gateway`. An operation cut short because the session was deleted is `410 Gone`
-/// as well.
+/// a navigation or an element that ran out of time is `504 Gateway Timeout`, and any other
+/// failure is `502 Bad Gateway`. An operation cut short because the session was deleted is
+/// `410 Gone` as well.
 async fn settle<T>(
     state: &AppState,
     id: Uuid,
@@ -851,16 +869,27 @@ async fn settle<T>(
         }
     };
     // The request itself was wrong; the browser did nothing.
-    if matches!(err, CdpError::UnsupportedKey(_) | CdpError::InvalidUrl(_)) {
+    if matches!(
+        err,
+        CdpError::UnsupportedKey(_)
+            | CdpError::InvalidUrl(_)
+            | CdpError::InvalidSelector(_)
+            | CdpError::ElementRefused { .. }
+    ) {
         return Err(api_error(StatusCode::BAD_REQUEST, err.to_string()));
     }
     // The session is fine; what was asked for is not in it (any more).
-    if matches!(err, CdpError::UnknownPage(_) | CdpError::UnknownFrame(_)) {
+    if matches!(
+        err,
+        CdpError::UnknownPage(_) | CdpError::UnknownFrame(_) | CdpError::UnknownElement(_)
+    ) {
         return Err(api_error(StatusCode::NOT_FOUND, err.to_string()));
     }
     if guard.handle().is_alive() {
         let status = match err {
-            CdpError::NavigationTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+            CdpError::NavigationTimeout { .. } | CdpError::ElementNotReady { .. } => {
+                StatusCode::GATEWAY_TIMEOUT
+            }
             _ => StatusCode::BAD_GATEWAY,
         };
         return Err(api_error(status, err.to_string()));
@@ -894,21 +923,23 @@ fn default_nav_timeout_ms() -> u64 {
     30_000
 }
 
+fn checked_timeout(timeout_ms: u64) -> Result<Duration, ApiError> {
+    if !(1..=MAX_NAV_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("timeout_ms must be between 1 and {MAX_NAV_TIMEOUT_MS}, got {timeout_ms}"),
+        ));
+    }
+    Ok(Duration::from_millis(timeout_ms))
+}
+
 async fn navigate_session(
     State(state): State<AppState>,
     at: OnPage,
     Json(body): Json<NavigateBody>,
 ) -> Result<Json<Navigation>, ApiError> {
     let id = at.session;
-    if !(1..=MAX_NAV_TIMEOUT_MS).contains(&body.timeout_ms) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "timeout_ms must be between 1 and {MAX_NAV_TIMEOUT_MS}, got {}",
-                body.timeout_ms
-            ),
-        ));
-    }
+    let timeout = checked_timeout(body.timeout_ms)?;
 
     match state.access.check_navigation_url(&body.url) {
         Ok(()) => {}
@@ -937,12 +968,7 @@ async fn navigate_session(
     let handle = guard.handle();
     let operation = async {
         let page = handle.page(at.page.as_deref()).await?;
-        page.navigate(
-            &body.url,
-            body.wait_until,
-            Duration::from_millis(body.timeout_ms),
-        )
-        .await
+        page.navigate(&body.url, body.wait_until, timeout).await
     };
     let result = guard.run(operation).await;
 
@@ -1326,6 +1352,140 @@ async fn keyboard_session(
     let result = guard.run(operation).await;
     settle(&state, id, guard, result).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    /// Only what can be acted on, without the text around it.
+    #[serde(default)]
+    interactive_only: bool,
+    /// Longest outline to return; a longer one is cut off and marked `truncated`.
+    #[serde(default = "default_snapshot_chars")]
+    max_chars: usize,
+}
+
+fn default_snapshot_chars() -> usize {
+    DEFAULT_SNAPSHOT_CHARS
+}
+
+/// Describes what a page shows and numbers what can be acted on.
+async fn snapshot_session(
+    State(state): State<AppState>,
+    at: OnPage,
+    Query(query): Query<SnapshotQuery>,
+) -> Result<Json<Snapshot>, ApiError> {
+    let id = at.session;
+    let guard = lock_session(&state, id).await?;
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        page.snapshot(SnapshotOptions {
+            interactive_only: query.interactive_only,
+            max_chars: query.max_chars,
+        })
+        .await
+    };
+    let result = guard.run(operation).await;
+    Ok(Json(settle(&state, id, guard, result).await?))
+}
+
+#[derive(Deserialize)]
+struct ElementBody {
+    /// The element by the number a snapshot gave it (`e12`).
+    #[serde(default, rename = "ref")]
+    reference: Option<String>,
+    /// Or by a CSS selector: its first visible match, or its first when none is visible.
+    #[serde(default)]
+    selector: Option<String>,
+    /// The frame `selector` is looked up in, by the `frame_id` that `frames` lists.
+    /// Without it, the page's own document.
+    #[serde(default)]
+    frame: Option<String>,
+    /// How long to wait for the element to be ready.
+    #[serde(default = "default_element_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(flatten)]
+    action: ElementAction,
+}
+
+fn default_element_timeout_ms() -> u64 {
+    DEFAULT_ELEMENT_TIMEOUT_MS
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ElementAction {
+    Click {
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        click_count: u32,
+    },
+    Hover,
+    /// Replaces what a field holds.
+    Fill {
+        text: String,
+        #[serde(default = "default_type_delay_ms")]
+        delay_ms: u64,
+    },
+    /// Chooses from a drop-down list, by value or by the name shown.
+    Select {
+        options: Vec<String>,
+    },
+    Wait {
+        #[serde(default)]
+        state: ElementState,
+    },
+}
+
+/// Acts on an element of a page, once it is ready for that.
+async fn element_session(
+    State(state): State<AppState>,
+    at: OnPage,
+    Json(body): Json<ElementBody>,
+) -> Result<Json<ElementReport>, ApiError> {
+    let id = at.session;
+    let timeout = checked_timeout(body.timeout_ms)?;
+    let target = match (body.reference, body.selector, body.frame) {
+        (Some(reference), None, None) => ElementTarget::Ref(reference),
+        (None, Some(selector), frame) => ElementTarget::Selector { selector, frame },
+        (Some(_), None, Some(_)) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "a ref already says which frame it is in: leave out `frame`".to_string(),
+            ));
+        }
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "name the element by either `ref` (from a snapshot) or `selector`".to_string(),
+            ));
+        }
+    };
+    let guard = lock_session(&state, id).await?;
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        match body.action {
+            ElementAction::Click {
+                button,
+                click_count,
+            } => {
+                page.click_element(&target, button, click_count, timeout)
+                    .await
+            }
+            ElementAction::Hover => page.hover_element(&target, timeout).await,
+            ElementAction::Fill { text, delay_ms } => {
+                page.fill_element(&target, &text, delay_ms, timeout).await
+            }
+            ElementAction::Select { options } => {
+                page.select_options(&target, &options, timeout).await
+            }
+            ElementAction::Wait { state } => page.wait_for_element(&target, state, timeout).await,
+        }
+    };
+    let result = guard.run(operation).await;
+    Ok(Json(settle(&state, id, guard, result).await?))
 }
 
 async fn delete_session(

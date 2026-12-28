@@ -11,6 +11,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::elements::ElementRefs;
 use crate::error::CdpError;
 use crate::humanize::{
     PointerStep, Rng, Typing, click_hold, double_click_gap, key_hold, pointer_path, resting_place,
@@ -22,7 +23,7 @@ use crate::navigation::{
 use crate::pages::{PageMinder, PageReport, PageRules};
 use crate::transport::{CdpEvent, CdpTransport};
 
-const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Two pointer positions are never sent closer together than this, also when catching up.
 const SHORTEST_POINTER_INTERVAL: Duration = Duration::from_millis(10);
@@ -314,6 +315,7 @@ impl StealthCdpClient {
             pointer: Arc::default(),
             pointer_grid: 1.0,
             setup: Arc::default(),
+            refs: Arc::default(),
         })
     }
 }
@@ -403,15 +405,17 @@ pub struct FrameInfo {
 
 /// A frame and the CDP session that can reach into it: the page's own for a frame that
 /// lives in the page's process, one attached for the purpose for a frame that does not.
-struct ReachableFrame {
-    info: FrameInfo,
-    session_id: String,
+pub(crate) struct ReachableFrame {
+    pub(crate) info: FrameInfo,
+    pub(crate) session_id: String,
+    /// The document it shows now. The next one has another.
+    pub(crate) loader_id: String,
 }
 
 /// Multiplexed CDP session attached to a single page target.
 #[derive(Clone)]
 pub struct TargetSession {
-    transport: Arc<CdpTransport>,
+    pub(crate) transport: Arc<CdpTransport>,
     session_id: String,
     target_id: String,
     browser_context_id: Option<String>,
@@ -421,6 +425,8 @@ pub struct TargetSession {
     pointer_grid: f64,
     /// What the page was told about who it is when it started.
     setup: Arc<Vec<(&'static str, Value)>>,
+    /// The numbers the last snapshot gave to the page's elements.
+    refs: Arc<std::sync::Mutex<ElementRefs>>,
 }
 
 /// Cancels a navigation whose `Page.navigate` request is still unanswered if the caller
@@ -467,6 +473,10 @@ impl TargetSession {
 
     pub fn browser_context_id(&self) -> Option<&str> {
         self.browser_context_id.as_deref()
+    }
+
+    pub(crate) fn element_refs(&self) -> std::sync::MutexGuard<'_, ElementRefs> {
+        self.refs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Says how fine the positions of the pointer are: `pixels_per_css_pixel` display
@@ -781,17 +791,14 @@ impl TargetSession {
         result
     }
 
-    async fn eval_through(
+    /// The world guise's own scripts run in, in one frame. It is the same one each time.
+    pub(crate) async fn isolated_world(
         &self,
         session_id: &str,
         frame_id: &str,
-        expression: &str,
-    ) -> Result<Value, CdpError> {
-        let send = |method: &'static str, params: Value| {
-            self.transport
-                .send_command(Some(session_id), method, Some(params), DEFAULT_CMD_TIMEOUT)
-        };
-        let world = send(
+    ) -> Result<i64, CdpError> {
+        self.send_to(
+            session_id,
             "Page.createIsolatedWorld",
             json!({
                 "frameId": frame_id,
@@ -799,24 +806,31 @@ impl TargetSession {
                 "grantUniveralAccess": false
             }),
         )
-        .await?;
-        let context_id = world
-            .get("executionContextId")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| {
-                CdpError::UnexpectedResponse("missing executionContextId".to_string())
-            })?;
+        .await?
+        .get("executionContextId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| CdpError::UnexpectedResponse("missing executionContextId".to_string()))
+    }
 
-        let eval = send(
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "contextId": context_id,
-                "returnByValue": true,
-                "awaitPromise": true
-            }),
-        )
-        .await?;
+    async fn eval_through(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        expression: &str,
+    ) -> Result<Value, CdpError> {
+        let context_id = self.isolated_world(session_id, frame_id).await?;
+        let eval = self
+            .send_to(
+                session_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "contextId": context_id,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+            )
+            .await?;
 
         if let Some(exc) = eval.get("exceptionDetails") {
             return Err(CdpError::Protocol {
@@ -853,13 +867,23 @@ impl TargetSession {
     /// A page's session only knows the frames in the page's own process. One from another
     /// site lives in a process of its own and is a target of its own, which names the
     /// frame it hangs under; so does a frame nested in it, of whatever site.
-    async fn reachable_frames(&self) -> (Result<Vec<ReachableFrame>, CdpError>, Vec<String>) {
+    pub(crate) async fn reachable_frames(
+        &self,
+    ) -> (Result<Vec<ReachableFrame>, CdpError>, Vec<String>) {
         let mut attached = Vec::new();
         let frames = self.find_frames(&mut attached).await;
         (frames, attached)
     }
 
-    async fn find_frames(
+    /// The frames that run in the page's own process, the page's own document first.
+    pub(crate) async fn near_frames(&self) -> Result<Vec<ReachableFrame>, CdpError> {
+        let tree = self.send("Page.getFrameTree", None).await?;
+        let mut frames = Vec::new();
+        collect_frames(&tree["frameTree"], None, &self.session_id, &mut frames);
+        Ok(frames)
+    }
+
+    pub(crate) async fn find_frames(
         &self,
         attached: &mut Vec<String>,
     ) -> Result<Vec<ReachableFrame>, CdpError> {
@@ -867,10 +891,7 @@ impl TargetSession {
             self.transport
                 .send_command(None, method, params, DEFAULT_CMD_TIMEOUT)
         };
-        let tree = self.send("Page.getFrameTree", None).await?;
-        let mut frames = Vec::new();
-        collect_frames(&tree["frameTree"], None, &self.session_id, &mut frames);
-
+        let mut frames = self.near_frames().await?;
         let targets = browser("Target.getTargets", None).await?;
         let mut elsewhere: Vec<(String, String)> = targets["targetInfos"]
             .as_array()
@@ -1016,7 +1037,7 @@ impl TargetSession {
     }
 
     /// Gives back the sessions attached to look into frames.
-    async fn detach(&self, sessions: Vec<String>) {
+    pub(crate) async fn detach(&self, sessions: Vec<String>) {
         let any = !sessions.is_empty();
         for session_id in &sessions {
             let _ = self
@@ -1043,7 +1064,7 @@ impl TargetSession {
     /// switch to a tab before using it. A tab in the back is not drawn, and the browser
     /// never finishes delivering a mouse event to one. Nothing happens, and the page
     /// sees nothing, when it is in front already.
-    async fn come_forward(&self) -> Result<(), CdpError> {
+    pub(crate) async fn come_forward(&self) -> Result<(), CdpError> {
         self.bring_to_front().await
     }
 
@@ -1478,6 +1499,7 @@ fn collect_frames(
             rect: None,
         },
         session_id: session_id.to_string(),
+        loader_id: text("loaderId"),
     });
     for child in tree["childFrames"].as_array().into_iter().flatten() {
         collect_frames(child, None, session_id, out);

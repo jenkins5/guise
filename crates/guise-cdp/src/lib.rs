@@ -7,15 +7,18 @@
 //! - Evaluates page scripts inside an isolated world via `Page.createIsolatedWorld`.
 
 pub mod dialogs;
+pub mod elements;
 pub mod error;
 mod humanize;
 pub mod navigation;
 pub mod pages;
 pub mod resources;
 pub mod session;
+pub mod snapshot;
 pub mod transport;
 
 pub use dialogs::{DialogKind, DialogLog, DialogPolicy, DialogRecord};
+pub use elements::{ElementReport, ElementState, ElementTarget};
 pub use error::CdpError;
 pub use navigation::{Navigation, NavigationOutcome, WaitUntil};
 pub use pages::{PageReport, PageRules};
@@ -24,4 +27,5 @@ pub use session::{
     FrameInfo, FrameRect, MouseButton, OverrideScope, PageInfo, PageTarget, StealthCdpClient,
     TargetSession, override_commands,
 };
+pub use snapshot::{Snapshot, SnapshotElement, SnapshotOptions};
 pub use transport::{CdpEvent, CdpTransport, fetch_browser_ws_url};

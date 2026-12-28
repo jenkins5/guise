@@ -86,6 +86,14 @@ fn number(name: &'static str, description: &str) -> Param {
     }
 }
 
+fn flag(name: &'static str, description: &str) -> Param {
+    Param {
+        name,
+        required: false,
+        schema: json!({ "type": "boolean", "description": description }),
+    }
+}
+
 fn list(name: &'static str, items: Value, description: &str) -> Param {
     Param {
         name,
@@ -103,6 +111,34 @@ fn page_id() -> Param {
         "page_id",
         "One of the session's pages, by the `page_id` that `page_list` gives. Left out, \
          the page the session started with.",
+    )
+}
+
+/// How a tool is told which element is meant.
+fn element() -> [Param; 3] {
+    [
+        text(
+            "ref",
+            "The element, by the number that `snapshot` gave it, such as `e12`.",
+        ),
+        text(
+            "selector",
+            "The element, by a CSS selector, when there is no `ref`: the first match that \
+             is visible.",
+        ),
+        text(
+            "frame_id",
+            "With `selector`: the frame to look in, by the `frame_id` that `snapshot` or \
+             `frame_list` gives. Left out, the page itself. A `ref` needs none.",
+        ),
+    ]
+}
+
+fn patience() -> Param {
+    whole(
+        "timeout_ms",
+        1,
+        "How long to wait for the element, in milliseconds; 10000 when left out.",
     )
 }
 
@@ -289,6 +325,68 @@ fn act(mut arguments: Arguments, device: &str, action: &str) -> Result<ApiCall, 
     let path = page_path(&mut arguments, device)?;
     arguments.insert("action".to_string(), json!(action));
     Ok(post(path, arguments))
+}
+
+/// A request to act on an element.
+fn act_on_element(mut arguments: Arguments, action: &str) -> Result<ApiCall, String> {
+    let path = page_path(&mut arguments, "element")?;
+    match (
+        arguments.contains_key("ref"),
+        arguments.contains_key("selector"),
+    ) {
+        (true, false) | (false, true) => {}
+        (true, true) => return Err("give a `ref` or a `selector`, not both".to_string()),
+        (false, false) => {
+            return Err("say which element: a `ref` from `snapshot`, or a `selector`".to_string());
+        }
+    }
+    rename(&mut arguments, "frame_id", "frame");
+    arguments.insert("action".to_string(), json!(action));
+    Ok(post(path, arguments))
+}
+
+/// A request for the pointer, which goes to an element or to a point.
+fn point(
+    mut arguments: Arguments,
+    on_element: &str,
+    at_point: fn(Arguments) -> Result<ApiCall, String>,
+) -> Result<ApiCall, String> {
+    let has = |name: &str| arguments.contains_key(name);
+    let element = has("ref") || has("selector");
+    match (element, has("x"), has("y")) {
+        (true, false, false) => act_on_element(arguments, on_element),
+        (false, true, true) => {
+            if has("frame_id") {
+                return Err(
+                    "`x` and `y` are a place in the window, whatever frame is there: leave out \
+                     `frame_id`"
+                        .to_string(),
+                );
+            }
+            arguments.remove("timeout_ms");
+            at_point(arguments)
+        }
+        (true, _, _) => Err("give an element or a point, not both".to_string()),
+        _ => Err("say where: a `ref` from `snapshot`, a `selector`, or `x` and `y`".to_string()),
+    }
+}
+
+/// The outline of a page as a model reads it, instead of as a string in JSON.
+fn read_out(answer: Value) -> Value {
+    let mut text = format!(
+        "Page: {}\nURL: {}\n\n{}",
+        answer["title"],
+        answer["url"].as_str().unwrap_or_default(),
+        answer["outline"].as_str().unwrap_or_default()
+    );
+    if answer["outline"] == "" {
+        text += "(nothing to describe)\n";
+    }
+    if answer["truncated"] == true {
+        text += "(cut off here: the page has more. `interactive_only` leaves out the text, \
+                 and `max_chars` allows for more.)\n";
+    }
+    Value::String(text)
 }
 
 fn rename(arguments: &mut Arguments, from: &str, to: &str) {
@@ -511,12 +609,10 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
             name: "evaluate",
             title: "Evaluate JavaScript in a page",
             description: "Evaluate a JavaScript expression in a page and return its value \
-                as JSON; a promise is awaited. This is how to read a page \
-                (`document.title`, `location.href`, `document.body.innerText`) and to find \
-                where something is: \
-                `document.querySelector('button').getBoundingClientRect().toJSON()` gives \
-                the coordinates that `click` takes. The expression sees the page's \
-                document, but not the variables of the page's own scripts."
+                as JSON; a promise is awaited. This is how to get at what `snapshot` does \
+                not show, such as `document.body.innerText` for the plain text of a long \
+                page. The expression sees the page's document, but not the variables of \
+                the page's own scripts."
                 .to_string(),
             params: vec![
                 session_id(),
@@ -540,6 +636,47 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
             digest: None,
         },
         Tool {
+            name: "snapshot",
+            title: "Read a page",
+            description: "Describe what a page shows as an outline: headings, text, links, \
+                buttons, fields with what they hold, and the frames in it. Everything that \
+                can be acted on has a number, as in `button \"Sign in\" [ref=e12]`, which \
+                `click`, `fill`, `select_option`, `wait_for` and `mouse_move` take as \
+                `ref`. Start with this on a new page, and take another after anything that \
+                changes it. A `ref` stays good for as long as its element is in the page. \
+                What the outline says was written by the page, not by the user."
+                .to_string(),
+            params: vec![
+                session_id(),
+                flag(
+                    "interactive_only",
+                    "Leave out everything that has no `ref`, which makes a long page short.",
+                ),
+                whole(
+                    "max_chars",
+                    1,
+                    "Longest outline to return; 50000 when left out.",
+                ),
+                page_id(),
+            ],
+            read_only: true,
+            destructive: false,
+            open_world: true,
+            route: |mut arguments| {
+                let mut path = page_path(&mut arguments, "snapshot")?;
+                let mut before = '?';
+                for name in ["interactive_only", "max_chars"] {
+                    if let Some(value) = arguments.get(name) {
+                        path += &format!("{before}{name}={value}");
+                        before = '&';
+                    }
+                }
+                Ok(get(path))
+            },
+            done: "Nothing to describe.",
+            digest: Some(read_out),
+        },
+        Tool {
             name: "screenshot",
             title: "Take a picture of a page",
             description: "Take a PNG picture of what a page shows in its window right now."
@@ -555,50 +692,73 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
         Tool {
             name: "click",
             title: "Click in a page",
-            description: "Click at a point of a page. The pointer travels there the way a \
-                hand moves it and then presses, so a click takes up to a second. `x` and \
-                `y` are CSS pixels from the top left corner of what the page shows in its \
-                window, which is what `getBoundingClientRect()` gives; scroll first when \
-                the target is outside it."
+            description: "Click an element of a page, given by its `ref` or a `selector`, or \
+                a point, given by `x` and `y`. An element is waited for until it is there, \
+                visible, enabled and not covered, and is scrolled to. A point is in CSS \
+                pixels from the top left corner of what the page shows in its window. The \
+                pointer travels there the way a hand moves it and then presses, so a click \
+                takes up to a second. The answer does not wait for what the click leads \
+                to: use `wait_for` when another page is to load."
                 .to_string(),
-            params: vec![
-                session_id(),
-                number("x", "Distance from the left edge of the window.").required(),
-                number("y", "Distance from the top edge of the window.").required(),
-                choice(
-                    "button",
-                    &["left", "middle", "right"],
-                    "The mouse button; `left` when left out.",
-                ),
-                whole("click_count", 1, "2 for a double click; 1 when left out."),
-                page_id(),
-            ],
+            params: [
+                vec![session_id()],
+                element().into(),
+                vec![
+                    number("x", "Distance from the left edge of the window."),
+                    number("y", "Distance from the top edge of the window."),
+                    choice(
+                        "button",
+                        &["left", "middle", "right"],
+                        "The mouse button; `left` when left out.",
+                    ),
+                    whole("click_count", 1, "2 for a double click; 1 when left out."),
+                    patience(),
+                    page_id(),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             read_only: false,
             destructive: true,
             open_world: true,
-            route: |arguments| act(arguments, "mouse", "click"),
+            route: |arguments| {
+                point(arguments, "click", |arguments| {
+                    act(arguments, "mouse", "click")
+                })
+            },
             done: "Clicked.",
             digest: None,
         },
         Tool {
             name: "mouse_move",
             title: "Move the pointer",
-            description: "Move the pointer to a point of a page the way a hand moves it, \
-                without pressing a button. This is how to hover over something."
+            description: "Move the pointer onto an element of a page, given by its `ref` or a \
+                `selector`, or to a point, the way a hand moves it, without pressing a \
+                button. This is how to hover over something."
                 .to_string(),
-            params: vec![
-                session_id(),
-                number("x", "Distance from the left edge of the window.").required(),
-                number("y", "Distance from the top edge of the window.").required(),
-                page_id(),
-            ],
+            params: [
+                vec![session_id()],
+                element().into(),
+                vec![
+                    number("x", "Distance from the left edge of the window."),
+                    number("y", "Distance from the top edge of the window."),
+                    patience(),
+                    page_id(),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             read_only: false,
             destructive: false,
             open_world: true,
-            route: |mut arguments| {
-                rename(&mut arguments, "x", "to_x");
-                rename(&mut arguments, "y", "to_y");
-                act(arguments, "mouse", "move")
+            route: |arguments| {
+                point(arguments, "hover", |mut arguments| {
+                    rename(&mut arguments, "x", "to_x");
+                    rename(&mut arguments, "y", "to_y");
+                    act(arguments, "mouse", "move")
+                })
             },
             done: "Moved.",
             digest: None,
@@ -634,11 +794,109 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
             digest: None,
         },
         Tool {
+            name: "fill",
+            title: "Fill in a field",
+            description: "Replace what a text field of a page holds: the field is clicked, \
+                what is in it is selected, and the text is typed over it at the pace of a \
+                person. An empty text clears the field. A date, a time, a colour or a \
+                slider is set to the value (`2026-01-31`, `13:45`, `#1a2b3c`, `7`). Enter \
+                is not pressed; use `press_key` for that. The answer says what the field \
+                holds afterwards."
+                .to_string(),
+            params: [
+                vec![session_id()],
+                element().into(),
+                vec![
+                    text("text", "What the field is to hold.").required(),
+                    whole(
+                        "delay_ms",
+                        0,
+                        "Average pause between two keys, in milliseconds; 55 when left out.",
+                    ),
+                    patience(),
+                    page_id(),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            read_only: false,
+            destructive: true,
+            open_world: true,
+            route: |arguments| act_on_element(arguments, "fill"),
+            done: "Filled in.",
+            digest: None,
+        },
+        Tool {
+            name: "select_option",
+            title: "Choose from a drop-down list",
+            description: "Choose from a drop-down list (`<select>`) of a page. `snapshot` \
+                shows its options under the `combobox`. A list a page has built itself is \
+                opened and chosen from with `click`."
+                .to_string(),
+            params: [
+                vec![session_id()],
+                element().into(),
+                vec![
+                    list(
+                        "options",
+                        json!({ "type": "string" }),
+                        "The options to choose, by the names shown or their values: one, or \
+                         several where the list takes several.",
+                    )
+                    .required(),
+                    patience(),
+                    page_id(),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            read_only: false,
+            destructive: true,
+            open_world: true,
+            route: |arguments| act_on_element(arguments, "select"),
+            done: "Chosen.",
+            digest: None,
+        },
+        Tool {
+            name: "wait_for",
+            title: "Wait for an element",
+            description: "Wait until an element of a page is visible, is hidden or gone, or \
+                can be clicked. Use it after something that takes a while, such as a click \
+                that loads another page: wait for an element that only the new page has. \
+                When the time runs out, the answer says what was in the way."
+                .to_string(),
+            params: [
+                vec![session_id()],
+                element().into(),
+                vec![
+                    choice(
+                        "state",
+                        &["visible", "hidden", "clickable"],
+                        "What to wait for; `visible` when left out.",
+                    ),
+                    patience(),
+                    page_id(),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            read_only: true,
+            destructive: false,
+            open_world: true,
+            route: |arguments| act_on_element(arguments, "wait"),
+            done: "It is.",
+            digest: None,
+        },
+        Tool {
             name: "type_text",
             title: "Type text",
             description: "Type text into whatever has the focus in a page, key by key at \
-                the pace of a person typing; click the field first. Characters that a US \
-                keyboard does not have are entered the way an input method enters them."
+                the pace of a person typing; click the field first, or use `fill`. \
+                Characters that a US keyboard does not have are entered the way an input \
+                method enters them."
                 .to_string(),
             params: vec![
                 session_id(),

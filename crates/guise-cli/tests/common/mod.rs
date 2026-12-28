@@ -377,6 +377,30 @@ impl Server {
             .clone()
     }
 
+    /// Acts on an element of the session's first page.
+    pub fn element(&self, session: &str, body: Value) -> Response {
+        self.request(
+            "POST",
+            &format!("/v1/sessions/{session}/element"),
+            Some(&body),
+        )
+    }
+
+    /// Acts on an element and expects that to work.
+    pub fn on_element(&self, session: &str, body: Value) -> Value {
+        let done = self.element(session, body.clone());
+        assert_eq!(done.status, 200, "{body}: {}", done.text());
+        done.json()
+    }
+
+    /// Describes one of the session's pages; `query` starts with a `?` or is empty.
+    pub fn snapshot(&self, session: &str, page: Option<&str>, query: &str) -> Value {
+        let path = Self::on_page(session, page, "snapshot") + query;
+        let taken = self.request("GET", &path, None);
+        assert_eq!(taken.status, 200, "{}", taken.text());
+        taken.json()
+    }
+
     /// All cookies of the session.
     pub fn cookies(&self, session: &str) -> Vec<Value> {
         let response = self.request("GET", &format!("/v1/sessions/{session}/cookies"), None);
@@ -775,6 +799,55 @@ document.documentElement.dataset.noted = JSON.stringify([
   new Date(0).toLocaleString(), navigator.hardwareConcurrency, devicePixelRatio]);
 </script>"#;
 
+/// A page with something of everything, much of it hard to get hold of: a button that
+/// moves, one that is covered at first, one that comes later, a long way down to another,
+/// fields of many kinds, frames in frames, and shadow trees. What was clicked and changed
+/// is noted in the `data-log` of the document.
+const WORKSHOP_PAGE: &str = r#"<!doctype html><title>Workshop</title>
+<h1>Welcome <b>back</b></h1><p>Read <a href="/hello">the terms</a> first.</p>
+<label>Email <input id="email" type="email" required value="old@x.y"></label>
+<input id="secret" type="password" aria-label="Password">
+<textarea id="notes" aria-label="Notes"></textarea>
+<div id="rich" contenteditable aria-label="Rich">old text</div>
+<input id="fixed" readonly aria-label="Fixed" value="as is">
+<input id="day" type="date" aria-label="Day">
+<input id="volume" type="range" min="0" max="10" aria-label="Volume">
+<label><input id="news" type="checkbox">News</label>
+<select id="size" aria-label="Size"><option value="s">Small<option value="m">Medium<option value="l" disabled>Large</select>
+<select id="tags" multiple aria-label="Tags"><option>red<option>green<option>blue</select>
+<button id="off" disabled>Off</button>
+<div id="menu" style="cursor:pointer;width:200px">Open <span>menu</span></div>
+<button id="late" style="display:none">Late</button>
+<div style="position:relative;width:200px;height:40px"><button id="covered" style="width:200px;height:40px">Covered</button><div id="cover" style="position:absolute;inset:0;background:#ccc">please wait</div></div>
+<button id="moving" style="position:relative">Moving</button>
+<div id="open"></div><div id="closed"></div>
+<iframe name="near" src="/drawer" width="400" height="100"></iframe>
+<iframe name="far" src="http://localhost:PORT/chest" width="500" height="250" style="border:3px solid;padding:7px"></iframe>
+<div style="height:1800px"></div><button id="low">Low</button>
+<iframe name="tall" src="http://localhost:PORT/drawer-deep" width="400" height="1500"></iframe>
+<script>
+const log = [], note = what => { log.push(what); document.documentElement.dataset.log = JSON.stringify(log); };
+addEventListener('click', e => note(`click ${e.composedPath()[0].id} ${e.isTrusted}`), true);
+for (const kind of ['input', 'change']) addEventListener(kind, e => note(`${kind} ${e.target.id} ${e.isTrusted}`), true);
+document.getElementById('open').attachShadow({ mode: 'open' }).innerHTML = '<button id="inside">In the open</button>';
+document.getElementById('closed').attachShadow({ mode: 'closed' }).innerHTML = '<button id="within">Closed in</button>';
+// Begins when it is told to, so that whoever watches does not come late.
+addEventListener('begin', () => {
+  setTimeout(() => late.style.display = '', 700);
+  setTimeout(() => cover.remove(), 700);
+  let way = 0;
+  const going = setInterval(() => { moving.style.left = (way += 6) + 'px'; if (way > 200) clearInterval(going); }, 20);
+});
+</script>"#;
+
+/// What is in the frames of the workshop; one of them has it a long way down.
+const DRAWER_PAGE: &str = r#"<!doctype html><title>Drawer</title><body style="margin:0"><div style="height:DOWNpx"></div>
+<button id="handle">Handle</button> <input id="card" aria-label="Card">
+<script>addEventListener('click', e => { if (e.target.id == 'handle') document.documentElement.dataset.pulled = e.isTrusted; });</script>"#;
+
+/// A frame that has another one in it, from the first site again.
+const CHEST_PAGE: &str = r#"<!doctype html><title>Chest</title>chest<br><iframe name="nested" src="http://127.0.0.1:PORT/drawer" width="400" height="150"></iframe>"#;
+
 /// A page with frames in it: `/form` from its own site (named `near`), one that is not
 /// shown, and `/nest-inner` from another site, which in turn holds `/form` from the first
 /// site again (named `deep`). Everything is placed to the pixel, and the page is taller
@@ -879,6 +952,10 @@ impl Origin {
             };
             let target = request.line.split(' ').nth(1).unwrap_or("/").to_string();
             let request_cookies = request.headers.get("cookie").cloned();
+            let port = stream
+                .local_addr()
+                .map(|here| here.port().to_string())
+                .unwrap_or_default();
             record.lock().unwrap().push(request);
             let (path, query) = target.split_once('?').unwrap_or((&target, ""));
             if path == "/slow" {
@@ -930,6 +1007,14 @@ impl Origin {
                 FRAMED_PAGE.to_string()
             } else if path == "/noting" {
                 NOTING_PAGE.to_string()
+            } else if path == "/workshop" {
+                WORKSHOP_PAGE.replace("PORT", &port)
+            } else if path == "/chest" {
+                CHEST_PAGE.replace("PORT", &port)
+            } else if path == "/drawer" {
+                DRAWER_PAGE.replace("DOWN", "20")
+            } else if path == "/drawer-deep" {
+                DRAWER_PAGE.replace("DOWN", "1200")
             } else if path == "/nest" {
                 NEST_PAGE.to_string()
             } else if path == "/nest-inner" {

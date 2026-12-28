@@ -37,11 +37,9 @@ impl Fixture {
             let log = Arc::clone(&log);
             async move {
                 let body: Option<Value> = serde_json::from_slice(&body).ok();
-                log.lock().unwrap().push((
-                    method.to_string(),
-                    uri.path().to_string(),
-                    body.clone(),
-                ));
+                log.lock()
+                    .unwrap()
+                    .push((method.to_string(), uri.to_string(), body.clone()));
                 // A request that is given up before it is answered leaves a note.
                 let unanswered = GivenUp(Arc::clone(&log), uri.path().to_string());
                 let answer = answer_of_the_api(&method, uri.path(), body.as_ref()).await;
@@ -98,6 +96,14 @@ async fn answer_of_the_api(
         .unwrap_or_default();
     if path.ends_with("/screenshot") {
         return ([(header::CONTENT_TYPE, "image/png")], PNG).into_response();
+    }
+    if path.ends_with("/snapshot") {
+        return axum::Json(json!({
+            "url": "https://shop.example/", "title": "A \"shop\"",
+            "outline": "- button \"Buy\" [ref=e1]\n", "elements": [{ "ref": "e1" }],
+            "truncated": true,
+        }))
+        .into_response();
     }
     if path == "/v1/sessions" && method == Method::POST {
         let created = json!({
@@ -469,10 +475,14 @@ async fn the_tools_are_listed_the_same_way_every_time() {
             "session_close",
             "navigate",
             "evaluate",
+            "snapshot",
             "screenshot",
             "click",
             "mouse_move",
             "scroll",
+            "fill",
+            "select_option",
+            "wait_for",
             "type_text",
             "press_key",
             "page_list",
@@ -715,6 +725,70 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
             Some(json!({ "action": "click", "x": 1, "y": 2, "button": "right", "click_count": 2 })),
         ),
         (
+            "click",
+            json!({ "session_id": SESSION, "ref": "e12", "click_count": 2 }),
+            "POST",
+            on_session("/element"),
+            Some(json!({ "action": "click", "ref": "e12", "click_count": 2 })),
+        ),
+        (
+            "click",
+            json!({
+                "session_id": SESSION, "page_id": page, "selector": "#go", "frame_id": "F2",
+                "timeout_ms": 500, "button": "middle",
+            }),
+            "POST",
+            on_page("/element"),
+            Some(json!({
+                "action": "click", "selector": "#go", "frame": "F2", "timeout_ms": 500,
+                "button": "middle",
+            })),
+        ),
+        (
+            "snapshot",
+            json!({ "session_id": SESSION }),
+            "GET",
+            on_session("/snapshot"),
+            None,
+        ),
+        (
+            "snapshot",
+            json!({
+                "session_id": SESSION, "page_id": page, "interactive_only": true, "max_chars": 900,
+            }),
+            "GET",
+            on_page("/snapshot?interactive_only=true&max_chars=900"),
+            None,
+        ),
+        (
+            "mouse_move",
+            json!({ "session_id": SESSION, "selector": "nav" }),
+            "POST",
+            on_session("/element"),
+            Some(json!({ "action": "hover", "selector": "nav" })),
+        ),
+        (
+            "fill",
+            json!({ "session_id": SESSION, "ref": "e3", "text": "", "delay_ms": 10 }),
+            "POST",
+            on_session("/element"),
+            Some(json!({ "action": "fill", "ref": "e3", "text": "", "delay_ms": 10 })),
+        ),
+        (
+            "select_option",
+            json!({ "session_id": SESSION, "ref": "e3", "options": ["M"] }),
+            "POST",
+            on_session("/element"),
+            Some(json!({ "action": "select", "ref": "e3", "options": ["M"] })),
+        ),
+        (
+            "wait_for",
+            json!({ "session_id": SESSION, "selector": ".done", "state": "hidden" }),
+            "POST",
+            on_session("/element"),
+            Some(json!({ "action": "wait", "selector": ".done", "state": "hidden" })),
+        ),
+        (
             "mouse_move",
             json!({ "session_id": SESSION, "x": 300, "y": 200 }),
             "POST",
@@ -837,6 +911,48 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
 }
 
 #[tokio::test]
+async fn an_element_is_named_in_one_way_only() {
+    let fixture = Fixture::new();
+    let refused = async |tool: &str, mut arguments: Value| {
+        arguments["session_id"] = json!(SESSION);
+        fixture.refusal(tool, arguments).await
+    };
+    for (tool, arguments, why) in [
+        ("click", json!({}), "say where"),
+        ("click", json!({ "x": 1 }), "say where"),
+        ("click", json!({ "ref": "e1", "x": 1, "y": 2 }), "not both"),
+        ("click", json!({ "ref": "e1", "selector": "a" }), "not both"),
+        (
+            "click",
+            json!({ "x": 1, "y": 2, "frame_id": "F2" }),
+            "leave out `frame_id`",
+        ),
+        ("mouse_move", json!({ "y": 2 }), "say where"),
+        ("fill", json!({ "text": "x" }), "say which element"),
+        ("fill", json!({ "ref": "e1" }), "needs a `text`"),
+        (
+            "select_option",
+            json!({ "ref": "e1", "options": [1] }),
+            "options[0]",
+        ),
+        (
+            "wait_for",
+            json!({ "ref": "e1", "state": "gone" }),
+            "has to be one of",
+        ),
+        (
+            "snapshot",
+            json!({ "interactive_only": "yes" }),
+            "true or false",
+        ),
+    ] {
+        let said = refused(tool, arguments.clone()).await;
+        assert!(said.contains(why), "{tool} {arguments}: {said}");
+    }
+    assert!(fixture.asked().is_empty());
+}
+
+#[tokio::test]
 async fn the_answer_of_the_api_becomes_the_result_of_the_tool() {
     let fixture = Fixture::new();
     let on = |url: &str| json!({ "session_id": SESSION, "url": url });
@@ -866,6 +982,18 @@ async fn the_answer_of_the_api_becomes_the_result_of_the_tool() {
                 .await
         ),
         "Clicked."
+    );
+
+    // A page is read as text, not as a string in JSON.
+    let read = fixture
+        .call("snapshot", json!({ "session_id": SESSION }))
+        .await;
+    let read = said(&read);
+    assert!(
+        read.starts_with(
+            "Page: \"A \\\"shop\\\"\"\nURL: https://shop.example/\n\n- button \"Buy\" [ref=e1]\n(cut off"
+        ),
+        "{read}"
     );
 
     // A picture is a picture.
@@ -1256,7 +1384,7 @@ async fn a_legacy_client_has_to_begin_with_the_handshake() {
         .await;
 
     let listed = pipe.ask(7, "tools/list", json!({})).await;
-    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(19));
+    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(23));
     assert!(listed["result"].get("resultType").is_none());
     let called = pipe
         .ask(8, "tools/call", json!({ "name": "session_list" }))

@@ -1843,6 +1843,480 @@ fn frames_are_listed_read_and_clicked_into() {
     }
 }
 
+/// The number a snapshot gave to the element of a name, the last one of several.
+fn numbered(snapshot: &Value, name: &str) -> String {
+    let elements = snapshot["elements"].as_array().expect("elements");
+    elements
+        .iter()
+        .rev()
+        .find(|element| element["name"] == name)
+        .unwrap_or_else(|| panic!("no `{name}` in {snapshot}"))["ref"]
+        .as_str()
+        .expect("a ref")
+        .to_string()
+}
+
+/// What the workshop has noted.
+fn workshop_log(server: &Server, id: &str) -> Vec<String> {
+    let log = server.eval(id, "document.documentElement.dataset.log || '[]'");
+    serde_json::from_str(log.as_str().expect("the log")).expect("a list")
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_snapshot_tells_what_is_on_a_page() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/workshop")).status, 200);
+
+    let seen = server.snapshot(&id, None, "");
+    assert_eq!(seen["title"], "Workshop");
+    assert_eq!(seen["url"], origin.url("/workshop"));
+    assert_eq!(seen["truncated"], false);
+    let mut outline = seen["outline"].as_str().unwrap().to_string();
+    let frames = server.frames(&id, None);
+    for name in ["near", "far", "nested", "tall"] {
+        let frame_id = frames.iter().find(|frame| frame["name"] == name).unwrap()["frame_id"]
+            .as_str()
+            .unwrap();
+        outline = outline.replace(frame_id, name);
+    }
+    assert_eq!(
+        outline,
+        r#"- heading "Welcome back" [level=1]
+- text: "Read"
+- link "the terms" [ref=e1]
+- text: "first."
+- text: "Email"
+- textbox "Email" [ref=e2] [required] value="old@x.y"
+- textbox "Password" [ref=e3]
+- textbox "Notes" [ref=e4]
+- textbox "Rich" [ref=e5] value="old text"
+- textbox "Fixed" [ref=e6] [readonly] value="as is"
+- textbox "Day" [ref=e7]
+- slider "Volume" [ref=e8] value="5"
+- checkbox "News" [ref=e9]
+- combobox "Size" [ref=e10] [collapsed] value="Small"
+  - option "Small" [selected]
+  - option "Medium"
+  - option "Large" [disabled]
+- listbox "Tags" [ref=e11]
+  - option "red" [ref=e12]
+  - option "green" [ref=e13]
+  - option "blue" [ref=e14]
+- button "Off" [ref=e15] [disabled]
+- clickable "Open menu" [ref=e16]
+- button "Covered" [ref=e17]
+- text: "please wait"
+- button "Moving" [ref=e18]
+- button "In the open" [ref=e19]
+- button "Closed in" [ref=e20]
+- iframe [frame_id=near]
+  - button "Handle" [ref=e21]
+  - textbox "Card" [ref=e22]
+- iframe [frame_id=far]: "chest"
+  - iframe [frame_id=nested]
+    - button "Handle" [ref=e23]
+    - textbox "Card" [ref=e24]
+- button "Low" [ref=e25]
+- iframe [frame_id=tall]
+  - button "Handle" [ref=e26]
+  - textbox "Card" [ref=e27]
+"#
+    );
+    assert_eq!(seen["elements"].as_array().unwrap().len(), 27);
+    assert_eq!(seen["elements"][0]["url"], origin.url("/hello"));
+
+    // The numbers are good for acting on, in closed shadow trees and in frames of other
+    // sites as well, and stay what they are while the page changes around them.
+    let click =
+        |reference: &str| server.element(&id, json!({ "action": "click", "ref": reference }));
+    for reference in ["e20", "e16", "e9"] {
+        assert_eq!(click(reference).status, 200);
+    }
+    let log = workshop_log(&server, &id);
+    for click in ["click closed true", "click menu true", "click news true"] {
+        assert!(log.iter().any(|noted| noted == click), "{click}: {log:?}");
+    }
+    for (reference, name) in [("e21", "near"), ("e23", "nested"), ("e26", "tall")] {
+        let clicked = click(reference);
+        assert_eq!(clicked.status, 200, "{name}: {}", clicked.text());
+        let frame = frames.iter().find(|frame| frame["name"] == name).unwrap();
+        assert_eq!(
+            server.eval_in(
+                &id,
+                None,
+                frame["frame_id"].as_str(),
+                "document.documentElement.dataset.pulled"
+            ),
+            "true",
+            "{name}"
+        );
+    }
+    server.eval(
+        &id,
+        "document.querySelector('h1').outerHTML = '<button>New</button>'; \
+         document.getElementById('email').remove(); 0",
+    );
+    let short = server.snapshot(&id, None, "?interactive_only=true&max_chars=120");
+    assert_eq!(short["truncated"], true);
+    let outline = short["outline"].as_str().unwrap();
+    assert!(outline.len() <= 120, "{outline}");
+    assert!(
+        outline.starts_with(
+            "- button \"New\" [ref=e28]\n- link \"the terms\" [ref=e1]\n- textbox \"Password\" [ref=e3]\n"
+        ),
+        "{outline}"
+    );
+    // One the short snapshot did not get to is still known; one that is gone is not.
+    assert_eq!(click("e18").status, 200);
+    for reference in ["e2", "e99", "button"] {
+        let nothing = click(reference);
+        assert_eq!(nothing.status, 404, "{}", nothing.text());
+        assert!(nothing.error().contains("take a new snapshot"));
+    }
+
+    // The next page counts on: no number of the last one stands for something on it.
+    assert_eq!(server.navigate(&id, &origin.url("/workshop")).status, 200);
+    assert_eq!(click("e18").status, 404);
+    let next = server.snapshot(&id, None, "");
+    assert_eq!(numbered(&next, "the terms"), "e29");
+    assert_eq!(click("e18").status, 404);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn an_element_is_waited_for_until_it_can_be_clicked() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/workshop")).status, 200);
+
+    // What is in the way is said when the time runs out.
+    let short = 300;
+    for (selector, why) in [
+        ("#late", "it is not visible"),
+        ("#off", "it is disabled"),
+        ("#covered", "it is covered by <div id=\"cover\">please wait"),
+        (
+            "#nowhere",
+            "nothing in the page matches it (it has 3 frames",
+        ),
+    ] {
+        let started = Instant::now();
+        let given_up = server.element(
+            &id,
+            json!({ "action": "click", "selector": selector, "timeout_ms": short }),
+        );
+        assert!(started.elapsed() >= Duration::from_millis(short));
+        assert_eq!(given_up.status, 504, "{}", given_up.text());
+        assert!(given_up.error().contains(why), "{}", given_up.error());
+    }
+    assert_eq!(workshop_log(&server, &id), [""; 0]);
+
+    server.eval(&id, "dispatchEvent(new Event('begin')); 0");
+    for selector in ["#moving", "#covered", "#late", "#low", "#inside"] {
+        let clicked = server.on_element(&id, json!({ "action": "click", "selector": selector }));
+        assert_eq!(clicked["matches"], 1);
+    }
+    assert_eq!(
+        workshop_log(&server, &id),
+        ["moving", "covered", "late", "low", "inside"].map(|name| format!("click {name} true"))
+    );
+
+    // Waiting alone, for each of the states.
+    let wait = |selector: &str, state: &str, timeout_ms: u64| {
+        server.element(
+            &id,
+            json!({ "action": "wait", "selector": selector, "state": state, "timeout_ms": timeout_ms }),
+        )
+    };
+    assert_eq!(wait("#off", "visible", 500).status, 200);
+    assert_eq!(wait("#off", "clickable", 200).status, 504);
+    assert_eq!(wait("#low", "clickable", 2000).status, 200);
+    assert_eq!(
+        wait("#nowhere", "hidden", 500).json()["element"],
+        Value::Null
+    );
+    let still = wait("#low", "hidden", 200);
+    assert_eq!(still.status, 504);
+    assert!(still.error().contains("it is visible"), "{}", still.error());
+    server.eval(
+        &id,
+        "setTimeout(() => document.getElementById('low').remove(), 300); 0",
+    );
+    assert_eq!(wait("#low", "hidden", 5000).status, 200);
+
+    // One that never holds still, or has something in front of all of it, cannot be
+    // clicked. One that is covered in the middle only is clicked beside that.
+    server.eval(
+        &id,
+        "document.body.insertAdjacentHTML('afterbegin', \
+         '<button id=\"restless\" style=\"position:relative\">R</button>\
+         <div style=\"position:relative;width:300px;height:60px\">\
+         <button id=\"behind\" style=\"width:300px;height:60px\">B</button>\
+         <div id=\"front\" style=\"position:absolute;left:60px;top:0;width:180px;height:60px\"></div>\
+         </div>'); \
+         let at = 0; \
+         const step = () => { \
+           document.getElementById('restless').style.left = (at = (at + 5) % 200) + 'px'; \
+           requestAnimationFrame(step); \
+         }; \
+         step(); 0",
+    );
+    let restless = wait("#restless", "clickable", 500);
+    assert_eq!(restless.status, 504);
+    assert!(restless.error().contains("it is moving"));
+    server.on_element(&id, json!({ "action": "click", "selector": "#behind" }));
+    assert_eq!(
+        workshop_log(&server, &id).last().unwrap(),
+        "click behind true"
+    );
+    server.eval(
+        &id,
+        "document.getElementById('front').style.cssText += ';left:0;width:300px'; 0",
+    );
+    let behind = wait("#behind", "clickable", 300);
+    assert_eq!(behind.status, 504);
+    assert!(
+        behind
+            .error()
+            .contains("it is covered by <div id=\"front\"")
+    );
+
+    // Of several matches the first one that is visible is meant.
+    server.eval(
+        &id,
+        "document.body.insertAdjacentHTML('afterbegin', \
+         '<i class=\"twin\" hidden>a</i><i class=\"twin\">b</i><i class=\"twin\">c</i>'); 0",
+    );
+    let twin = server.on_element(&id, json!({ "action": "hover", "selector": ".twin" }));
+    assert_eq!(twin["matches"], 3);
+    assert_eq!(twin["element"], "<i class=\"twin\">b");
+    assert_eq!(
+        server.eval(
+            &id,
+            "document.querySelectorAll('.twin')[1].matches(':hover')"
+        ),
+        true
+    );
+
+    // A link leads to another page, and what is only there is waited for.
+    server.on_element(&id, json!({ "action": "click", "selector": "p a" }));
+    let there = json!({ "action": "wait", "selector": "body > p" });
+    assert!(eventually(Duration::from_secs(5), || {
+        server.on_element(&id, there.clone())["element"] == "<p>/hello"
+    }));
+
+    // Requests that cannot be right are not waited over.
+    for (body, status, why) in [
+        (json!({ "action": "click" }), 400, "either `ref`"),
+        (
+            json!({ "action": "click", "ref": "e1", "selector": "p" }),
+            400,
+            "either `ref`",
+        ),
+        (
+            json!({ "action": "click", "ref": "e1", "frame": "F" }),
+            400,
+            "leave out `frame`",
+        ),
+        (
+            json!({ "action": "click", "selector": "p >" }),
+            400,
+            "`p >` is not a CSS selector",
+        ),
+        (
+            json!({ "action": "click", "selector": "p", "frame": "F" }),
+            404,
+            "frame `F`",
+        ),
+        (
+            json!({ "action": "click", "selector": "p", "timeout_ms": 0 }),
+            400,
+            "timeout_ms",
+        ),
+    ] {
+        let started = Instant::now();
+        let refused = server.element(&id, body.clone());
+        assert_eq!(refused.status, status, "{body}: {}", refused.text());
+        assert!(refused.error().contains(why), "{body}: {}", refused.error());
+        assert!(started.elapsed() < Duration::from_secs(3), "{body}");
+    }
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn fields_are_filled_in_and_chosen_from() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/workshop")).status, 200);
+    let fill = |selector: &str, text: &str| {
+        server.element(
+            &id,
+            json!({ "action": "fill", "selector": selector, "text": text, "delay_ms": 10, "timeout_ms": 1000 }),
+        )
+    };
+    let select = |selector: &str, options: &[&str]| {
+        server.element(
+            &id,
+            json!({ "action": "select", "selector": selector, "options": options }),
+        )
+    };
+
+    // What was there is replaced, by hand: every change is one a person can have made.
+    assert_eq!(
+        fill("#email", "New@Mail.com").json()["value"],
+        "New@Mail.com"
+    );
+    assert_eq!(fill("#notes", "a\tb\nc").json()["value"], "a\tb\nc");
+    assert_eq!(fill("#rich", "new").json()["value"], "new");
+    assert_eq!(fill("#email", "").json()["value"], "");
+    // A password is not repeated.
+    assert_eq!(fill("#secret", "s3cret").json().get("value"), None);
+    assert_eq!(
+        server.eval(
+            &id,
+            "[secret.value, email.value, document.activeElement.id]"
+                .replace("secret.", "document.getElementById('secret').")
+                .replace("email.", "document.getElementById('email').")
+                .as_str()
+        ),
+        json!(["s3cret", "", "secret"])
+    );
+    let log = workshop_log(&server, &id);
+    assert!(log.iter().any(|noted| noted == "input email true"));
+    assert!(!log.iter().any(|noted| noted.ends_with("false")), "{log:?}");
+
+    // Fields with a picker are set.
+    assert_eq!(fill("#day", "2026-02-03").json()["value"], "2026-02-03");
+    assert_eq!(fill("#volume", "7").json()["value"], "7");
+    assert_eq!(
+        select("#size", &["Medium"]).json()["chosen"],
+        json!(["Medium"])
+    );
+    assert_eq!(
+        select("#tags", &["red", "blue"]).json()["chosen"],
+        json!(["red", "blue"])
+    );
+    assert_eq!(
+        select("#tags", &["green"]).json()["chosen"],
+        json!(["green"])
+    );
+    assert_eq!(
+        server.eval(
+            &id,
+            "[document.getElementById('size').value, \
+              [...document.getElementById('tags').selectedOptions].map(o => o.value).join()]"
+        ),
+        json!(["m", "green"])
+    );
+    let log = workshop_log(&server, &id);
+    // The page is told, though not by a hand.
+    for name in ["day", "volume", "size", "tags"] {
+        for told in ["input", "change"] {
+            let told = format!("{told} {name} false");
+            assert!(log.contains(&told), "{told}: {log:?}");
+        }
+    }
+
+    for (refused, status, why) in [
+        (fill("#fixed", "x"), 504, "it is read-only"),
+        (fill("#news", "x"), 400, "not a field that takes text"),
+        (fill("#size", "x"), 400, "is a drop-down list"),
+        (fill("#email", "a\nb"), 400, "a single line"),
+        (fill("#day", "tomorrow"), 400, "a value like 2026-01-31"),
+        (fill("#volume", "70"), 400, "from 0 to 10"),
+        (
+            select("#size", &["Huge"]),
+            400,
+            "it has `Small`, `Medium`, `Large`",
+        ),
+        (select("#size", &["l"]), 400, "it is disabled"),
+        (select("#size", &["s", "m"]), 400, "takes one option"),
+        (select("#size", &[]), 400, "no option to choose"),
+        (select("#news", &["x"]), 400, "not a drop-down list"),
+    ] {
+        assert_eq!(refused.status, status, "{}", refused.text());
+        assert!(refused.error().contains(why), "{}", refused.error());
+    }
+    // None of that has changed anything.
+    assert_eq!(
+        server.eval(
+            &id,
+            "['day', 'volume', 'size', 'fixed'].map(id => document.getElementById(id).value)"
+        ),
+        json!(["2026-02-03", "7", "m", "as is"])
+    );
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn an_agent_reads_a_page_and_works_by_its_numbers() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    // In a tab of its own: every page has its own numbers.
+    let opened = server.request("POST", &format!("/v1/sessions/{id}/pages"), None);
+    let tab = opened.json()["page_id"].as_str().unwrap().to_string();
+    let call = |tool: &str, mut arguments: Value| {
+        arguments["session_id"] = json!(id);
+        arguments["page_id"] = json!(tab);
+        server.mcp_call(tool, arguments)
+    };
+    call("navigate", json!({ "url": origin.url("/workshop") }));
+    let read = tool_text(&call("snapshot", json!({ "interactive_only": true })));
+    assert!(
+        read.starts_with(&format!(
+            "Page: \"Workshop\"\nURL: {}\n\n- link",
+            origin.url("/workshop")
+        )),
+        "{read}"
+    );
+    let number = |name: &str| {
+        let line = read
+            .lines()
+            .find(|line| line.contains(&format!("\"{name}\"")))
+            .unwrap();
+        let from = line.find("[ref=").unwrap() + 5;
+        line[from..].split(']').next().unwrap().to_string()
+    };
+    let filled = call(
+        "fill",
+        json!({ "ref": number("Email"), "text": "a@b.c", "delay_ms": 10 }),
+    );
+    assert_eq!(tool_json(&filled)["value"], "a@b.c");
+    call(
+        "select_option",
+        json!({ "ref": number("Size"), "options": ["Medium"] }),
+    );
+    call("click", json!({ "ref": number("News") }));
+    call("mouse_move", json!({ "ref": number("Open menu") }));
+    call(
+        "wait_for",
+        json!({ "selector": "#low", "state": "clickable" }),
+    );
+    let again = tool_text(&call("snapshot", json!({})));
+    for line in [
+        "- textbox \"Email\" [ref=e2] [required] value=\"a@b.c\"",
+        "- checkbox \"News\" [ref=e9] [focused] [checked]",
+        "- combobox \"Size\" [ref=e10] [collapsed] value=\"Medium\"",
+    ] {
+        assert!(again.contains(line), "{line} is not in\n{again}");
+    }
+    // The first page knows none of them.
+    let elsewhere = server.element(&id, json!({ "action": "click", "ref": "e2" }));
+    assert_eq!(elsewhere.status, 404, "{}", elsewhere.text());
+    let failed = call("click", json!({ "selector": "#off", "timeout_ms": 200 }));
+    assert!(tool_error(&failed).contains("it is disabled"));
+}
+
 /// The cookie called `name`, which must be there.
 fn cookie<'a>(cookies: &'a [Value], name: &str) -> &'a Value {
     cookies

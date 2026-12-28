@@ -629,7 +629,7 @@ fn mcp_over_stdio_writes_nothing_but_answers_and_ends_with_its_input() {
     );
     let listed = agent.ask("tools/list", json!({}));
     let names = tool_names(&listed["result"]);
-    assert_eq!(names.len(), 19, "{names:?}");
+    assert_eq!(names.len(), 23, "{names:?}");
     assert!(
         names.contains(&"session_open") && names.contains(&"navigate"),
         "{names:?}"
@@ -705,7 +705,7 @@ fn mcp_over_stdio_takes_the_handshake_of_earlier_versions() {
 
     assert_eq!(agent.ask_plainly("ping", json!({}))["result"], json!({}));
     let listed = agent.ask_plainly("tools/list", json!({}));
-    assert_eq!(tool_names(&listed["result"]).len(), 19);
+    assert_eq!(tool_names(&listed["result"]).len(), 23);
     assert!(listed["result"].get("resultType").is_none(), "{listed}");
     let opening = listed["result"]["tools"][0]["description"]
         .as_str()
@@ -820,7 +820,7 @@ fn mcp_over_http_is_served_behind_the_access_check() {
     );
     // Under `serve`, sessions last as long as `serve` lets them.
     let listed = server.mcp("tools/list", json!({})).json();
-    assert_eq!(tool_names(&listed["result"]).len(), 19);
+    assert_eq!(tool_names(&listed["result"]).len(), 23);
     let opening = listed["result"]["tools"][0]["description"]
         .as_str()
         .expect("a description");
@@ -993,7 +993,7 @@ fn mcp_over_http_serves_clients_of_earlier_versions() {
         &request(2, "tools/list", json!({})),
     );
     assert_eq!(listed.status, 200, "{}", listed.text());
-    assert_eq!(tool_names(&listed.json()["result"]).len(), 19);
+    assert_eq!(tool_names(&listed.json()["result"]).len(), 23);
     assert!(listed.json()["result"].get("resultType").is_none());
 
     // Clients older than the version header send none.

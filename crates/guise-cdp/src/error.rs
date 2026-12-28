@@ -38,6 +38,22 @@ pub enum CdpError {
     UnknownPage(String),
     #[error("frame `{0}` is not in this page")]
     UnknownFrame(String),
+    #[error("`{0}` is not a CSS selector")]
+    InvalidSelector(String),
+    #[error(
+        "element `{0}` is not in the page any more, or no snapshot named it: take a new snapshot"
+    )]
+    UnknownElement(String),
+    /// It was not ready in time, and might have been later.
+    #[error("`{element}` was not ready within {timeout_ms} ms: {reason}")]
+    ElementNotReady {
+        element: String,
+        timeout_ms: u64,
+        reason: String,
+    },
+    /// It cannot do what it was asked to, however long one waits.
+    #[error("`{element}` {reason}")]
+    ElementRefused { element: String, reason: String },
     #[error("unexpected CDP response shape: {0}")]
     UnexpectedResponse(String),
 }

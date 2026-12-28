@@ -52,13 +52,15 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`), in the page or, with `frame`, in one of its frames (see [Pages and frames](#pages-and-frames)). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
+| `GET /v1/sessions/{id}/snapshot` | The page as an outline in words, with a number for everything that can be acted on (see [Snapshots and elements](#snapshots-and-elements)). |
+| `POST /v1/sessions/{id}/element` | `click`, `hover`, `fill`, `select` or `wait` for an element, by its number or a CSS selector, once it is ready (see [Snapshots and elements](#snapshots-and-elements)). |
 | `POST /v1/sessions/{id}/mouse` | `move` the pointer, `click`, or turn the `wheel` (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `GET /v1/sessions/{id}/frames` | The page's frames, those from other sites included, and where each one is in the window. |
 | `GET /v1/sessions/{id}/pages` | The session's pages: the one it started with, the tabs opened since and the windows its pages opened (see [Pages and frames](#pages-and-frames)). |
 | `POST /v1/sessions/{id}/pages` | Open a blank tab. |
 | `DELETE /v1/sessions/{id}/pages/{page_id}` | Close a tab or window. |
-| `.../pages/{page_id}/navigate`, `eval`, `screenshot`, `mouse`, `keyboard`, `frames` | The six calls above, for a page other than the one the session started with. |
+| `.../pages/{page_id}/navigate`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard`, `frames` | The eight calls above, for a page other than the one the session started with. |
 | `GET /v1/sessions/{id}/dialogs` | The dialogs the session's pages opened and how each was answered (see [Dialogs](#dialogs)). |
 | `GET /v1/sessions/{id}/cookies` | Every cookie of the session, those scripts cannot read included (see [Cookies](#cookies)). |
 | `POST /v1/sessions/{id}/cookies` | Add cookies, such as the ones another session's `GET` returned. |
@@ -94,9 +96,12 @@ An agent framework or a desktop assistant that speaks the [Model Context Protoco
 | `session_list` | The open sessions. | `GET /v1/sessions` |
 | `session_close` | Close a session. | `DELETE /v1/sessions/{id}` |
 | `navigate` | Load a URL and wait (`wait_until`, `timeout_ms`). | `POST .../navigate` |
-| `evaluate` | Evaluate JavaScript in the page, or in a frame (`frame_id`), and return the value. This is how a page is read. | `POST .../eval` |
+| `snapshot` | The page as an outline, with a number (`ref`) for everything that can be acted on. This is how a page is read. | `GET .../snapshot` |
+| `evaluate` | Evaluate JavaScript in the page, or in a frame (`frame_id`), and return the value. | `POST .../eval` |
 | `screenshot` | A PNG of the window, as an image for the model. | `GET .../screenshot` |
-| `click`, `mouse_move`, `scroll` | Click at a point, move the pointer there, or turn the wheel. | `POST .../mouse` |
+| `click`, `mouse_move` | Click an element (`ref` or `selector`) or a point (`x`, `y`), or move the pointer there. | `POST .../element`, `POST .../mouse` |
+| `fill`, `select_option`, `wait_for` | Fill in a field, choose from a drop-down list, or wait for an element. | `POST .../element` |
+| `scroll` | Turn the wheel. | `POST .../mouse` |
 | `type_text`, `press_key` | Type text, or press one key. | `POST .../keyboard` |
 | `page_list`, `page_open`, `page_close` | The session's tabs and windows. | `.../pages` |
 | `frame_list` | The frames of a page and where each is. | `GET .../frames` |
@@ -119,7 +124,7 @@ What this does not do:
 - There is no raw DevTools connection for Playwright or Puppeteer to attach to. Both turn on `Runtime.enable`, which is the very thing pages detect and `guise` keeps off.
 - Nothing limits how often tools are called, other than the pool's capacity and one call at a time per session.
 
-What a page says reaches the model: text read with `evaluate` and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
+What a page says reaches the model: a snapshot, text read with `evaluate` and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
 
 ## Isolation Modes and Fidelity
 
@@ -238,8 +243,8 @@ curl -X DELETE http://127.0.0.1:8787/v1/sessions/$ID/pages/$TAB
 
 - The page the session started with is listed first and marked `main`. A window a page opened names that page as its `opener_id`. A page that closes itself leaves the list.
 - Every page of a session is the same browser: tabs and windows get the session's user agent, screen, time zone, language and core count before they load anything, share its cookies and proxy, have their dialogs answered and their requests blocked the same way.
-- `navigate`, `eval`, `screenshot`, `mouse`, `keyboard` and `frames` under `/pages/{page_id}/` do what they do for the first page. The operations of a session run one at a time, whichever of its pages they are for.
-- One page is in front, as in a window with tabs: a tab that is opened and a window a page opens take the front, and closing it brings back the one behind. The others report `document.visibilityState` as `hidden`. They can still be navigated, read and captured, but **input goes to the front**: a `mouse` or `keyboard` call first brings its page forward, the way a person switches tabs, and the page sees that (`visibilitychange`, `focus`). On a page that is in front already this costs about 1 ms and shows nothing.
+- `navigate`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard` and `frames` under `/pages/{page_id}/` do what they do for the first page. The operations of a session run one at a time, whichever of its pages they are for.
+- One page is in front, as in a window with tabs: a tab that is opened and a window a page opens take the front, and closing it brings back the one behind. The others report `document.visibilityState` as `hidden`. They can still be navigated, read and captured, but **input goes to the front**: a `mouse`, `keyboard` or `element` call (other than waiting for something to be visible or hidden) first brings its page forward, the way a person switches tabs, and the page sees that (`visibilitychange`, `focus`). On a page that is in front already this costs about 1 ms and shows nothing.
 - `DELETE` returns `204` once the page is gone, `404` for a page that is not this session's (or is closed already), and `400` for the first page, which lasts as long as its session.
 
 **Frames.** A frame from another site runs in a process of its own, and `eval` in the page cannot look into it. `frames` lists them all:
@@ -257,13 +262,68 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/eval -H 'content-type: applic
 
 - The page's own document comes first (its `frame_id` is the `page_id`), and every frame after the one it is in (`parent_id`), however deep and whichever site it is from.
 - `eval` with `frame` runs in that frame's document. A frame that is not in the page (any more) gives `404`; frames are listed anew after a navigation.
-- `rect` is where the frame's content is in the window, in CSS pixels, with the frames around it and the scrolling of each taken into account; it is `null` for a frame that is not displayed. The mouse works on the page, so a place inside a frame is the frame's `x`, `y` plus the place in it: to click the field above, add its rectangle to `40, 312`. The frame has to be in view; scroll the page (`wheel`) and list the frames again if it is not.
+- `rect` is where the frame's content is in the window, in CSS pixels, with the frames around it and the scrolling of each taken into account; it is `null` for a frame that is not displayed. An element in a frame is easiest clicked as such (see [Snapshots and elements](#snapshots-and-elements)). The `mouse` call works on the page, so a place inside a frame is the frame's `x`, `y` plus the place in it: to click the field above, add its rectangle to `40, 312`. The frame has to be in view; scroll the page (`wheel`) and list the frames again if it is not.
 
 What does not hold up:
 
 - **The page that opens a window is not told it left the front.** It turns `hidden` and loses focus, as it would, but without the `blur` and `visibilitychange` events: the browser drops them while the new window is held back to be given its identity. It does get `visibilitychange` and `focus` when it comes forward again.
 - **A window opened for another site reads the browser's own locale while its first document loads** (`Intl`, `toLocaleString()`), where the locale is set per page: in shared mode, and in a browser that did not start in the session's language (see [Language of the browser](#language-of-the-browser)). The window starts in the process of its opener, which takes its locale from the opener alone, and is told again only after it has moved. `navigator.language`, the `Accept-Language` header and the time zone are right from the start, and so is the locale of a window opened with `noopener`.
 - With stock Chromium (`--allow-stock-chromium`), which has its identity from guise instead of its command line, the first request of a `noopener` window names the machine's real platform in `Sec-CH-UA-Platform`, and in shared mode the pointer does not reach frames from other sites (the browser draws them at another scale than it looks for them).
+
+## Snapshots and Elements
+
+A snapshot says what a page shows, in words, with a number for everything that can be acted on. An element is then clicked, filled in or waited for by that number, or by a CSS selector, without anyone working out where it is.
+
+```bash
+curl -s http://127.0.0.1:8787/v1/sessions/$ID/snapshot | jq -r .outline
+# - heading "Sign in" [level=1]
+# - textbox "Email" [ref=e1] [required]
+# - textbox "Password" [ref=e2]
+# - checkbox "Stay signed in" [ref=e3]
+# - combobox "Country" [ref=e4] [collapsed] value="Germany"
+#   - option "Germany" [selected]
+#   - option "France"
+# - button "Continue" [ref=e5] [disabled]
+# - iframe [frame_id=E41A90...]
+#   - link "Privacy" [ref=e6]
+
+act() { curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/element -H 'content-type: application/json' -d "$1"; }
+act '{"action": "fill", "ref": "e1", "text": "me@example.com"}'
+act '{"action": "select", "ref": "e4", "options": ["France"]}'
+act '{"action": "click", "selector": "button[type=submit]"}'
+# {"element": "<button type=\"submit\">Continue", "matches": 1, "x": 412.0, "y": 377.0}
+act '{"action": "wait", "selector": "#inbox", "timeout_ms": 20000}'
+```
+
+**The snapshot** is made from the browser's accessibility tree, so roles and names are those a screen reader would say. Frames are part of it, whichever site they are from, and so are closed shadow trees. An element whose role says nothing but which listens for clicks, or shows a hand as its pointer, is listed as `clickable`. Taking one runs no script in the page.
+
+- The answer has the `outline`, the page's `url` and `title`, and `elements`: what has a number, as a list with `ref`, `role`, `name`, `states`, and where they apply `value`, `url` and `frame_id`.
+- `?interactive_only=true` leaves out everything without a number. `?max_chars=` (default 50000) limits the outline; one that was cut off there is marked `"truncated": true`.
+- A number belongs to its element for as long as that is in the page, across later snapshots too, and is never given to another one. One whose element is gone answers `404`: take a new snapshot. Another page in the same tab ends all of them, and the numbers count on.
+
+**The actions** of `POST .../element`:
+
+| `action` | Does | Takes |
+| :--- | :--- | :--- |
+| `click` | Moves the pointer onto the element and clicks. | `button`, `click_count` |
+| `hover` | Moves the pointer onto the element. | |
+| `fill` | Replaces what a field holds: clicks it, selects what is in it and types over that. An empty `text` clears it. The answer has the `value` it holds afterwards, except for a password. | `text`, `delay_ms` |
+| `select` | Chooses from a `<select>`, by the value of an option or the name shown. A list that takes several has exactly the given ones chosen afterwards. | `options` |
+| `wait` | Waits until the element is `visible` (the default), `hidden` (or not there), or `clickable`. | `state` |
+
+- Every action takes a `ref`, or a `selector` with an optional `frame` (a `frame_id`). A selector means its first visible match, `matches` in the answer says how many there are, and it finds what is in open shadow trees as well. It does not look into frames unless `frame` names one.
+- **An element is waited for**, up to `timeout_ms` (default 10000, at most 600000): until it is there, visible, enabled, holds still, and nothing covers the place that is to be clicked, after scrolling to it. It is looked at once more when the pointer has arrived, before the button goes down. When the time is up the answer is `504` with what was in the way: `` `#go` was not ready within 10000 ms: it is covered by <div class="cookie-banner">We use cookies ``.
+- What waiting cannot change is said at once: `400` for a selector that is not valid CSS, a `fill` of something that is no text field, an option the list does not have or a date the field does not take; `404` for a number that is not (or no longer) good.
+- The pointer and the keyboard work as described under [Input and locale fidelity](#input-and-locale-fidelity). The pointer goes to a place near the middle of the element, a different one each time. `timeout_ms` covers the waiting, not the time the pointer takes to press or the text takes to type.
+- All of it works on other pages of the session as well (`/pages/{page_id}/snapshot`, `/pages/{page_id}/element`); numbers are per page.
+
+What to know:
+
+- **Some fields are set, not operated.** The lists and pickers of `<select>`, dates, times, colours and sliders are windows of the browser, not part of the page. guise sets the value and sends the `input` and `change` events itself, so these have `isTrusted: false`, and a page that looks can tell. Everything else is real input; only the selecting of what a field held, before `fill` types over it, is done by script as well.
+- **Scrolling to an element is done by the browser in one step**, without wheel events. Where that matters, turn the `wheel` first; an element that is in view, with nothing in front of it, is not scrolled to.
+- **`click` does not wait for what it leads to.** After one that loads another page, `wait` for something only that page has.
+- Elements are found by number or CSS selector. There is no search by text or XPath; the snapshot's `elements` have the names.
+- With stock Chromium in shared mode, elements in frames from other sites cannot be clicked (see [Pages and frames](#pages-and-frames)).
 
 ## Dialogs
 

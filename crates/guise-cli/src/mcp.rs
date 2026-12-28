@@ -275,9 +275,9 @@ impl McpServer {
                     browser fingerprint (user agent, screen, time zone, language, GPU) and \
                     cookies of its own. Open a session with `session_open`, pass its \
                     `session_id` to the other tools and close it with `session_close` when \
-                    done. Read a page with `evaluate` (for example `document.body.innerText`) \
-                    or `screenshot`. `click` takes viewport coordinates, which `evaluate` \
-                    gives through `getBoundingClientRect()`."
+                    done. Read a page with `snapshot`, which numbers everything that can be \
+                    acted on, and pass such a number as `ref` to `click`, `fill`, \
+                    `select_option` and `wait_for`."
                     .to_string(),
             }),
         }
@@ -438,7 +438,10 @@ impl McpServer {
         } else {
             match serde_json::from_slice::<Value>(&body) {
                 Ok(answer) => match tool.digest {
-                    Some(digest) => digest(answer).to_string(),
+                    Some(digest) => match digest(answer) {
+                        Value::String(text) => text,
+                        digest => digest.to_string(),
+                    },
                     None => answer.to_string(),
                 },
                 Err(_) => String::from_utf8_lossy(&body).into_owned(),
