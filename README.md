@@ -151,7 +151,7 @@ What a page says reaches the model: a snapshot, text read with `read_page` or `e
 Limits that apply to both modes:
 
 - **Linux profiles need a Linux host.** `fingerprint-chromium` picks a WebGL identity from the seed for Windows and macOS profiles only; a Linux profile would show the host's real GPU, so it is rejected with `400` elsewhere.
-- **Headed mode shows the real display.** `--screen-info` works in headless mode only; with `--headed` pages see the screen of the machine.
+- **Headed mode shows the real display.** `--screen-info` works in headless mode only; with `--headed` pages see the screen of the machine. On Windows they also see the scale it is set to (`devicePixelRatio`) instead of that of the profile: a browser there that is given a scale takes it off its screen twice.
 - **A browser is only in a language it has an interface in**, and on Linux only with its language packs installed. Otherwise the locale is set on its pages alone (see [Language of the browser](#language-of-the-browser)).
 - **The claimed version follows the browser.** Generated profiles take their Chromium version from the binary being launched (`generate_options.chromium_version` overrides it); a profile claiming another major version only gets a warning in the log.
 - **All spoofing features are on by default**, also for profiles that claim the host's own OS. Turning canvas or audio noise off (`noise_policy`) makes every such session on one machine report the same canvas and audio fingerprint.

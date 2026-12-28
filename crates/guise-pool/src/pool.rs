@@ -640,7 +640,7 @@ impl BrowserPool {
 
         // A pointer is on a pixel of the display. Windows and Linux position it by
         // physical pixels, macOS by points, which are whole CSS pixels.
-        let pointer_grid = match profile.platform {
+        let mut pointer_grid = match profile.platform {
             Platform::MacOs => 1.0,
             Platform::Windows | Platform::Linux => profile.screen.device_scale_factor,
         };
@@ -677,6 +677,14 @@ impl BrowserPool {
             if dedicated {
                 let page = cdp.attach_flat(&target_id, Some(ctx_id.clone())).await?;
                 scope.locale = !started_in_language_of(&page, &profile).await;
+                // With a window the scale may be that of the display it is on, whatever
+                // the profile says (see `to_chromium_args`).
+                if !self.inner.config.headless
+                    && profile.platform != Platform::MacOs
+                    && let Some(scale) = page.eval_isolated("devicePixelRatio").await?.as_f64()
+                {
+                    pointer_grid = scale;
+                }
                 first_page = Some(page);
             }
             // The pages that come later (tabs that are opened, windows a page opens) are

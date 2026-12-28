@@ -237,11 +237,22 @@ fn a_display_limit_reaches_the_page() {
             &id,
             "Math.round(screen.width * devicePixelRatio) * Math.round(screen.height * devicePixelRatio)",
         );
-        assert_eq!(
-            panel, 2_073_600,
-            "{platform}: {}",
-            created["profile"]["screen"]
+        let screen = &created["profile"]["screen"];
+        assert_eq!(panel, 2_073_600, "{platform}: {screen}");
+        // No more of it can be used by windows than there is.
+        let seen = server.eval(
+            &id,
+            "({ width: screen.width, height: screen.height, avail_width: screen.availWidth, \
+                avail_height: screen.availHeight, device_scale_factor: devicePixelRatio, \
+                color_depth: screen.colorDepth })",
         );
+        for (what, value) in screen.as_object().unwrap() {
+            assert_eq!(
+                seen[what].as_f64(),
+                value.as_f64(),
+                "{platform}, {what}: {seen} instead of {screen}"
+            );
+        }
         assert_eq!(server.close(&id).status, 204);
     }
 }

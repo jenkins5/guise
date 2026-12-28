@@ -4,8 +4,8 @@ use crate::locale::{is_plausible_timezone, is_valid_language_tag, language_list}
 use crate::model::{FingerprintProfile, Geolocation, NoisePolicy, SpoofFeature};
 
 /// The operating system a browser is started on. Each has its own way of telling a
-/// browser which language to come up in and which time zone it is in (see
-/// [`to_chromium_args`] and [`launch_environment`]).
+/// browser which language to come up in, which time zone it is in and how its display is
+/// scaled (see [`to_chromium_args`] and [`launch_environment`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostOs {
     MacOs,
@@ -259,8 +259,17 @@ pub fn to_chromium_args(profile: &FingerprintProfile, opts: &LaunchArgOptions) -
             "--window-size={},{}",
             profile.screen.avail_width, profile.screen.avail_height
         ),
-        format!("--force-device-scale-factor={device_scale_factor}"),
     ];
+
+    // On Windows a browser that is given a scale takes it off the size of its screen
+    // twice: at 1.25 a display of 1536x864 is one of 1228x691 to pages, smaller than the
+    // part of it that windows can use (Chrome 159 and Chromium 162, with a window and
+    // without). There only a shared browser is given one, which is 1 and does no harm. One
+    // of a single profile has it from `--screen-info` if it is headless, and else that of
+    // the display its window is on.
+    if !(opts.host == HostOs::Other && opts.single_identity) {
+        args.push(format!("--force-device-scale-factor={device_scale_factor}"));
+    }
 
     if opts.automation_flag {
         args.push("--disable-blink-features=AutomationControlled".to_string());
@@ -439,10 +448,6 @@ mod tests {
         assert!(args.iter().all(|a| !a.contains("AutomationControlled")));
         assert!(args.iter().any(|a| a == "--fingerprint=1000"));
         assert!(args.iter().any(|a| a == "--fingerprint-platform=linux"));
-        assert!(
-            args.iter()
-                .any(|a| a.starts_with("--force-device-scale-factor="))
-        );
         assert!(args.iter().all(|a| !a.starts_with("--fingerprint-screen-")));
         assert!(
             args.iter()
@@ -458,20 +463,45 @@ mod tests {
             ..Default::default()
         });
         profile.screen.device_scale_factor = 1.25;
-        let scale = |single_identity: bool| {
-            args_for(&profile, single_identity, true)
+        let scale = |host, single_identity: bool| {
+            args_on(host, &profile, single_identity, true)
                 .into_iter()
                 .find(|a| a.starts_with("--force-device-scale-factor="))
         };
-        assert_eq!(
-            scale(true).as_deref(),
-            Some("--force-device-scale-factor=1.25")
-        );
-        // Each page gets its own scale over CDP, relative to the browser's.
-        assert_eq!(
-            scale(false).as_deref(),
-            Some("--force-device-scale-factor=1")
-        );
+        for host in [HostOs::MacOs, HostOs::Linux] {
+            assert_eq!(
+                scale(host, true).as_deref(),
+                Some("--force-device-scale-factor=1.25")
+            );
+        }
+        for host in [HostOs::MacOs, HostOs::Linux, HostOs::Other] {
+            // Each page gets its own scale over CDP, relative to the browser's.
+            assert_eq!(
+                scale(host, false).as_deref(),
+                Some("--force-device-scale-factor=1")
+            );
+        }
+    }
+
+    /// Given both, a browser on Windows takes the scale off its screen twice.
+    #[test]
+    fn a_browser_on_windows_is_told_its_scale_once() {
+        let mut profile = ProfileGenerator::generate(GenerateOptions {
+            seed: Some(1000),
+            platform: Some(Platform::Windows),
+            ..Default::default()
+        });
+        profile.screen.device_scale_factor = 1.25;
+        for headless in [true, false] {
+            let args = args_on(HostOs::Other, &profile, true, headless);
+            assert!(
+                args.iter()
+                    .all(|a| !a.starts_with("--force-device-scale-factor")),
+                "{args:?}"
+            );
+            let told = args.iter().any(|a| a.contains("devicePixelRatio=1.25"));
+            assert_eq!(told, headless, "{args:?}");
+        }
     }
 
     #[test]
@@ -632,7 +662,10 @@ mod tests {
         assert!(env(HostOs::MacOs).is_empty());
 
         // Linux: the environment, and nothing more on the command line.
-        assert_eq!(args_on(HostOs::Linux, &profile, true, true), plain);
+        assert_eq!(
+            args_on(HostOs::Linux, &profile, false, true),
+            args_on(HostOs::Other, &profile, false, true)
+        );
         assert_eq!(
             env(HostOs::Linux),
             [

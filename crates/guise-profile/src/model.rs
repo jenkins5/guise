@@ -111,8 +111,8 @@ impl BrowserBrand {
     }
 }
 
-/// Display geometry applied via `--window-size`, `--force-device-scale-factor`,
-/// and CDP `Emulation.setDeviceMetricsOverride`.
+/// Display geometry applied via `--window-size`, `--screen-info`,
+/// `--force-device-scale-factor` and CDP `Emulation.setDeviceMetricsOverride`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenProfile {
     pub width: u32,
