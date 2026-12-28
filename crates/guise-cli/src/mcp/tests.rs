@@ -114,6 +114,7 @@ async fn answer_of_the_api(
             "isolation_mode": "dedicated",
             "persistent": false,
             "worker_seed": 7,
+            "downloads": "save",
             "blocked_resource_types": ["image"],
             "exit": null,
             "profile": {
@@ -482,6 +483,10 @@ async fn the_tools_are_listed_the_same_way_every_time() {
             "scroll",
             "fill",
             "select_option",
+            "file_put",
+            "upload_file",
+            "download_list",
+            "download_get",
             "wait_for",
             "type_text",
             "press_key",
@@ -620,6 +625,51 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
     let on_page = |rest: &str| format!("/v1/sessions/{SESSION}/pages/{page}{rest}");
 
     let cases: Vec<(&str, Value, &str, String, Option<Value>)> = vec![
+        // The body of these two is the file itself.
+        (
+            "file_put",
+            json!({ "session_id": SESSION, "name": "r\u{e9}sum\u{e9} 1/2.txt", "text": "[1, 2]" }),
+            "PUT",
+            on_session("/files/r%C3%A9sum%C3%A9%201%2F2%2Etxt"),
+            Some(json!([1, 2])),
+        ),
+        (
+            "file_put",
+            json!({ "session_id": SESSION, "name": "a", "base64": "eyJhIjogMX0=" }),
+            "PUT",
+            on_session("/files/a"),
+            Some(json!({ "a": 1 })),
+        ),
+        (
+            "upload_file",
+            json!({ "session_id": SESSION, "selector": "input[type=file]", "files": ["a", "b/c.pdf"] }),
+            "POST",
+            on_session("/element"),
+            Some(json!({
+                "action": "upload", "selector": "input[type=file]", "files": ["a", "b/c.pdf"],
+            })),
+        ),
+        (
+            "download_list",
+            json!({ "session_id": SESSION }),
+            "GET",
+            on_session("/downloads"),
+            None,
+        ),
+        (
+            "download_get",
+            json!({ "session_id": SESSION, "seq": 2 }),
+            "GET",
+            on_session("/downloads/2?timeout_ms=30000&max_chars=20000"),
+            None,
+        ),
+        (
+            "download_get",
+            json!({ "session_id": SESSION, "seq": 1, "timeout_ms": 0, "max_chars": 5 }),
+            "GET",
+            on_session("/downloads/1?timeout_ms=0&max_chars=5"),
+            None,
+        ),
         (
             "session_open",
             json!({}),
@@ -632,7 +682,7 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
             json!({
                 "proxy": "socks5://u:p@127.0.0.1:1080", "platform": "windows",
                 "timezone": "Europe/Berlin", "locale": "de-DE", "seed": 42,
-                "profile_dir": "work", "dialogs": "dismiss",
+                "profile_dir": "work", "dialogs": "dismiss", "downloads": "save",
                 "blocked_resource_types": ["image", "font"], "blocked_domains": ["ads.example"],
             }),
             "POST",
@@ -642,7 +692,7 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
                 "generate_options": {
                     "platform": "windows", "timezone": "Europe/Berlin", "locale": "de-DE", "seed": 42,
                 },
-                "profile_dir": "work", "dialogs": "dismiss",
+                "profile_dir": "work", "dialogs": "dismiss", "downloads": "save",
                 "blocked_resource_types": ["image", "font"], "blocked_domains": ["ads.example"],
             })),
         ),
@@ -1025,6 +1075,7 @@ async fn the_answer_of_the_api_becomes_the_result_of_the_tool() {
                 "accept_language": "de-DE,de;q=0.9",
                 "screen": { "width": 1920, "height": 1080, "device_scale_factor": 1.25 },
             },
+            "downloads": "save",
             "blocked_resource_types": ["image"],
         })
     );
@@ -1384,7 +1435,7 @@ async fn a_legacy_client_has_to_begin_with_the_handshake() {
         .await;
 
     let listed = pipe.ask(7, "tools/list", json!({})).await;
-    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(23));
+    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(27));
     assert!(listed["result"].get("resultType").is_none());
     let called = pipe
         .ask(8, "tools/call", json!({ "name": "session_list" }))

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use guise_cdp::{
-    CdpError, DialogLog, DialogPolicy, OverrideScope, PageInfo, PageReport, PageRules,
-    ResourceType, StealthCdpClient, TargetSession, override_commands,
+    CdpError, DialogLog, DialogPolicy, DownloadDir, DownloadPolicy, OverrideScope, PageInfo,
+    PageReport, PageRules, ResourceType, StealthCdpClient, TargetSession, override_commands,
 };
 use guise_profile::locale::{browser_speaks, is_plausible_timezone, locale_for_country};
 use guise_profile::{
@@ -23,6 +23,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::PoolError;
+use crate::files::SessionFiles;
 use crate::launcher::{
     BrowserInstance, BrowserKind, LaunchConfig, detect_browser_version,
     resolve_browser_binary_off_thread,
@@ -67,6 +68,9 @@ pub struct PoolConfig {
     pub default_proxy_policy: ProxyPolicy,
     /// The kinds of requests refused in sessions that do not say themselves.
     pub default_blocked_resources: Vec<ResourceType>,
+    /// How many bytes the files a session was handed may take on disk together, and its
+    /// downloads as many again.
+    pub max_session_file_bytes: u64,
     /// Where to ask for the place a session's traffic leaves, so that generated profiles
     /// get its time zone and language. `None` asks nobody: profiles get the defaults.
     pub exit_locator: Option<Arc<ExitLocator>>,
@@ -90,6 +94,7 @@ impl Default for PoolConfig {
             no_sandbox: false,
             default_proxy_policy: ProxyPolicy::default(),
             default_blocked_resources: Vec::new(),
+            max_session_file_bytes: 1024 * 1024 * 1024,
             exit_locator: None,
             proxy_trust: TlsTrust::public(),
         }
@@ -117,6 +122,8 @@ pub struct SessionRequest {
     /// What to answer when the page opens a dialog (`alert`, `confirm`, `prompt`). The
     /// default presses OK.
     pub dialog_policy: DialogPolicy,
+    /// Whether files the session's pages download are kept, until the session is closed.
+    pub downloads: DownloadPolicy,
     /// The kinds of requests the session's pages are not to make (images, fonts, media,
     /// ...), to save memory and traffic. `None` takes the pool's default; an empty list
     /// blocks nothing.
@@ -130,6 +137,7 @@ struct SessionSetup {
     upstream_proxy: Option<UpstreamProxy>,
     proxy_policy: Option<ProxyPolicy>,
     profile_dir: Option<PathBuf>,
+    downloads: DownloadPolicy,
     page_rules: PageRules,
 }
 
@@ -336,6 +344,7 @@ impl BrowserPool {
             proxy_policy,
             profile_dir,
             dialog_policy,
+            downloads,
             blocked_resources,
         } = req;
 
@@ -410,9 +419,12 @@ impl BrowserPool {
                 upstream_proxy,
                 proxy_policy,
                 profile_dir,
+                downloads,
                 page_rules: PageRules {
                     dialogs: dialog_policy,
                     blocked_resources: blocked,
+                    // Known once there is a directory for them.
+                    downloads: None,
                     // Known once the browser is: what it cannot be told at launch.
                     setup: Vec::new(),
                 },
@@ -544,6 +556,7 @@ impl BrowserPool {
             upstream_proxy,
             proxy_policy,
             profile_dir,
+            downloads,
             mut page_rules,
         } = session;
         let blocked_resources = page_rules.blocked_resources.clone();
@@ -554,6 +567,14 @@ impl BrowserPool {
             None => None,
         };
         let persistent = dir_lease.is_some();
+        // Goes by itself if the setup fails further on.
+        let files = SessionFiles::new(self.inner.config.max_session_file_bytes);
+        if downloads == DownloadPolicy::Save {
+            page_rules.downloads = Some(DownloadDir {
+                path: files.downloads()?,
+                max_bytes: files.max_bytes(),
+            });
+        }
         let dedicated = self.inner.config.isolation_mode == IsolationMode::Dedicated || persistent;
 
         let policy = proxy_policy.unwrap_or_else(|| self.inner.config.default_proxy_policy.clone());
@@ -608,10 +629,12 @@ impl BrowserPool {
         // still dispose it.
         let mut created_context: Option<String> = None;
         let setup_res: Result<(String, TargetSession, PageReport, PageSetup), PoolError> = async {
-            // Downloads are refused before any page can start one: they would be written
-            // to the downloads folder of whoever runs this process.
+            // Said before any page can start one: downloads would be written to the
+            // downloads folder of whoever runs this process.
+            let downloads_to = page_rules.downloads.as_ref().map(|dir| dir.path.clone());
+            let downloads_to = downloads_to.as_deref();
             let (target_id, ctx_id) = if dedicated {
-                cdp.deny_downloads(None).await?;
+                cdp.direct_downloads(None, downloads_to).await?;
                 if overrides.geolocation.is_some() {
                     cdp.allow_geolocation(None).await?;
                 }
@@ -619,7 +642,7 @@ impl BrowserPool {
             } else {
                 let ctx_id = cdp.create_browser_context(context_proxy.as_deref()).await?;
                 created_context = Some(ctx_id.clone());
-                cdp.deny_downloads(Some(&ctx_id)).await?;
+                cdp.direct_downloads(Some(&ctx_id), downloads_to).await?;
                 if overrides.geolocation.is_some() {
                     cdp.allow_geolocation(Some(&ctx_id)).await?;
                 }
@@ -700,6 +723,8 @@ impl BrowserPool {
             page_setup,
             other_pages: std::sync::Mutex::new(HashMap::new()),
             pages,
+            files,
+            downloads,
             blocked_resources,
             proxy_bridge,
             pool: self.clone(),
@@ -1130,6 +1155,8 @@ pub struct SessionHandle {
     /// The session's other pages that have been used so far, by page id.
     other_pages: std::sync::Mutex<HashMap<String, TargetSession>>,
     pages: PageReport,
+    files: SessionFiles,
+    downloads: DownloadPolicy,
     blocked_resources: Vec<ResourceType>,
     proxy_bridge: Option<LocalProxyBridge>,
     pool: BrowserPool,
@@ -1184,6 +1211,25 @@ impl SessionHandle {
     /// requests were refused. It stays readable while an operation runs on the session.
     pub fn page_report(&self) -> PageReport {
         self.pages.clone()
+    }
+
+    /// The files the session was handed to give to pages. New ones can be handed over
+    /// while an operation runs on it.
+    pub fn files(&self) -> SessionFiles {
+        self.files.clone()
+    }
+
+    /// Whether what the session's pages download is kept.
+    pub fn downloads(&self) -> DownloadPolicy {
+        self.downloads
+    }
+
+    /// Stops a download, or removes the file of one that is complete. `false` if there is
+    /// none under that number.
+    pub async fn delete_download(&self, seq: u64) -> Result<bool, CdpError> {
+        self.cdp
+            .delete_download(&self.browser_context_id, &self.pages.downloads, seq)
+            .await
     }
 
     /// Where the session's traffic leaves, as the lookup service said when the profile was
@@ -1337,6 +1383,7 @@ impl SessionHandle {
                 .await;
         }
         self.pool.release_browser_slot(self.browser_id).await;
+        self.files.discard().await;
         if let Some(bridge) = self.proxy_bridge.take() {
             bridge.shutdown().await;
         }
@@ -1357,6 +1404,7 @@ impl Drop for SessionHandle {
         let proxy_bridge = self.proxy_bridge.take();
         let permit = self.permit.take();
         let owns_context = self.owns_context;
+        let files = self.files.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if owns_context {
@@ -1364,6 +1412,7 @@ impl Drop for SessionHandle {
                     let _ = cdp.dispose_browser_context(&ctx_id).await;
                 }
                 pool.release_browser_slot(browser_id).await;
+                files.discard().await;
                 if let Some(bridge) = proxy_bridge {
                     bridge.shutdown().await;
                 }

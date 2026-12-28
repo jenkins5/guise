@@ -6,6 +6,7 @@
 //! keyboard then do the rest, the way they do for a point.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,10 @@ const MOST_REFS: usize = 20_000;
 
 /// The last look at an element is taken this long before its time is up.
 const LAST_LOOK: Duration = Duration::from_millis(20);
+
+/// How long a click on a file field is given to open the file chooser, which it does at
+/// once unless the page keeps it from it.
+const CHOOSER_AT_ONCE: Duration = Duration::from_secs(1);
 
 /// How far, in CSS pixels, an element may have moved while the pointer was on its way.
 const DRIFT: f64 = 1.0;
@@ -218,6 +223,8 @@ enum Use {
     Click,
     Text,
     Select,
+    /// To be given this many files.
+    Files(usize),
 }
 
 impl Use {
@@ -226,6 +233,55 @@ impl Use {
             Self::Click => None,
             Self::Text => Some("text"),
             Self::Select => Some("select"),
+            Self::Files(_) => Some("files"),
+        }
+    }
+
+    fn count(self) -> usize {
+        match self {
+            Self::Files(count) => count,
+            _ => 0,
+        }
+    }
+}
+
+/// File choosers of a page are answered here instead of being shown, for as long as this
+/// is kept: whoever asked may stop waiting at any moment, and a chooser that nobody
+/// answers would swallow the next click on a file field.
+struct Choosers<'a> {
+    page: &'a TargetSession,
+    session_id: String,
+    kept: bool,
+}
+
+impl Choosers<'_> {
+    fn turn(on: bool) -> (&'static str, Value) {
+        (
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": on }),
+        )
+    }
+
+    async fn give_back(mut self) {
+        self.kept = false;
+        let (method, params) = Self::turn(false);
+        if let Err(err) = self.page.send_to(&self.session_id, method, params).await {
+            debug!("file choosers were not given back: {err}");
+        }
+    }
+}
+
+impl Drop for Choosers<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (page, session_id) = (self.page.clone(), std::mem::take(&mut self.session_id));
+            runtime.spawn(async move {
+                let (method, params) = Self::turn(false);
+                let _ = page.send_to(&session_id, method, params).await;
+            });
         }
     }
 }
@@ -233,7 +289,7 @@ impl Use {
 struct Ready<'a> {
     found: Found<'a>,
     what: String,
-    /// How a field is filled: `line`, `lines`, `set` or `select`.
+    /// How a field is filled: `line`, `lines`, `set`, `select` or `files`.
     kind: Option<String>,
     /// The place to click: in the element's own document, and in the page's viewport.
     place: Option<((f64, f64), (f64, f64))>,
@@ -448,6 +504,122 @@ impl TargetSession {
         Ok(report)
     }
 
+    /// Gives files to a field that takes them, or to whatever opens a file chooser when
+    /// it is clicked.
+    ///
+    /// Where there is something to click, it is clicked, and the chooser it opens is
+    /// answered with the files instead of being shown. A field that cannot be clicked,
+    /// because the page hides it, is given them directly. The page is told of them by the
+    /// browser, as of those a person chose.
+    pub async fn upload_files(
+        &self,
+        target: &ElementTarget,
+        files: &[PathBuf],
+        timeout: Duration,
+    ) -> Result<ElementReport, CdpError> {
+        // The browser would do nothing at all, and say nothing.
+        if files.is_empty() {
+            return Err(CdpError::ElementRefused {
+                element: target.to_string(),
+                reason: "was given no file".to_string(),
+            });
+        }
+        let mut patience = Patience::new(target, timeout);
+        let ready = self.reach(&mut patience, Use::Files(files.len())).await?;
+        let mut report = self.report(target, &ready).await;
+        let done = self.upload(&mut patience, &ready, files).await;
+        self.let_go(ready.found).await;
+        done?;
+        let name = |file: &PathBuf| Some(file.file_name()?.to_string_lossy().into_owned());
+        report.chosen = Some(files.iter().filter_map(name).collect());
+        Ok(report)
+    }
+
+    async fn upload(
+        &self,
+        patience: &mut Patience,
+        ready: &Ready<'_>,
+        files: &[PathBuf],
+    ) -> Result<(), CdpError> {
+        let element = &ready.found.element;
+        let is_field = ready.kind.as_deref() == Some("files");
+        if ready.place.is_some() {
+            let opened = self.open_chooser(patience, ready, is_field).await?;
+            if let Some(chooser) = opened {
+                if files.len() > 1 && chooser["mode"] == "selectSingle" {
+                    return Err(CdpError::ElementRefused {
+                        element: patience.target.to_string(),
+                        reason: format!("takes one file, not {}", files.len()),
+                    });
+                }
+                // Nobody finds a file at once.
+                tokio::time::sleep(Rng::new().millis(700.0, 1_600.0)).await;
+                self.set_files(
+                    &element.session_id,
+                    json!({ "backendNodeId": chooser["backendNodeId"], "files": files }),
+                )
+                .await?;
+                return Ok(());
+            }
+            if !is_field {
+                patience.reason = "a click on it opened no file chooser".to_string();
+                return Err(patience.spent());
+            }
+        }
+        // A label stands for its field.
+        let field = self.hold(element, "field").await?;
+        self.set_files(
+            &element.session_id,
+            json!({ "objectId": field, "files": files }),
+        )
+        .await
+    }
+
+    async fn set_files(&self, session_id: &str, params: Value) -> Result<(), CdpError> {
+        self.send_to(session_id, "DOM.setFileInputFiles", params)
+            .await
+            .map(drop)
+    }
+
+    /// Clicks an element and returns what is known of the file chooser that opens.
+    async fn open_chooser(
+        &self,
+        patience: &Patience,
+        ready: &Ready<'_>,
+        is_field: bool,
+    ) -> Result<Option<Value>, CdpError> {
+        let session_id = &ready.found.element.session_id;
+        let mut opened = self.transport.listen(&["Page.fileChooserOpened"]);
+        // A frame of another process has a session of its own, which says nothing about
+        // it before it is asked to.
+        self.send_to(session_id, "Page.enable", json!({})).await?;
+        let choosers = Choosers {
+            page: self,
+            session_id: session_id.clone(),
+            kept: true,
+        };
+        let (method, params) = Choosers::turn(true);
+        self.send_to(session_id, method, params).await?;
+        self.press_on(ready, MouseButton::Left, 1).await?;
+
+        let soon = Instant::now() + CHOOSER_AT_ONCE;
+        let until = match patience.deadline {
+            Some(deadline) if !is_field => deadline.max(soon),
+            _ => soon,
+        };
+        let ours = async {
+            while let Some(event) = opened.recv().await {
+                if event.session_id.as_deref() == Some(session_id) {
+                    return Some(event.params);
+                }
+            }
+            None
+        };
+        let chooser = tokio::time::timeout_at(until, ours).await;
+        choosers.give_back().await;
+        Ok(chooser.ok().flatten())
+    }
+
     /// Waits until an element is as it should be.
     pub async fn wait_for_element(
         &self,
@@ -584,7 +756,9 @@ impl TargetSession {
             .ask(
                 &found.element,
                 "aim",
-                json!({ "as": usage.name(), "turn": turn, "at": at }),
+                json!({
+                    "as": usage.name(), "count": usage.count(), "turn": turn, "at": at
+                }),
             )
             .await?;
         if seen["gone"] == true {
@@ -869,6 +1043,30 @@ impl TargetSession {
             return Err(thrown_in_page(thrown));
         }
         Ok(answer["result"]["value"].take())
+    }
+
+    /// Asks an element for another one, and returns the handle of that.
+    async fn hold(&self, element: &Handle, op: &str) -> Result<String, CdpError> {
+        let answer = self
+            .send_to(
+                &element.session_id,
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": element.object_id,
+                    "functionDeclaration": SCRIPT,
+                    "arguments": [{ "value": op }, { "value": {} }],
+                    "objectGroup": HELD,
+                    "awaitPromise": true
+                }),
+            )
+            .await?;
+        if let Some(thrown) = answer.get("exceptionDetails") {
+            return Err(thrown_in_page(thrown));
+        }
+        answer["result"]["objectId"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| CdpError::UnexpectedResponse("missing objectId".to_string()))
     }
 
     /// Has an element do something it may refuse.

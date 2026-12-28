@@ -11,6 +11,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::downloads::DownloadLog;
 use crate::elements::ElementRefs;
 use crate::error::CdpError;
 use crate::humanize::{
@@ -158,11 +159,21 @@ impl StealthCdpClient {
             .ok_or_else(|| CdpError::UnexpectedResponse("missing browserContextId".to_string()))
     }
 
-    /// Makes the browser refuse downloads in one browser context, or in the default
-    /// context when `browser_context_id` is `None`. Without this, a download a page or a
-    /// client starts is written to the downloads folder of the user running the browser.
-    pub async fn deny_downloads(&self, browser_context_id: Option<&str>) -> Result<(), CdpError> {
-        let mut params = json!({ "behavior": "deny" });
+    /// Says where the downloads of one browser context go, or of the default context when
+    /// `browser_context_id` is `None`; without a directory they are refused. Unless this
+    /// is called, a download a page or a client starts is written to the downloads folder
+    /// of the user running the browser.
+    pub async fn direct_downloads(
+        &self,
+        browser_context_id: Option<&str>,
+        dir: Option<&std::path::Path>,
+    ) -> Result<(), CdpError> {
+        let mut params = match dir {
+            // Under a name of the browser's making, not the one the site suggests.
+            Some(dir) => json!({ "behavior": "allowAndName", "downloadPath": dir }),
+            None => json!({ "behavior": "deny" }),
+        };
+        params["eventsEnabled"] = Value::Bool(true);
         if let Some(id) = browser_context_id {
             params["browserContextId"] = Value::String(id.to_string());
         }
@@ -193,6 +204,29 @@ impl StealthCdpClient {
             .browser_command("Browser.setPermission", Some(params))
             .await?;
         Ok(())
+    }
+
+    /// Strikes out a download of a session (see [`DownloadLog`]): one that is running is
+    /// stopped, the file of one that is complete is removed. `false` if there is none
+    /// under that number.
+    pub async fn delete_download(
+        &self,
+        browser_context_id: &str,
+        log: &DownloadLog,
+        seq: u64,
+    ) -> Result<bool, CdpError> {
+        match log.delete(seq) {
+            Some(Some(guid)) => {
+                let command = cancel_download(browser_context_id, &guid);
+                match self.browser_command(command.0, Some(command.1)).await {
+                    // It may have come to its end by itself.
+                    Ok(_) | Err(CdpError::Protocol { .. }) => Ok(true),
+                    Err(err) => Err(err),
+                }
+            }
+            Some(None) => Ok(true),
+            None => Ok(false),
+        }
     }
 
     pub async fn dispose_browser_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
@@ -318,6 +352,12 @@ impl StealthCdpClient {
             refs: Arc::default(),
         })
     }
+}
+
+/// The command that stops a download.
+pub(crate) fn cancel_download(browser_context_id: &str, guid: &str) -> (&'static str, Value) {
+    let params = json!({ "guid": guid, "browserContextId": browser_context_id });
+    ("Browser.cancelDownload", params)
 }
 
 /// Parameters naming a browser context. The default context has an id too, but the

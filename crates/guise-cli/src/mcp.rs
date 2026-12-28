@@ -33,7 +33,7 @@ use tower::ServiceExt;
 pub use http::endpoint;
 pub use stdio::serve as serve_stdio;
 
-use tools::{ApiCall, Tool};
+use tools::{ApiCall, Payload, Tool};
 
 /// Protocol versions served without a handshake, newest first.
 const MODERN_VERSIONS: [&str; 1] = ["2026-07-28"];
@@ -277,7 +277,7 @@ impl McpServer {
                     `session_id` to the other tools and close it with `session_close` when \
                     done. Read a page with `snapshot`, which numbers everything that can be \
                     acted on, and pass such a number as `ref` to `click`, `fill`, \
-                    `select_option` and `wait_for`."
+                    `select_option`, `upload_file` and `wait_for`."
                     .to_string(),
             }),
         }
@@ -391,10 +391,11 @@ impl McpServer {
     async fn carry_out(&self, tool: &Tool, call: ApiCall) -> Value {
         let mut request = Request::builder().method(call.method).uri(call.path);
         let body = match &call.body {
-            Some(body) => {
+            Some(Payload::Json(body)) => {
                 request = request.header(header::CONTENT_TYPE, "application/json");
                 Body::from(body.to_string())
             }
+            Some(Payload::File(bytes)) => Body::from(bytes.clone()),
             None => Body::empty(),
         };
         let request = match request.body(body) {

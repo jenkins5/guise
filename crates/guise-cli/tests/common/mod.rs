@@ -402,6 +402,18 @@ impl Server {
     }
 
     /// All cookies of the session.
+    /// Hands the session a file.
+    pub fn hand(&self, session: &str, name: &str, content: &[u8]) -> Response {
+        let path = format!("/v1/sessions/{session}/files/{name}");
+        self.request_with("PUT", &path, &[], Some(content))
+    }
+
+    /// The answer to a request about the session's downloads (`/1`, `/1/file`, ...).
+    pub fn download(&self, session: &str, rest: &str) -> Response {
+        let path = format!("/v1/sessions/{session}/downloads{rest}");
+        self.request("GET", &path, None)
+    }
+
     pub fn cookies(&self, session: &str) -> Vec<Value> {
         let response = self.request("GET", &format!("/v1/sessions/{session}/cookies"), None);
         assert_eq!(response.status, 200, "{}", response.text());
@@ -848,6 +860,47 @@ const DRAWER_PAGE: &str = r#"<!doctype html><title>Drawer</title><body style="ma
 /// A frame that has another one in it, from the first site again.
 const CHEST_PAGE: &str = r#"<!doctype html><title>Chest</title>chest<br><iframe name="nested" src="http://127.0.0.1:PORT/drawer" width="400" height="150"></iframe>"#;
 
+/// A page to get files from and give files to. What the file fields are told is in
+/// `dataset.log` of the document they are in.
+const DEPOT_PAGE: &str = r#"<!doctype html><title>Depot</title>
+<a id="report" href="/report">report</a> <a id="tab" href="/report" target="_blank">in a tab</a>
+<a id="big" href="/big">big</a> <a id="endless" href="/endless">endless</a>
+<button id="made">made here</button>
+<p><input id="one" type="file" aria-label="One">
+<label id="styled">Styled <input id="many" type="file" multiple style="display:none"></label>
+<button id="fresh">Fresh</button> <button id="later">Later</button> <button id="nothing">Nothing</button>
+<input id="stubborn" type="file"> <input id="off" type="file" disabled> <input id="folder" type="file" webkitdirectory>
+<div style="position:relative;width:200px;height:30px"><input id="under" type="file" style="width:150px"><div style="position:absolute;inset:0;background:#ccc">Drop here</div></div>
+<iframe name="annex" src="http://localhost:PORT/annex" width="400" height="80"></iframe>
+<script>NOTING
+made.onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['made here'])); a.download = 'made.txt'; a.click();
+};
+const field = () => { const i = document.createElement('input'); i.type = 'file'; i.id = 'loose'; watch(i); return i; };
+fresh.onclick = () => field().click();
+later.onclick = () => { const i = field(); setTimeout(() => i.click(), 600); };
+stubborn.addEventListener('click', e => e.preventDefault());
+document.querySelectorAll('input').forEach(watch);
+</script>"#;
+
+/// The frame of the depot, from another site.
+const ANNEX_PAGE: &str = r#"<!doctype html><title>Annex</title>
+<a id="inner" href="/report">report</a> <input id="there" type="file" aria-label="There">
+<script>NOTING
+watch(there);
+</script>"#;
+
+/// Notes what a file field is told, and what is in the files.
+const NOTING_FILES: &str = r#"
+const log = [];
+const watch = field => { for (const kind of ['click', 'input', 'change', 'cancel']) field.addEventListener(kind, async e => {
+  const files = [...field.files];
+  const texts = kind == 'change' ? await Promise.all(files.map(f => f.text())) : [];
+  log.push([field.id, kind, e.isTrusted, files.map(f => f.name).join(), texts.join()].join(' ').trim());
+  document.documentElement.dataset.log = JSON.stringify(log);
+}); };"#;
+
 /// A page with frames in it: `/form` from its own site (named `near`), one that is not
 /// shown, and `/nest-inner` from another site, which in turn holds `/form` from the first
 /// site again (named `deep`). Everything is placed to the pixel, and the page is taller
@@ -932,6 +985,8 @@ const ANSWERING_WORKER: &str =
 /// - `/noting` notes who the browser is while it loads,
 /// - `/answering.js` is a service worker that answers with the value of what it is sent,
 /// - `/nest` is a page with frames in it, one inside another and from two sites,
+/// - `/depot` is a page with downloads and file fields; `/report` is a small file it links
+///   to, `/big` one of 100 MB and `/endless` one that never says its size, both slow,
 /// - `/where` answers as a lookup service that sees its visitor in Tokyo, and
 ///   `/where-unsure` as one that knows the address and nothing else,
 /// - `/login` sets the cookies `sid` (not readable by scripts) and `visit` (gone when
@@ -982,6 +1037,28 @@ impl Origin {
             if let Some((content_type, body)) = other {
                 return respond(&mut stream, "200 OK", &content_type, &body);
             }
+            if path == "/report" {
+                let named = "Content-Disposition: attachment; \
+                             filename*=UTF-8''r%C3%A9sum%C3%A9%2F..%2Fx.csv\r\n";
+                return respond_with(&mut stream, "200 OK", "text/csv", named, "é,1\n".as_bytes());
+            }
+            // Comes in pieces of 100 kB, twenty a second, and says its size or not.
+            if path == "/big" || path == "/endless" {
+                let size = match path {
+                    "/big" => "Content-Length: 100000000\r\n",
+                    _ => "",
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n\
+                     Content-Disposition: attachment; filename=big.zip\r\n{size}Connection: close\r\n\r\n"
+                );
+                let mut going = stream.write_all(head.as_bytes()).is_ok();
+                while going {
+                    std::thread::sleep(Duration::from_millis(50));
+                    going = stream.write_all(&[b'z'; 100_000]).is_ok();
+                }
+                return;
+            }
             if path == "/where" {
                 let tokyo = br#"{"ip":"198.51.100.7","country_code":"JP","timezone":"Asia/Tokyo"}"#;
                 return respond(&mut stream, "200 OK", "application/json", tokyo);
@@ -1009,6 +1086,12 @@ impl Origin {
                 NOTING_PAGE.to_string()
             } else if path == "/workshop" {
                 WORKSHOP_PAGE.replace("PORT", &port)
+            } else if path == "/depot" {
+                DEPOT_PAGE
+                    .replace("PORT", &port)
+                    .replace("NOTING", NOTING_FILES)
+            } else if path == "/annex" {
+                ANNEX_PAGE.replace("NOTING", NOTING_FILES)
             } else if path == "/chest" {
                 CHEST_PAGE.replace("PORT", &port)
             } else if path == "/drawer" {

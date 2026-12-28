@@ -94,21 +94,44 @@ impl ProfileStorage {
     /// Removes the directory if it was made for one browser, after that browser has
     /// been killed and reaped. A directory that was handed in stays.
     async fn discard(self) {
-        if let Self::Ephemeral(mut dir) = self
-            && let Some(dir) = dir.0.take()
-        {
-            // Removing a directory tree is file work, and may have to wait and try again.
-            let _ = tokio::task::spawn_blocking(move || remove_profile_dir(dir)).await;
+        if let Self::Ephemeral(dir) = self {
+            dir.discard().await;
         }
     }
 }
 
-/// A profile directory that was made for one browser and goes with it.
-struct EphemeralDir(Option<TempDir>);
+/// A temporary directory that a browser writes to, and that goes with it or with the
+/// session it was made for.
+pub(crate) struct EphemeralDir {
+    dir: Option<TempDir>,
+    /// What is in it, for the log.
+    holds: &'static str,
+}
 
 impl EphemeralDir {
-    fn path(&self) -> &Path {
-        self.0
+    /// Makes one that nobody else on the machine can look into.
+    pub(crate) fn new(prefix: &str, holds: &'static str) -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        Ok(Self {
+            dir: Some(builder.tempdir()?),
+            holds,
+        })
+    }
+
+    /// Removes it, once whoever wrote to it is gone.
+    pub(crate) async fn discard(mut self) {
+        if let Some(dir) = self.dir.take() {
+            let holds = self.holds;
+            // Removing a directory tree is file work, and may have to wait and try again.
+            let _ = tokio::task::spawn_blocking(move || remove_dir(dir, holds)).await;
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.dir
             .as_ref()
             .expect("the directory is there until it is discarded")
             .path()
@@ -120,9 +143,10 @@ impl Drop for EphemeralDir {
     /// half-way, say). Its processes have been told to die a moment ago and are still
     /// writing, so the directory is removed from a thread that can wait for them.
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let removal = std::thread::Builder::new().name("guise-profile-removal".to_string());
-            let _ = removal.spawn(move || remove_profile_dir(dir));
+        if let Some(dir) = self.dir.take() {
+            let holds = self.holds;
+            let removal = std::thread::Builder::new().name("guise-dir-removal".to_string());
+            let _ = removal.spawn(move || remove_dir(dir, holds));
         }
     }
 }
@@ -131,8 +155,8 @@ impl Drop for EphemeralDir {
 /// milliseconds: a second and a half in all.
 const REMOVAL_PAUSES_MS: [u64; 7] = [10, 20, 50, 100, 200, 400, 800];
 
-/// Removes the profile directory of a browser that has been killed, and says so when it
-/// cannot.
+/// Removes the directory of a browser that has been killed, such as its profile, and says
+/// so when it cannot.
 ///
 /// One attempt is not enough. The helper processes of the browser (its network and
 /// storage services write into the profile) die a little after the browser process,
@@ -140,7 +164,7 @@ const REMOVAL_PAUSES_MS: [u64; 7] = [10, 20, 50, 100, 200, 400, 800];
 /// appears in a directory after its entries were removed leaves it "not empty", and the
 /// directory would stay behind for good: once in a hundred times on a busy machine,
 /// with Chrome 159. A moment later nobody writes any more.
-fn remove_profile_dir(dir: TempDir) {
+fn remove_dir(dir: TempDir, holds: &str) {
     let path = dir.path().to_path_buf();
     let mut outcome = dir.close();
     for pause in REMOVAL_PAUSES_MS {
@@ -154,8 +178,8 @@ fn remove_profile_dir(dir: TempDir) {
         && err.kind() != std::io::ErrorKind::NotFound
     {
         warn!(
-            profile_dir = %path.display(),
-            "the profile directory of a closed browser could not be removed and is left behind: {err}"
+            dir = %path.display(),
+            "{holds} could not be removed and are left behind: {err}"
         );
     }
 }
@@ -206,11 +230,10 @@ impl BrowserInstance {
                 std::fs::create_dir_all(dir)?;
                 ProfileStorage::Persistent(dir.clone())
             }
-            None => ProfileStorage::Ephemeral(EphemeralDir(Some(
-                tempfile::Builder::new()
-                    .prefix("guise-profile-")
-                    .tempdir()?,
-            ))),
+            None => ProfileStorage::Ephemeral(EphemeralDir::new(
+                "guise-profile-",
+                "the profile files of a closed browser",
+            )?),
         };
         let user_data_dir_str = storage.path().to_string_lossy().to_string();
 
@@ -836,7 +859,7 @@ mod tests {
                     }
                 }
             });
-            remove_profile_dir(dir);
+            remove_dir(dir, "test files");
             writing.join().expect("writer");
             assert!(
                 !path.exists(),
@@ -857,7 +880,7 @@ mod tests {
         ))));
         // Says nothing and does not wait: there is nothing to try again.
         let started = Instant::now();
-        remove_profile_dir(dir);
+        remove_dir(dir, "test files");
         assert!(started.elapsed() < Duration::from_millis(200));
     }
     use std::io::Write;

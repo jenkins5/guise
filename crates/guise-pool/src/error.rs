@@ -5,6 +5,8 @@ use guise_profile::CoherenceIssue;
 use guise_proxy::{ExitError, ProxyError};
 use thiserror::Error;
 
+use crate::files::FileError;
+
 #[derive(Debug, Error)]
 pub enum PoolError {
     #[error(
@@ -26,6 +28,8 @@ pub enum PoolError {
     IncoherentProfile(Vec<CoherenceIssue>),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Files(#[from] FileError),
     #[error("proxy bridge error: {0}")]
     Proxy(#[from] ProxyError),
     #[error("CDP error: {0}")]

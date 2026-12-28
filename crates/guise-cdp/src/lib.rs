@@ -7,6 +7,7 @@
 //! - Evaluates page scripts inside an isolated world via `Page.createIsolatedWorld`.
 
 pub mod dialogs;
+pub mod downloads;
 pub mod elements;
 pub mod error;
 mod humanize;
@@ -18,6 +19,7 @@ pub mod snapshot;
 pub mod transport;
 
 pub use dialogs::{DialogKind, DialogLog, DialogPolicy, DialogRecord};
+pub use downloads::{DownloadDir, DownloadLog, DownloadPolicy, DownloadRecord, DownloadState};
 pub use elements::{ElementReport, ElementState, ElementTarget};
 pub use error::CdpError;
 pub use navigation::{Navigation, NavigationOutcome, WaitUntil};

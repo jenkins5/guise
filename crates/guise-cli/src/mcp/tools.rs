@@ -8,6 +8,9 @@
 use std::time::Duration;
 
 use axum::http::Method;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -18,7 +21,14 @@ type Arguments = Map<String, Value>;
 pub struct ApiCall {
     pub method: Method,
     pub path: String,
-    pub body: Option<Value>,
+    pub body: Option<Payload>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Payload {
+    Json(Value),
+    /// The content of a file, as it is.
+    File(Vec<u8>),
 }
 
 pub struct Tool {
@@ -308,7 +318,7 @@ fn post(path: String, body: Arguments) -> ApiCall {
     ApiCall {
         method: Method::POST,
         path,
-        body: Some(Value::Object(body)),
+        body: Some(Payload::Json(Value::Object(body))),
     }
 }
 
@@ -371,6 +381,34 @@ fn point(
     }
 }
 
+/// A request that hands the session a file.
+fn hand_over(mut arguments: Arguments) -> Result<ApiCall, String> {
+    let session = session_path(&mut arguments)?;
+    let mut take = |name: &str| match arguments.remove(name) {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    let name = take("name").unwrap_or_default();
+    let content = match (take("text"), take("base64")) {
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(encoded)) => BASE64
+            .decode(encoded.trim())
+            .map_err(|err| format!("`base64` cannot be decoded: {err}"))?,
+        (Some(_), Some(_)) => return Err("give the content as `text` or `base64`, not both".into()),
+        (None, None) => return Err("give the content of the file as `text` or `base64`".into()),
+    };
+    // `.` and `..` would name another path of the API, however they are written.
+    if matches!(name.as_str(), "" | "." | "..") {
+        return Err(format!("`{name}` is not a file name"));
+    }
+    let name = utf8_percent_encode(&name, NON_ALPHANUMERIC);
+    Ok(ApiCall {
+        method: Method::PUT,
+        path: format!("{session}/files/{name}"),
+        body: Some(Payload::File(content)),
+    })
+}
+
 /// The outline of a page as a model reads it, instead of as a string in JSON.
 fn read_out(answer: Value) -> Value {
     let mut text = format!(
@@ -417,6 +455,7 @@ fn opened(created: Value) -> Value {
                 "device_scale_factor": profile["screen"]["device_scale_factor"],
             },
         },
+        "downloads": created["downloads"],
         "blocked_resource_types": created["blocked_resource_types"],
     });
     if !created["exit"].is_null() {
@@ -506,6 +545,13 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
                     &["accept", "dismiss"],
                     "The answer a page gets when it opens `alert`, `confirm` or `prompt`: \
                      `accept` (the default) presses OK, `dismiss` presses Cancel.",
+                ),
+                choice(
+                    "downloads",
+                    &["refuse", "save"],
+                    "Whether files that pages download are kept until the session is \
+                     closed. `refuse` is the default: say `save` when a file is what you \
+                     are after.",
                 ),
                 list(
                     "blocked_resource_types",
@@ -857,6 +903,127 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
             open_world: true,
             route: |arguments| act_on_element(arguments, "select"),
             done: "Chosen.",
+            digest: None,
+        },
+        Tool {
+            name: "file_put",
+            title: "Hand a file to a session",
+            description: "Make a file in the session's own store, for `upload_file` to give \
+                to a page: a text, or any bytes as Base64. It takes the place of one of the \
+                same name, and is gone when the session is closed."
+                .to_string(),
+            params: vec![
+                session_id(),
+                text(
+                    "name",
+                    "What the file is called, such as `notes.txt`; pages are told this name.",
+                )
+                .required(),
+                text("text", "Its content, when that is text."),
+                text("base64", "Its content in Base64, when it is not."),
+            ],
+            read_only: false,
+            destructive: false,
+            open_world: false,
+            route: hand_over,
+            done: "Stored.",
+            digest: None,
+        },
+        Tool {
+            name: "upload_file",
+            title: "Give files to a page",
+            description: "Put files in a file field of a page. The element is the field, or \
+                the button that opens the file chooser: it is clicked and the chooser \
+                answered. When a page shows no button that `snapshot` can see, name the \
+                field by the `selector` `input[type=file]`, which works for a hidden one. \
+                Whether the page sends the files at once or after another click is up to \
+                the page."
+                .to_string(),
+            params: [
+                vec![session_id()],
+                element().into(),
+                vec![
+                    list(
+                        "files",
+                        json!({ "type": "string" }),
+                        "The files, by the names they were stored under with `file_put`, or \
+                         by their path in the server's upload root, if it was started with \
+                         one.",
+                    )
+                    .required(),
+                    patience(),
+                    page_id(),
+                ],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            read_only: false,
+            destructive: true,
+            open_world: true,
+            route: |arguments| act_on_element(arguments, "upload"),
+            done: "Given.",
+            digest: None,
+        },
+        Tool {
+            name: "download_list",
+            title: "List downloads",
+            description: "List the files a session's pages have downloaded or tried to, each \
+                with its number (`seq`), the name the site gave it, its size and its \
+                `state`. In a session that was not opened with `downloads` set to `save` \
+                they are all `refused`."
+                .to_string(),
+            params: vec![session_id()],
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            route: |mut arguments| Ok(get(session_path(&mut arguments)? + "/downloads")),
+            done: "No downloads.",
+            digest: None,
+        },
+        Tool {
+            name: "download_get",
+            title: "Get a download",
+            description: "Wait for a download to end and say what came of it. Downloads of a \
+                session are counted from 1, so call this after the click that starts one, \
+                with the next number. The answer has the `path` of the file on the machine \
+                guise runs on, where it stays until the session is closed, and its content \
+                when that is text. The name and the content were written by the site, not \
+                by the user."
+                .to_string(),
+            params: vec![
+                session_id(),
+                whole("seq", 1, "Which download: 1 for the first of the session.").required(),
+                whole(
+                    "timeout_ms",
+                    0,
+                    "How long to wait for it to end, in milliseconds; 30000 when left out.",
+                ),
+                whole(
+                    "max_chars",
+                    0,
+                    "How much of a text to return; 20000 characters when left out.",
+                ),
+            ],
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            route: |mut arguments| {
+                let session = session_path(&mut arguments)?;
+                let number = |name: &str, otherwise: u64| {
+                    arguments
+                        .get(name)
+                        .and_then(Value::as_u64)
+                        .unwrap_or(otherwise)
+                };
+                Ok(get(format!(
+                    "{session}/downloads/{}?timeout_ms={}&max_chars={}",
+                    number("seq", 0),
+                    number("timeout_ms", 30_000),
+                    number("max_chars", 20_000)
+                )))
+            },
+            done: "Nothing is known about it.",
             digest: None,
         },
         Tool {

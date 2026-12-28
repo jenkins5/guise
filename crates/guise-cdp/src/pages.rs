@@ -12,6 +12,9 @@
 //! in a process of its own and is handed over paused the same way, but only in a context
 //! that blocks something. Sessions that block nothing get no `Fetch` domain and no hold
 //! on their frames.
+//!
+//! The browser tells about downloads as well, but not whose they are (see
+//! [`Pages::on_download`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,8 +27,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 use crate::dialogs::{Dialog, DialogLog, DialogPolicy, reading_time};
+use crate::downloads::{DownloadDir, DownloadLog};
 use crate::error::CdpError;
 use crate::resources::ResourceType;
+use crate::session::cancel_download;
 use crate::transport::{CdpEvent, CdpTransport, Posted};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +44,9 @@ const WATCHED_EVENTS: &[&str] = &[
     "Page.javascriptDialogOpening",
     "Page.frameNavigated",
     "Fetch.requestPaused",
+    "Page.downloadWillBegin",
+    "Browser.downloadWillBegin",
+    "Browser.downloadProgress",
 ];
 
 /// What a renderer process takes from one session only, and refuses from the others
@@ -52,6 +60,9 @@ pub struct PageRules {
     pub dialogs: DialogPolicy,
     /// The kinds of requests that are refused.
     pub blocked_resources: Vec<ResourceType>,
+    /// Where the browser was told to put the downloads of this context
+    /// ([`direct_downloads`](crate::StealthCdpClient::direct_downloads)), if it keeps any.
+    pub downloads: Option<DownloadDir>,
     /// Commands every page the context gets from now on is sent before it starts: the
     /// identity a page is given one at a time (see
     /// [`override_commands`](crate::override_commands)). Pages the context has already
@@ -64,6 +75,8 @@ pub struct PageRules {
 pub struct PageReport {
     /// The dialogs they opened and the answers given.
     pub dialogs: DialogLog,
+    /// What they downloaded, or tried to.
+    pub downloads: DownloadLog,
     blocked: Arc<AtomicU64>,
 }
 
@@ -134,9 +147,85 @@ struct Pages {
     /// Target id to the session that minds it. A page can have more sessions (the one a
     /// caller drives it through hears of its dialogs too); only the first one acts.
     sessions: HashMap<String, String>,
+    /// The downloads that are running, by the browser's id.
+    downloads: HashMap<String, Download>,
+}
+
+/// Whose a download is.
+enum Download {
+    Of(String),
+    /// Not known yet. Holds what the browser said when it began.
+    Unplaced(Value),
 }
 
 impl Pages {
+    /// Notes what the browser says about a download. Returns the context and id of one
+    /// that is to be stopped.
+    ///
+    /// The browser tells of the downloads of all contexts alike. Whose one is shows in
+    /// the page it is told to first; a frame that runs in a process of its own has none
+    /// that hears of it. That one is told by the directory it is written to. What such a
+    /// frame was refused in a browser with several contexts stays unknown.
+    fn on_download(&mut self, event: &CdpEvent) -> Option<(String, String)> {
+        let params = &event.params;
+        let guid = params["guid"].as_str()?;
+        match event.method.as_str() {
+            "Page.downloadWillBegin" => {
+                let page = self.minded.get(event.session_id.as_deref()?)?;
+                let context_id = page.browser_context_id.clone();
+                self.place_download(guid, context_id, params);
+                None
+            }
+            "Browser.downloadWillBegin" => {
+                if !self.downloads.contains_key(guid) {
+                    let mut contexts = self.contexts.keys();
+                    match (contexts.next().cloned(), contexts.next()) {
+                        (Some(only), None) => self.place_download(guid, only, params),
+                        _ => {
+                            let unplaced = Download::Unplaced(params.clone());
+                            self.downloads.insert(guid.to_string(), unplaced);
+                        }
+                    }
+                }
+                None
+            }
+            "Browser.downloadProgress" => {
+                if let Some(Download::Unplaced(began)) = self.downloads.get(guid) {
+                    let began = began.clone();
+                    let holder = self
+                        .contexts
+                        .iter()
+                        .find(|(_, context)| context.report.downloads.holds(guid))
+                        .map(|(context_id, _)| context_id.clone());
+                    if let Some(holder) = holder {
+                        self.place_download(guid, holder, &began);
+                    }
+                }
+                let context_id = match self.downloads.get(guid) {
+                    Some(Download::Of(context_id)) => Some(context_id.clone()),
+                    _ => None,
+                };
+                if params["state"] != "inProgress" {
+                    self.downloads.remove(guid);
+                }
+                let context_id = context_id?;
+                let log = &self.contexts.get(&context_id)?.report.downloads;
+                log.progress(guid, params)
+                    .then(|| (context_id, guid.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    fn place_download(&mut self, guid: &str, context_id: String, began: &Value) {
+        if let Some(context) = self.contexts.get(&context_id) {
+            info!(url = %began["url"], context_id, "a page started a download");
+            context.report.downloads.begin(guid, began);
+            self.downloads
+                .insert(guid.to_string(), Download::Of(context_id));
+        }
+    }
+
     fn on_event(&mut self, event: &CdpEvent) -> Option<Work> {
         match event.method.as_str() {
             "Target.attachedToTarget" => {
@@ -401,6 +490,9 @@ impl PageMinder {
                     biased;
                     event = events.recv() => {
                         let Some(event) = event else { break };
+                        if let Some((context_id, guid)) = pages.on_download(&event) {
+                            tokio::spawn(stop_download(weak.clone(), context_id, guid));
+                        }
                         if let Some(work) = pages.on_event(&event) {
                             // On the side: a page that is slow to answer must not keep
                             // the others waiting to be let go.
@@ -420,6 +512,9 @@ impl PageMinder {
                         }
                         Some(Control::Forget(browser_context_id)) => {
                             pages.contexts.remove(&browser_context_id);
+                            pages.downloads.retain(|_, download| {
+                                !matches!(download, Download::Of(id) if *id == browser_context_id)
+                            });
                         }
                         None => break,
                     },
@@ -454,7 +549,10 @@ impl PageMinder {
         browser_context_id: &str,
         rules: PageRules,
     ) -> Result<PageReport, CdpError> {
-        let report = PageReport::default();
+        let report = PageReport {
+            downloads: DownloadLog::new(rules.downloads.clone()),
+            ..Default::default()
+        };
         let (done, applied) = oneshot::channel();
         self.controls
             .send(Control::Rules {
@@ -481,6 +579,20 @@ impl PageMinder {
 impl Drop for PageMinder {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+async fn stop_download(transport: Weak<CdpTransport>, context_id: String, guid: String) {
+    let Some(transport) = transport.upgrade() else {
+        return;
+    };
+    let (method, params) = cancel_download(&context_id, &guid);
+    info!(guid, "stopping a download there is no room for");
+    if let Err(err) = transport
+        .send_command(None, method, Some(params), COMMAND_TIMEOUT)
+        .await
+    {
+        debug!(guid, "a download was not stopped: {err}");
     }
 }
 
@@ -850,6 +962,57 @@ mod tests {
         );
         // A request held back by someone else is not ours to decide.
         assert_eq!(pages.on_event(&paused("OTHER", "Image")), None);
+    }
+
+    #[test]
+    fn a_download_is_noted_for_the_session_it_belongs_to() {
+        let dir = std::env::temp_dir().join(format!("guise-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keeping = |max_bytes| PageReport {
+            downloads: DownloadLog::new(Some(DownloadDir {
+                path: dir.clone(),
+                max_bytes,
+            })),
+            ..Default::default()
+        };
+        let began = |guid: &str| json!({ "guid": guid, "url": "u", "suggestedFilename": "f" });
+        let at = |guid: &str, bytes: u64| {
+            event(
+                None,
+                "Browser.downloadProgress",
+                json!({ "guid": guid, "receivedBytes": bytes, "totalBytes": 0, "state": "inProgress" }),
+            )
+        };
+        let mut pages = Pages::default();
+        let (ours, other) = (keeping(10), PageReport::default());
+        pages.set_rules("CTX".into(), PageRules::default(), ours.clone());
+        // With one context there is nothing to tell apart.
+        pages.on_download(&event(None, "Browser.downloadWillBegin", began("G0")));
+        assert_eq!(ours.downloads.snapshot().len(), 1);
+
+        pages.set_rules("ELSEWHERE".into(), PageRules::default(), other.clone());
+        pages.on_event(&attached("S1", "T1", "page", true));
+        // A page hears of its own; the browser then says it once more.
+        pages.on_download(&event(Some("S1"), "Page.downloadWillBegin", began("G1")));
+        pages.on_download(&event(None, "Browser.downloadWillBegin", began("G1")));
+        assert_eq!(ours.downloads.snapshot().len(), 2);
+        // Heard through a session of the page that nobody is minded through.
+        pages.on_download(&event(Some("S7"), "Page.downloadWillBegin", began("G2")));
+        assert_eq!(ours.downloads.snapshot().len(), 2);
+
+        // From a frame of its own process: known once the file is there.
+        pages.on_download(&event(None, "Browser.downloadWillBegin", began("G3")));
+        assert_eq!(pages.on_download(&at("G3", 0)), None);
+        assert_eq!(ours.downloads.snapshot().len(), 2);
+        std::fs::write(dir.join("G3.crdownload"), "x").unwrap();
+        assert_eq!(
+            pages.on_download(&at("G3", 11)),
+            Some(("CTX".to_string(), "G3".to_string())),
+            "more than there is room for"
+        );
+        assert_eq!(ours.downloads.snapshot().len(), 3);
+        assert!(other.downloads.snapshot().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

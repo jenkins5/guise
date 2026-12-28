@@ -9,7 +9,8 @@
 //! - without a token, requests must be addressed to a loopback host name, which stops
 //!   a web page from reaching the API through DNS rebinding;
 //! - navigation is limited to web content unless local URLs are allowed;
-//! - persistent profiles live under one configured root directory.
+//! - persistent profiles live under one configured root directory;
+//! - of this machine's files, pages are given only those under a configured directory.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -32,6 +33,8 @@ pub struct AccessPolicy {
     loopback_hosts_only: bool,
     /// Canonical directory that holds every persistent profile; `None` disables them.
     profile_root: Option<PathBuf>,
+    /// Canonical directory whose files may be given to pages; `None` for no files.
+    upload_root: Option<PathBuf>,
     allow_local_urls: bool,
 }
 
@@ -41,6 +44,7 @@ pub struct AccessOptions {
     pub api_token: Option<String>,
     pub allow_unauthenticated: bool,
     pub profile_root: Option<PathBuf>,
+    pub upload_root: Option<PathBuf>,
     pub allow_local_urls: bool,
 }
 
@@ -98,11 +102,23 @@ impl AccessPolicy {
             Some(root) => Some(prepare_profile_root(&root)?),
             None => None,
         };
+        // Not made when it is missing: an empty directory is not what was meant.
+        let upload_root = match options.upload_root {
+            Some(root) => Some(
+                root.canonicalize()
+                    .and_then(|dir| std::fs::read_dir(&dir).map(|_| dir))
+                    .map_err(|err| {
+                        format!("upload root `{}` cannot be used: {err}", root.display())
+                    })?,
+            ),
+            None => None,
+        };
 
         Ok(Self {
             loopback_hosts_only: api_token.is_none() && loopback,
             api_token,
             profile_root,
+            upload_root,
             allow_local_urls: options.allow_local_urls,
         })
     }
@@ -117,6 +133,42 @@ impl AccessPolicy {
 
     pub fn profile_root(&self) -> Option<&Path> {
         self.profile_root.as_deref()
+    }
+
+    pub fn upload_root(&self) -> Option<&Path> {
+        self.upload_root.as_deref()
+    }
+
+    /// Finds a file under the upload root that is to be given to a page.
+    ///
+    /// The name is a relative path, and the file it leads to has to be inside the root
+    /// once symbolic links are followed.
+    pub fn resolve_upload(&self, requested: &str) -> Result<PathBuf, String> {
+        let Some(root) = &self.upload_root else {
+            return Err(format!(
+                "the session was handed no file `{requested}`: send it first with PUT \
+                 /v1/sessions/{{id}}/files/{{name}} (the `file_put` tool), or start guise \
+                 with --upload-root <DIR> to let pages be given files from a directory"
+            ));
+        };
+        let path = Path::new(requested);
+        if !is_relative_name(path) {
+            return Err(format!(
+                "`{requested}` must be a name or relative path inside the upload root (no \
+                 absolute path, no `.` or `..`)"
+            ));
+        }
+        match root.join(path).canonicalize() {
+            Ok(file) if !file.starts_with(root) => {
+                Err(format!("`{requested}` leads outside the upload root"))
+            }
+            Ok(file) if file.is_file() => Ok(file),
+            Ok(_) => Err(format!("`{requested}` is not a file")),
+            Err(err) => Err(format!(
+                "the session was handed no file `{requested}`, and there is none in the \
+                 upload root ({err})"
+            )),
+        }
     }
 
     pub fn allows_local_urls(&self) -> bool {
@@ -175,11 +227,7 @@ impl AccessPolicy {
             );
         };
 
-        let is_plain_name = requested.components().next().is_some()
-            && requested
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)));
-        if !is_plain_name {
+        if !is_relative_name(requested) {
             return Err(format!(
                 "profile_dir `{}` must be a name or relative path inside the profile root \
                  (no absolute path, no `.` or `..`)",
@@ -212,6 +260,14 @@ impl AccessPolicy {
         }
         Ok(dir)
     }
+}
+
+/// Whether a path names something below wherever it is joined to.
+fn is_relative_name(path: &Path) -> bool {
+    path.components().next().is_some()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }
 
 fn prepare_profile_root(root: &Path) -> Result<PathBuf, String> {
@@ -621,6 +677,53 @@ mod tests {
             policy
                 .resolve_profile_dir(Path::new("inner/account-1"))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn only_files_under_the_upload_root_are_given_out() {
+        let root = TempDir::new("uploads");
+        let shared = root.0.join("shared");
+        let options = || AccessOptions {
+            upload_root: Some(shared.clone()),
+            ..Default::default()
+        };
+        // One that is not there is a mistake, not a directory to make.
+        let missing = AccessPolicy::new(addr("127.0.0.1:1"), options()).unwrap_err();
+        assert!(missing.contains("cannot be used"), "{missing}");
+        assert!(!shared.exists());
+
+        std::fs::create_dir_all(shared.join("cv")).unwrap();
+        std::fs::write(shared.join("cv/me.pdf"), "x").unwrap();
+        std::fs::write(root.0.join("secret"), "x").unwrap();
+        let policy = policy("127.0.0.1:1", options());
+        assert_eq!(
+            policy.resolve_upload("cv/me.pdf").unwrap(),
+            shared.join("cv/me.pdf")
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.0.join("secret"), shared.join("link")).unwrap();
+        for (name, why) in [
+            ("../secret", "inside the upload root"),
+            ("cv/../../secret", "inside the upload root"),
+            ("", "inside the upload root"),
+            ("cv", "is not a file"),
+            ("nowhere", "there is none"),
+            #[cfg(unix)]
+            ("link", "outside the upload root"),
+        ] {
+            let refused = policy.resolve_upload(name).unwrap_err();
+            assert!(refused.contains(why), "{name}: {refused}");
+        }
+        let absolute = root.0.join("secret");
+        assert!(policy.resolve_upload(absolute.to_str().unwrap()).is_err());
+
+        let none = super::AccessPolicy::new(addr("127.0.0.1:1"), AccessOptions::default());
+        assert!(
+            none.unwrap()
+                .resolve_upload("secret")
+                .unwrap_err()
+                .contains("--upload-root")
         );
     }
 

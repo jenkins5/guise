@@ -136,6 +136,16 @@ struct RuntimeArgs {
     /// inside it; without this option persistent profiles are disabled.
     #[arg(long, env = "GUISE_PROFILE_ROOT")]
     profile_root: Option<PathBuf>,
+    /// Directory whose files may be given to pages (`upload`), by their name in it.
+    /// Without this option pages get only files that were handed to their session.
+    /// Whoever uses the API can send anything in it to any site.
+    #[arg(long, env = "GUISE_UPLOAD_ROOT", value_name = "DIR", value_parser = path_arg())]
+    upload_root: Option<PathBuf>,
+    /// How many MiB of disk the files handed to a session may take, and its downloads as
+    /// much again. A download that would take more is stopped.
+    #[arg(long, default_value_t = 1024, value_name = "MIB",
+          value_parser = clap::value_parser!(u64).range(1..=1_048_576))]
+    max_session_files_mb: u64,
     /// Let sessions navigate to URLs that reach this machine (`file://`, `chrome://`,
     /// `view-source:`). API clients can then read local files.
     #[arg(long)]
@@ -202,11 +212,17 @@ impl RuntimeArgs {
             bind,
             AccessOptions {
                 profile_root: self.profile_root,
+                // An environment variable that is set but empty names no directory.
+                upload_root: self.upload_root.filter(|dir| !dir.as_os_str().is_empty()),
                 allow_local_urls: self.allow_local_urls,
                 ..access
             },
         )
         .unwrap_or_else(|reason| refuse(reason));
+
+        if let Some(root) = access.upload_root() {
+            tracing::info!(root = %root.display(), "pages can be given the files in this directory");
+        }
 
         // A browser that was named has to be there. Finding that out only when the
         // first session is created, or quietly running some other browser, would be
@@ -265,6 +281,7 @@ impl RuntimeArgs {
                 ..Default::default()
             },
             default_blocked_resources: self.block_resource_types,
+            max_session_file_bytes: self.max_session_files_mb * 1024 * 1024,
             exit_locator,
             proxy_trust,
         });

@@ -48,12 +48,12 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
 | `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `geolocation`, `chromium_version`, `max_display_pixels`, ...). |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), how many requests were refused (`blocked_requests`), and proxy metrics. Never waits for a busy session. |
-| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). With `--exit-lookup-url` the generated profile takes its time zone and language from where the session's traffic leaves (see [Time zone and language of the proxy exit](#time-zone-and-language-of-the-proxy-exit)). |
+| `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir`, `downloads` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles), [Downloads and uploads](#downloads-and-uploads) and [Dialogs](#dialogs)). With `--exit-lookup-url` the generated profile takes its time zone and language from where the session's traffic leaves (see [Time zone and language of the proxy exit](#time-zone-and-language-of-the-proxy-exit)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`), in the page or, with `frame`, in one of its frames (see [Pages and frames](#pages-and-frames)). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `GET /v1/sessions/{id}/snapshot` | The page as an outline in words, with a number for everything that can be acted on (see [Snapshots and elements](#snapshots-and-elements)). |
-| `POST /v1/sessions/{id}/element` | `click`, `hover`, `fill`, `select` or `wait` for an element, by its number or a CSS selector, once it is ready (see [Snapshots and elements](#snapshots-and-elements)). |
+| `POST /v1/sessions/{id}/element` | `click`, `hover`, `fill`, `select`, `upload` to or `wait` for an element, by its number or a CSS selector, once it is ready (see [Snapshots and elements](#snapshots-and-elements)). |
 | `POST /v1/sessions/{id}/mouse` | `move` the pointer, `click`, or turn the `wheel` (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `POST /v1/sessions/{id}/keyboard` | `type` text as US-keyboard key presses, or `press` one key (see [Input and locale fidelity](#input-and-locale-fidelity)). |
 | `GET /v1/sessions/{id}/frames` | The page's frames, those from other sites included, and where each one is in the window. |
@@ -61,6 +61,10 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 | `POST /v1/sessions/{id}/pages` | Open a blank tab. |
 | `DELETE /v1/sessions/{id}/pages/{page_id}` | Close a tab or window. |
 | `.../pages/{page_id}/navigate`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard`, `frames` | The eight calls above, for a page other than the one the session started with. |
+| `GET /v1/sessions/{id}/downloads` | What the session's pages downloaded or tried to (see [Downloads and uploads](#downloads-and-uploads)). |
+| `GET /v1/sessions/{id}/downloads/{seq}` | One download, once it has ended; `/file` is its content, and `DELETE` stops or removes it. |
+| `GET /v1/sessions/{id}/files` | The files the session was handed to give to pages. |
+| `PUT /v1/sessions/{id}/files/{name}` | Hand the session a file, the body of the request. `DELETE` removes it. |
 | `GET /v1/sessions/{id}/dialogs` | The dialogs the session's pages opened and how each was answered (see [Dialogs](#dialogs)). |
 | `GET /v1/sessions/{id}/cookies` | Every cookie of the session, those scripts cannot read included (see [Cookies](#cookies)). |
 | `POST /v1/sessions/{id}/cookies` | Add cookies, such as the ones another session's `GET` returned. |
@@ -92,7 +96,7 @@ An agent framework or a desktop assistant that speaks the [Model Context Protoco
 
 | Tool | Does | HTTP call it stands for |
 | :--- | :--- | :--- |
-| `session_open` | Start a session; returns its `session_id` and a summary of who the browser says it is. Takes `proxy`, `platform`, `timezone`, `locale`, `seed`, `profile_dir`, `dialogs`, `blocked_resource_types`, `blocked_domains`. | `POST /v1/sessions` |
+| `session_open` | Start a session; returns its `session_id` and a summary of who the browser says it is. Takes `proxy`, `platform`, `timezone`, `locale`, `seed`, `profile_dir`, `dialogs`, `downloads`, `blocked_resource_types`, `blocked_domains`. | `POST /v1/sessions` |
 | `session_list` | The open sessions. | `GET /v1/sessions` |
 | `session_close` | Close a session. | `DELETE /v1/sessions/{id}` |
 | `navigate` | Load a URL and wait (`wait_until`, `timeout_ms`). | `POST .../navigate` |
@@ -101,6 +105,8 @@ An agent framework or a desktop assistant that speaks the [Model Context Protoco
 | `screenshot` | A PNG of the window, as an image for the model. | `GET .../screenshot` |
 | `click`, `mouse_move` | Click an element (`ref` or `selector`) or a point (`x`, `y`), or move the pointer there. | `POST .../element`, `POST .../mouse` |
 | `fill`, `select_option`, `wait_for` | Fill in a field, choose from a drop-down list, or wait for an element. | `POST .../element` |
+| `file_put`, `upload_file` | Make a file in the session's store (from text or Base64), and give files to a page. | `PUT .../files/{name}`, `POST .../element` |
+| `download_list`, `download_get` | The session's downloads; one of them, once it has ended, with its content if that is text. | `GET .../downloads` |
 | `scroll` | Turn the wheel. | `POST .../mouse` |
 | `type_text`, `press_key` | Type text, or press one key. | `POST .../keyboard` |
 | `page_list`, `page_open`, `page_close` | The session's tabs and windows. | `.../pages` |
@@ -124,7 +130,7 @@ What this does not do:
 - There is no raw DevTools connection for Playwright or Puppeteer to attach to. Both turn on `Runtime.enable`, which is the very thing pages detect and `guise` keeps off.
 - Nothing limits how often tools are called, other than the pool's capacity and one call at a time per session.
 
-What a page says reaches the model: a snapshot, text read with `evaluate` and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
+What a page says reaches the model: a snapshot, text read with `evaluate`, the name and content of a download and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
 
 ## Isolation Modes and Fidelity
 
@@ -309,6 +315,7 @@ act '{"action": "wait", "selector": "#inbox", "timeout_ms": 20000}'
 | `hover` | Moves the pointer onto the element. | |
 | `fill` | Replaces what a field holds: clicks it, selects what is in it and types over that. An empty `text` clears it. The answer has the `value` it holds afterwards, except for a password. | `text`, `delay_ms` |
 | `select` | Chooses from a `<select>`, by the value of an option or the name shown. A list that takes several has exactly the given ones chosen afterwards. | `options` |
+| `upload` | Gives files to a file field, or to what opens a file chooser (see [Downloads and uploads](#downloads-and-uploads)). | `files` |
 | `wait` | Waits until the element is `visible` (the default), `hidden` (or not there), or `clickable`. | `state` |
 
 - Every action takes a `ref`, or a `selector` with an optional `frame` (a `frame_id`). A selector means its first visible match, `matches` in the answer says how many there are, and it finds what is in open shadow trees as well. It does not look into frames unless `frame` names one.
@@ -324,6 +331,47 @@ What to know:
 - **`click` does not wait for what it leads to.** After one that loads another page, `wait` for something only that page has.
 - Elements are found by number or CSS selector. There is no search by text or XPath; the snapshot's `elements` have the names.
 - With stock Chromium in shared mode, elements in frames from other sites cannot be clicked (see [Pages and frames](#pages-and-frames)).
+
+## Downloads and Uploads
+
+**Downloads** are refused unless the session is opened with `"downloads": "save"`. They then go to a temporary directory of the session's own, which is removed when the session is closed.
+
+```bash
+ID=$(curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/json' \
+  -d '{"downloads": "save"}' | jq -r .session_id)
+S=http://127.0.0.1:8787/v1/sessions/$ID
+# ... navigate, then click what starts a download ...
+curl "$S/downloads/1?timeout_ms=60000"
+# {"seq": 1, "state": "completed", "filename": "report.csv", "url": "https://example.com/report",
+#  "received_bytes": 48211, "total_bytes": 48211, "path": "/tmp/guise-files-x7Kq2A/downloads/5f0c..."}
+curl -o report.csv "$S/downloads/1/file"
+```
+
+- A session's downloads are counted from 1 (`seq`), and `GET .../downloads/{seq}` waits up to `timeout_ms` (default 30000, at most 600000) for one to end, also if it has yet to begin. So the call can follow the click at once. When the time is up it answers `504`; the session can be used for other things meanwhile.
+- `state` is `completed`, `refused`, `too_large`, `failed` (the connection broke) or `deleted`; `in_progress` shows in the list only. `/file` answers `409` for anything but a completed one.
+- `?max_chars=` adds the content as `text`, up to that many characters, if the file is text in UTF-8.
+- However a page starts a download, it counts: a link, a new tab, a file a script makes (`blob:`, `data:`), a frame from another site, or a `navigate` to the file (`outcome` is `download`).
+- `path` is where the file is on the machine `guise` runs on, under a name the browser made up. `filename` is what the site suggests: have a look at it before you make a path of it.
+- `GET .../downloads` lists the last 200, the refused ones too, so that a click that led to a file can be told from one that led to nothing. In shared mode, what a frame from another site was refused is not listed, because the browser does not say whose it was. `DELETE .../downloads/{seq}` stops one or removes its file.
+
+**Uploads** take two steps: the session is handed the file, and an element is given it.
+
+```bash
+curl -T resume.pdf "$S/files/resume.pdf"
+# {"name": "resume.pdf", "size": 120334}
+curl -X POST "$S/element" -H 'content-type: application/json' \
+  -d '{"action": "upload", "selector": "#attach", "files": ["resume.pdf"]}'
+# {"element": "<button id=\"attach\">Attach a file", "matches": 1, "x": 214.0, "y": 388.0, "chosen": ["resume.pdf"]}
+```
+
+- The element is the file field, its label, or a button that opens the file chooser. It is clicked, and the chooser is answered after about a second instead of being shown. The page gets the same trusted `input` and `change` events as from a person.
+- A file field that cannot be clicked, because the page hides it (as most do), is given the files without a click: `"selector": "input[type=file]"` works on such pages.
+- Several files go to a field with `multiple`; any other answers `400`. So does a field that takes a whole folder. A button that opened no chooser within `timeout_ms` answers `504`.
+- Pages see the name the file was handed over under. `GET .../files` lists the files, `DELETE .../files/{name}` removes one, and a second `PUT` of the same name replaces it. They go with the session.
+- **From a directory.** `--upload-root <DIR>` (or `GUISE_UPLOAD_ROOT`) lets `files` name what is in that directory (`"cv/resume.pdf"`) without handing it over. A file the session was handed comes first. Nothing outside the directory can be named, not through a symbolic link either.
+- A file that a page only takes by being dragged onto it cannot be given to it. Most such places have a file field as well.
+
+The files a session was handed may take 1024 MiB together, and its downloads as much again (`--max-session-files-mb`). A download that would go beyond that is stopped; a `PUT` answers `413`.
 
 ## Dialogs
 
@@ -573,7 +621,8 @@ A session is a browser running on the host with the rights of the user who start
 - **Non-loopback addresses need a token.** `guise serve --bind 0.0.0.0:8787` without one refuses to start. `--allow-unauthenticated` overrides that for networks you fully trust.
 - **Loopback without a token** (the default) answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`; another `Host` answers `403`. That stops a web page open in a browser on the same machine from reaching the API through DNS rebinding. Behind a reverse proxy or port forward that sends another host name, set a token.
 - **Web URLs only.** Sessions navigate to `http`, `https`, `data`, `blob` and `javascript` URLs and `about:blank`. `file://`, `view-source:`, `chrome://` and custom protocols answer `403`, because they read the host's files, expose browser internals or launch installed applications. `--allow-local-urls` lifts this and lets API clients read local files.
-- **Downloads are not saved.** The browser is told to refuse them; otherwise they would land in the downloads folder of the user running `guise`.
+- **Downloads are not saved** unless a session asks for it, and never in the downloads folder of the user running `guise`: they go to a temporary directory only that user can read, up to `--max-session-files-mb`, and are never opened or run. Treat them as what they are, files from strangers.
+- **Pages get no files of this machine** beyond those a client handed to the session, unless `--upload-root` names a directory. Whoever uses the API, a model included, can then send anything in it to any site: make one for the purpose.
 - **Profiles stay under `--profile-root`** (see [Persistent profiles](#persistent-profiles)).
 - **`guise mcp` has no network face.** Whoever starts it is its only client. The limits on what sessions may reach (web URLs only, profiles under `--profile-root`) apply to its tools as they do to the API.
 

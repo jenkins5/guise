@@ -60,6 +60,7 @@ async function (op, args) {
   const TEXT = ['text', 'search', 'url', 'tel', 'email', 'password', 'number'];
   const SET = ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'];
   const kind = () => {
+    if (field.localName === 'input' && field.type === 'file') return 'files';
     if (field.localName === 'select') return 'select';
     if (field.localName === 'textarea' || field.isContentEditable) return 'lines';
     if (field.localName !== 'input') return null;
@@ -75,6 +76,7 @@ async function (op, args) {
     return found.find(each => boxes(each).length) || found[0] || null;
   }
   if (op === 'count') return all(document, args.selector).length;
+  if (op === 'field') return field;
   if (op === 'frames') return all(document, 'iframe, frame').length;
 
   if (op === 'look') {
@@ -84,7 +86,8 @@ async function (op, args) {
 
   // Finds a place on the element that takes a click, once it is in view and holds still.
   // `as` names the use when that is not a click: `text` to be filled, `select` to be
-  // chosen from.
+  // chosen from, `files` to be given files. Those a field takes wherever it is; pages
+  // hide it more often than not. Anything else is to open a file chooser when clicked.
   if (op === 'aim') {
     if (!el.isConnected) return { gone: true };
     const what = describe(el);
@@ -92,15 +95,25 @@ async function (op, args) {
     if (args.as === 'select' && is !== 'select') {
       return { what, refused: 'is not a drop-down list (`<select>`): click it instead' };
     }
+    if (args.as === 'text' && is === 'files') {
+      return { what, refused: 'takes files: give it some with `upload`' };
+    }
     if (args.as === 'text' && is === 'select') {
       return { what, refused: 'is a drop-down list: choose from it with `select`' };
     }
-    if (args.as && !is) {
+    const direct = args.as === 'files' && is === 'files';
+    if (direct && field.webkitdirectory) {
+      return { what, refused: 'takes a whole folder, which cannot be given to it' };
+    }
+    if (direct && args.count > 1 && !field.multiple) {
+      return { what, refused: `takes one file, not ${args.count}` };
+    }
+    if (args.as === 'text' && !is) {
       return { what, refused: 'is not a field that takes text' };
     }
     const [drawn] = boxes(el);
-    if (!drawn) return { what, not: 'is not visible' };
     if (!enabled(field)) return { what, not: 'is disabled' };
+    if (!drawn) return direct ? { what, kind: is } : { what, not: 'is not visible' };
     if (args.as === 'text' && field.readOnly) return { what, not: 'is read-only' };
 
     // Just enough at first; other ways when something is in front of it there.
@@ -109,7 +122,7 @@ async function (op, args) {
       const block = ['center', 'end', 'start'][(args.turn - 1) % 3];
       drawn.node.scrollIntoView({ block, inline: 'center', behavior: 'instant' });
     }
-    if (is === 'set' || is === 'select') return { what, kind: is };
+    if (args.as !== 'files' && (is === 'set' || is === 'select')) return { what, kind: is };
 
     const before = drawn.node.getBoundingClientRect();
     await moment();
@@ -132,6 +145,7 @@ async function (op, args) {
         blocker = blocker || other;
       }
     }
+    if (direct) return { what, kind: is };
     return { what, not: blocker ? `is covered by ${blocker}` : 'is outside the window' };
   }
 

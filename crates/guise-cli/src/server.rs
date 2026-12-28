@@ -5,28 +5,33 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::{FromRequestParts, Path, Query, RawPathParams, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use futures_util::{Stream, StreamExt};
 use guise_cdp::navigation::url_for_error;
 use guise_cdp::{
-    CdpError, DialogPolicy, DialogRecord, ElementReport, ElementState, ElementTarget, FrameInfo,
-    MouseButton, Navigation, PageInfo, PageReport, ResourceType, Snapshot, SnapshotOptions,
-    WaitUntil,
+    CdpError, DialogPolicy, DialogRecord, DownloadPolicy, DownloadRecord, DownloadState,
+    ElementReport, ElementState, ElementTarget, FrameInfo, MouseButton, Navigation, PageInfo,
+    PageReport, ResourceType, Snapshot, SnapshotOptions, WaitUntil,
 };
 use guise_pool::{
-    BrowserKind, BrowserPool, IsolationMode, PoolStats, SessionHandle, SessionRequest,
+    BrowserKind, BrowserPool, FileError, HandedFile, IsolationMode, PoolStats, SessionFiles,
+    SessionHandle, SessionRequest,
 };
 use guise_profile::{
     CoherenceIssue, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
     validate_coherence,
 };
 use guise_proxy::{ExitLocation, ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy, UpstreamProxy};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -43,6 +48,9 @@ const MAX_NAV_TIMEOUT_MS: u64 = 600_000;
 
 /// How long an element is waited for unless a request says otherwise.
 const DEFAULT_ELEMENT_TIMEOUT_MS: u64 = 10_000;
+
+/// How long a download is waited for unless a request says otherwise.
+const DEFAULT_DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
 
 /// Longest outline of a page unless a request says otherwise.
 const DEFAULT_SNAPSHOT_CHARS: usize = 50_000;
@@ -80,6 +88,7 @@ struct SessionInfo {
     platform: Platform,
     proxy_metrics: Option<Arc<ProxyMetrics>>,
     pages: PageReport,
+    files: SessionFiles,
 }
 
 impl SessionSlot {
@@ -97,6 +106,7 @@ impl SessionSlot {
                 platform: handle.profile().platform,
                 proxy_metrics: handle.proxy_bridge().map(|bridge| bridge.metrics()),
                 pages: handle.page_report(),
+                files: handle.files(),
             },
             created_at: now,
             last_active: std::sync::Mutex::new(now),
@@ -123,6 +133,31 @@ impl SessionSlot {
 
     fn touch(&self) {
         *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// Waits for something that takes no operation on the session. It counts as active
+    /// for as long as someone waits, up to `timeout`; `None` when that has passed.
+    async fn wait_for<T>(
+        &self,
+        id: Uuid,
+        timeout: Duration,
+        what: impl Future<Output = T>,
+    ) -> Result<Option<T>, ApiError> {
+        let mut active = tokio::time::interval(Duration::from_secs(1));
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(what, deadline);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut what => return Ok(Some(done)),
+                () = self.closing() => return Err(api_error(
+                    StatusCode::GONE,
+                    format!("session {id} was closed while this request was running"),
+                )),
+                () = &mut deadline => return Ok(None),
+                _ = active.tick() => self.touch(),
+            }
+        }
     }
 
     fn idle_for(&self) -> Duration {
@@ -314,6 +349,20 @@ fn api_routes() -> Router<AppState> {
             post(element_session),
         )
         .route("/v1/sessions/{id}/dialogs", get(session_dialogs))
+        .route("/v1/sessions/{id}/downloads", get(session_downloads))
+        .route(
+            "/v1/sessions/{id}/downloads/{seq}",
+            get(session_download).delete(delete_session_download),
+        )
+        .route(
+            "/v1/sessions/{id}/downloads/{seq}/file",
+            get(session_download_file),
+        )
+        .route("/v1/sessions/{id}/files", get(session_files))
+        .route(
+            "/v1/sessions/{id}/files/{name}",
+            put(hand_session_file).delete(delete_session_file),
+        )
         .route(
             "/v1/sessions/{id}/cookies",
             get(session_cookies)
@@ -654,6 +703,10 @@ struct CreateSessionBody {
     /// `dismiss` presses Cancel. "Leave site?" always gets a yes.
     #[serde(default)]
     dialogs: DialogPolicy,
+    /// Whether files the session's pages download are kept (`save`) until it is closed,
+    /// or refused (`refuse`, the default).
+    #[serde(default)]
+    downloads: DownloadPolicy,
     /// Kinds of requests the session's pages are not to make, such as `image`, `font`
     /// and `media`. Left out, the server's `--block-resource-types` apply; `[]` blocks
     /// nothing.
@@ -670,6 +723,7 @@ struct CreateSessionResponse {
     isolation_mode: IsolationMode,
     persistent: bool,
     worker_seed: u32,
+    downloads: DownloadPolicy,
     /// The kinds of resources the session does not load, whether the request named
     /// them or the server's default applied.
     blocked_resource_types: Vec<ResourceType>,
@@ -737,6 +791,7 @@ async fn create_session(
             proxy_policy,
             profile_dir,
             dialog_policy: body.dialogs,
+            downloads: body.downloads,
             blocked_resources: body.blocked_resource_types,
         })
         .await
@@ -771,6 +826,7 @@ async fn create_session(
         isolation_mode: handle.isolation_mode(),
         persistent: handle.is_persistent(),
         worker_seed: handle.worker_seed(),
+        downloads: handle.downloads(),
         blocked_resource_types: handle.blocked_resources().to_vec(),
         exit: handle.exit().cloned(),
         profile: handle.profile().clone(),
@@ -821,16 +877,16 @@ fn api_error(status: StatusCode, error: String) -> ApiError {
     (status, Json(ErrorBody::new(error)))
 }
 
+/// An open session, for what does not take an operation on it.
+async fn find_session(state: &AppState, id: Uuid) -> Result<Arc<SessionSlot>, ApiError> {
+    let sessions = state.sessions.lock().await;
+    let slot = sessions.get(&id).cloned();
+    slot.ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))
+}
+
 /// Locks an open session for one browser operation and marks it as active.
 async fn lock_session(state: &AppState, id: Uuid) -> Result<SessionGuard, ApiError> {
-    let slot = state
-        .sessions
-        .lock()
-        .await
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
-
+    let slot = find_session(state, id).await?;
     let op = Arc::clone(&slot.op).lock_owned().await;
     if op.is_none() || slot.is_closing() {
         return Err(api_error(
@@ -1139,16 +1195,294 @@ async fn session_dialogs(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DialogsResponse>, ApiError> {
-    let slot = state
-        .sessions
-        .lock()
-        .await
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("session {id} not found")))?;
+    let slot = find_session(&state, id).await?;
     Ok(Json(DialogsResponse {
         dialogs: slot.info.pages.dialogs.snapshot(),
     }))
+}
+
+#[derive(Serialize)]
+struct DownloadsResponse {
+    downloads: Vec<DownloadRecord>,
+}
+
+/// What the session's pages have downloaded or tried to. Never waits for an operation
+/// running on the session.
+async fn session_downloads(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DownloadsResponse>, ApiError> {
+    let slot = find_session(&state, id).await?;
+    Ok(Json(DownloadsResponse {
+        downloads: slot.info.pages.downloads.snapshot(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct DownloadQuery {
+    /// How long to wait for the download to end, or to begin and end.
+    #[serde(default = "default_download_timeout_ms")]
+    timeout_ms: u64,
+    /// Include the content, up to this many characters of it, if it is text.
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+fn default_download_timeout_ms() -> u64 {
+    DEFAULT_DOWNLOAD_TIMEOUT_MS
+}
+
+#[derive(Serialize)]
+struct DownloadResponse {
+    #[serde(flatten)]
+    record: DownloadRecord,
+    /// What is in the file, when that was asked for and is text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    /// `text` is only the beginning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
+}
+
+/// Waits for a download to end. It need not have begun: they are counted from 1, so the
+/// next one can be waited for by its number.
+async fn ended_download(
+    slot: &SessionSlot,
+    id: Uuid,
+    seq: u64,
+    timeout_ms: u64,
+) -> Result<DownloadRecord, ApiError> {
+    if timeout_ms > MAX_NAV_TIMEOUT_MS {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("timeout_ms must be at most {MAX_NAV_TIMEOUT_MS}, got {timeout_ms}"),
+        ));
+    }
+    let not_found = |why: &str| {
+        let sentence = format!("download {seq} of session {id} {why}");
+        api_error(StatusCode::NOT_FOUND, sentence)
+    };
+    if seq == 0 {
+        return Err(not_found("does not exist: they are counted from 1"));
+    }
+    let log = &slot.info.pages.downloads;
+    let waited = slot
+        .wait_for(id, Duration::from_millis(timeout_ms), log.ended(seq))
+        .await?;
+    match waited {
+        Some(Some(record)) => Ok(record),
+        Some(None) => Err(not_found("is no longer kept")),
+        None => Err(match log.get(seq) {
+            Some(DownloadRecord {
+                received_bytes,
+                total_bytes,
+                ..
+            }) => {
+                let of = total_bytes.map(|total| format!(" of {total}"));
+                api_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "download {seq} has not ended within {timeout_ms} ms: {received_bytes}{} bytes are there",
+                        of.unwrap_or_default()
+                    ),
+                )
+            }
+            None => api_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("no download {seq} has begun within {timeout_ms} ms"),
+            ),
+        }),
+    }
+}
+
+/// One download, once it has ended.
+async fn session_download(
+    State(state): State<AppState>,
+    Path((id, seq)): Path<(Uuid, u64)>,
+    Query(query): Query<DownloadQuery>,
+) -> Result<Json<DownloadResponse>, ApiError> {
+    let slot = find_session(&state, id).await?;
+    let record = ended_download(&slot, id, seq, query.timeout_ms).await?;
+    let (mut text, mut truncated) = (None, None);
+    if let (Some(path), Some(max_chars)) = (&record.path, query.max_chars) {
+        let begun = read_text(path, max_chars).await.map_err(unreadable)?;
+        (text, truncated) = begun.unzip();
+    }
+    Ok(Json(DownloadResponse {
+        record,
+        text,
+        truncated,
+    }))
+}
+
+fn unreadable(err: std::io::Error) -> ApiError {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("the file could not be read: {err}"),
+    )
+}
+
+/// The beginning of a file and whether there is more of it. `None` when it is no text.
+async fn read_text(
+    path: &std::path::Path,
+    max_chars: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    // No character takes more than four bytes.
+    let most = max_chars.saturating_mul(4) as u64;
+    let file = tokio::fs::File::open(path).await?;
+    let more = file.metadata().await?.len() > most;
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes).await?;
+    let whole = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        // Cut off within a character.
+        Err(err) if more && err.error_len().is_none() => err.valid_up_to(),
+        Err(_) => return Ok(None),
+    };
+    bytes.truncate(whole);
+    let Ok(mut text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    if text.contains('\0') {
+        return Ok(None);
+    }
+    let end = text.char_indices().nth(max_chars).map(|(end, _)| end);
+    if let Some(end) = end {
+        text.truncate(end);
+    }
+    Ok(Some((text, more || end.is_some())))
+}
+
+/// The content of a download, once it is complete.
+async fn session_download_file(
+    State(state): State<AppState>,
+    Path((id, seq)): Path<(Uuid, u64)>,
+    Query(query): Query<DownloadQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let slot = find_session(&state, id).await?;
+    let record = ended_download(&slot, id, seq, query.timeout_ms).await?;
+    let why = match (&record.path, record.state) {
+        (Some(path), _) => {
+            let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
+            let size = file.metadata().await.map_err(unreadable)?.len();
+            let name = utf8_percent_encode(&record.filename, NON_ALPHANUMERIC);
+            let headers = [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (header::CONTENT_LENGTH, size.to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename*=UTF-8''{name}"),
+                ),
+                // A stranger's file: nothing is to take it for a page of this server.
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ];
+            return Ok((headers, Body::from_stream(chunks(file))));
+        }
+        (None, DownloadState::Refused) => {
+            "was refused: open the session with `\"downloads\": \"save\"` to keep files"
+        }
+        (None, DownloadState::TooLarge) => {
+            "was stopped: it is more than the session has room for (--max-session-files-mb)"
+        }
+        (None, DownloadState::Deleted) => "was deleted",
+        (None, _) => "was broken off",
+    };
+    Err(api_error(
+        StatusCode::CONFLICT,
+        format!("download {seq} (`{}`) {why}", record.filename),
+    ))
+}
+
+fn chunks(file: tokio::fs::File) -> impl Stream<Item = std::io::Result<Vec<u8>>> {
+    futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut chunk = vec![0; 64 * 1024];
+        let read = file.read(&mut chunk).await?;
+        chunk.truncate(read);
+        Ok((read > 0).then_some((chunk, file)))
+    })
+}
+
+/// Stops a download, or removes its file.
+async fn delete_session_download(
+    State(state): State<AppState>,
+    Path((id, seq)): Path<(Uuid, u64)>,
+) -> Result<StatusCode, ApiError> {
+    let guard = lock_session(&state, id).await?;
+    let result = guard.run(guard.handle().delete_download(seq)).await;
+    if settle(&state, id, guard, result).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("session {id} has no download {seq}"),
+        ))
+    }
+}
+
+#[derive(Serialize)]
+struct FilesResponse {
+    files: Vec<HandedFile>,
+}
+
+/// The files the session was handed.
+async fn session_files(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<FilesResponse>, ApiError> {
+    let slot = find_session(&state, id).await?;
+    Ok(Json(FilesResponse {
+        files: slot.info.files.handed(),
+    }))
+}
+
+fn file_error(err: FileError) -> ApiError {
+    let status = match err {
+        FileError::BadName(_) => StatusCode::BAD_REQUEST,
+        FileError::NoRoom(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        FileError::Closed => StatusCode::GONE,
+        FileError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    api_error(status, err.to_string())
+}
+
+/// Hands the session a file, the body of the request, to give to pages later. Does not
+/// wait for an operation running on the session.
+async fn hand_session_file(
+    State(state): State<AppState>,
+    Path((id, name)): Path<(Uuid, String)>,
+    body: Body,
+) -> Result<(StatusCode, Json<HandedFile>), ApiError> {
+    let slot = find_session(&state, id).await?;
+    let mut incoming = slot.info.files.receive(&name).map_err(file_error)?;
+    let mut body = body.into_data_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|err| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                format!("the file did not arrive whole: {err}"),
+            )
+        })?;
+        slot.touch();
+        incoming.write(&chunk).await.map_err(file_error)?;
+    }
+    let file = incoming.finish().await.map_err(file_error)?;
+    Ok((StatusCode::CREATED, Json(file)))
+}
+
+/// Removes a file the session was handed.
+async fn delete_session_file(
+    State(state): State<AppState>,
+    Path((id, name)): Path<(Uuid, String)>,
+) -> Result<StatusCode, ApiError> {
+    let slot = find_session(&state, id).await?;
+    if slot.info.files.remove(&name).map_err(file_error)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("session {id} was handed no file `{name}`"),
+        ))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1432,6 +1766,11 @@ enum ElementAction {
     Select {
         options: Vec<String>,
     },
+    /// Gives files to a field, or to what opens a file chooser when clicked. Each is one
+    /// the session was handed, or one under the upload root.
+    Upload {
+        files: Vec<String>,
+    },
     Wait {
         #[serde(default)]
         state: ElementState,
@@ -1463,6 +1802,19 @@ async fn element_session(
         }
     };
     let guard = lock_session(&state, id).await?;
+    let mut uploads = Vec::new();
+    if let ElementAction::Upload { files } = &body.action {
+        for name in files {
+            let file = match guard.slot.info.files.path_of(name) {
+                Some(file) => file,
+                None => state
+                    .access
+                    .resolve_upload(name)
+                    .map_err(|reason| api_error(StatusCode::BAD_REQUEST, reason))?,
+            };
+            uploads.push(file);
+        }
+    }
     let handle = guard.handle();
     let operation = async {
         let page = handle.page(at.page.as_deref()).await?;
@@ -1481,6 +1833,7 @@ async fn element_session(
             ElementAction::Select { options } => {
                 page.select_options(&target, &options, timeout).await
             }
+            ElementAction::Upload { .. } => page.upload_files(&target, &uploads, timeout).await,
             ElementAction::Wait { state } => page.wait_for_element(&target, state, timeout).await,
         }
     };

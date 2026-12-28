@@ -16,13 +16,14 @@ mod common;
 
 use std::io::Write as _;
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use common::{
-    Agent, FakeProxy, MCP_VERSION, Origin, Server, dead_end, eventually, http, png_size,
+    Agent, FakeProxy, MCP_VERSION, Origin, Response, Server, dead_end, eventually, http, png_size,
     tool_error, tool_json, tool_text, with_mcp_meta,
 };
 use serde_json::{Value, json};
@@ -3357,4 +3358,408 @@ fn mcp_over_http_and_the_api_are_two_faces_of_the_same_sessions() {
         server.request("GET", "/v1/sessions", None).json(),
         json!([])
     );
+}
+
+/// The files in the temporary directories the server made for its sessions.
+fn session_files(server: &Server) -> Vec<String> {
+    fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                walk(&entry.path(), found);
+            } else {
+                found.push(entry.path().display().to_string());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(server.tmp.path()).unwrap().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("guise-files-")
+        {
+            found.push(entry.path().display().to_string());
+            walk(&entry.path(), &mut found);
+        }
+    }
+    found
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn what_pages_download_is_kept_until_the_session_ends() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    // Two sessions in one browser, which tells about the downloads of both alike.
+    let server = Server::with_browser(&["--isolation", "shared", "--max-session-files-mb", "1"]);
+    let saving =
+        json!({ "generate_options": { "seed": 1, "platform": "windows" }, "downloads": "save" });
+    let (id, created) = server.open(saving);
+    assert_eq!(created["downloads"], "save");
+    let (other, created) = server.open(windows(1));
+    assert_eq!(created["downloads"], "refuse");
+    for session in [&id, &other] {
+        assert_eq!(server.navigate(session, &origin.url("/depot")).status, 200);
+    }
+    assert_eq!(server.download(&id, "").json(), json!({ "downloads": [] }));
+    let click = |session: &str, selector: &str| {
+        server.on_element(session, json!({ "action": "click", "selector": selector }))
+    };
+
+    // Whatever a page does to start one: a link, a tab, a file made by a script, a frame
+    // from another site, and the address itself.
+    let annex = server
+        .frames(&id, None)
+        .iter()
+        .find(|f| f["name"] == "annex")
+        .unwrap()["frame_id"]
+        .clone();
+    click(&id, "#report");
+    let first = server.download(&id, "/1?max_chars=100").json();
+    assert_eq!(first["state"], "completed");
+    assert_eq!(first["filename"], "résumé_.._x.csv");
+    assert_eq!(first["url"], origin.url("/report"));
+    assert_eq!(
+        (&first["received_bytes"], &first["total_bytes"]),
+        (&json!(5), &json!(5))
+    );
+    assert_eq!(
+        (&first["text"], &first["truncated"]),
+        (&json!("é,1\n"), &json!(false))
+    );
+    let path = PathBuf::from(first["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "é,1\n");
+    let cut = server.download(&id, "/1?max_chars=1").json();
+    assert_eq!(
+        (&cut["text"], &cut["truncated"]),
+        (&json!("é"), &json!(true))
+    );
+
+    let file = server.download(&id, "/1/file");
+    assert_eq!((file.status, file.text()), (200, "é,1\n".to_string()));
+    assert_eq!(file.headers["content-type"], "application/octet-stream");
+    assert_eq!(
+        file.headers["content-disposition"],
+        "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%5F%2E%2E%5Fx%2Ecsv"
+    );
+
+    click(&id, "#tab");
+    assert_eq!(
+        server.download(&id, "/2").json()["filename"],
+        "résumé_.._x.csv"
+    );
+    click(&id, "#made");
+    let made = server.download(&id, "/3/file");
+    assert_eq!(made.text(), "made here");
+    server.on_element(
+        &id,
+        json!({ "action": "click", "selector": "#inner", "frame": annex }),
+    );
+    assert_eq!(
+        server.download(&id, "/4").json()["url"],
+        origin.url_on_localhost("/report")
+    );
+    let there = server.navigate(&id, &origin.url("/report"));
+    assert_eq!(there.json()["outcome"], "download");
+    assert_eq!(server.download(&id, "/5").json()["state"], "completed");
+
+    // What takes more room than there is, is stopped, whether that is known or not.
+    for (selector, seq) in [("#big", 6), ("#endless", 7)] {
+        let started = Instant::now();
+        click(&id, selector);
+        let stopped = server.download(&id, &format!("/{seq}")).json();
+        assert_eq!(stopped["state"], "too_large", "{stopped}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let refused = server.download(&id, &format!("/{seq}/file"));
+        assert_eq!(refused.status, 409);
+        assert!(
+            refused
+                .error()
+                .contains("more than the session has room for")
+        );
+    }
+    // One that is running can be waited for in vain, and stopped.
+    click(&id, "#endless");
+    let waiting = server.download(&id, "/8?timeout_ms=100");
+    assert_eq!(waiting.status, 504);
+    assert!(
+        waiting.error().contains("has not ended within 100 ms"),
+        "{}",
+        waiting.error()
+    );
+    let delete = |seq: u32| {
+        server
+            .request(
+                "DELETE",
+                &format!("/v1/sessions/{id}/downloads/{seq}"),
+                None,
+            )
+            .status
+    };
+    assert_eq!((delete(8), delete(1), delete(99)), (204, 204, 404));
+    assert_eq!(server.download(&id, "/8").json()["state"], "deleted");
+    assert_eq!(server.download(&id, "/1").json()["state"], "deleted");
+    assert_eq!(server.download(&id, "/1/file").status, 409);
+    assert!(!path.exists());
+    assert!(
+        eventually(Duration::from_secs(5), || session_files(&server)
+            .iter()
+            .all(|f| !f.contains("crdownload"))),
+        "{:?}",
+        session_files(&server)
+    );
+    let never = server.download(&id, "/9?timeout_ms=100");
+    assert_eq!(never.status, 504);
+    assert!(never.error().contains("no download 9 has begun"));
+    assert_eq!(server.download(&id, "/0").status, 404);
+
+    // The other session has had none of these. What it wants is refused, and told.
+    assert_eq!(
+        server.download(&other, "").json(),
+        json!({ "downloads": [] })
+    );
+    click(&other, "#report");
+    let refused = server.download(&other, "/1").json();
+    assert_eq!(
+        (&refused["state"], refused.get("path")),
+        (&json!("refused"), None)
+    );
+    let no_file = server.download(&other, "/1/file");
+    assert_eq!(no_file.status, 409);
+    assert!(no_file.error().contains("\"downloads\": \"save\""));
+    assert_eq!(
+        server.download(&id, "").json()["downloads"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+
+    assert!(!session_files(&server).is_empty());
+    server.close(&id);
+    assert_eq!(session_files(&server), [""; 0]);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn pages_are_given_files() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("cv")).unwrap();
+    std::fs::write(root.path().join("cv/me.txt"), "from the root").unwrap();
+    let server = Server::with_browser(&["--upload-root", root.path().to_str().unwrap()]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/depot")).status, 200);
+
+    for (name, content) in [("a.txt", "one"), ("r%C3%A9sum%C3%A9%202.txt", "two")] {
+        let handed = server.hand(&id, name, content.as_bytes());
+        assert_eq!((handed.status, &handed.json()["size"]), (201, &json!(3)));
+    }
+    let listed = server.request("GET", &format!("/v1/sessions/{id}/files"), None);
+    assert_eq!(listed.json()["files"][1]["name"], "résumé 2.txt");
+
+    let give = |selector: &str, files: &[&str]| {
+        server.element(
+            &id,
+            json!({ "action": "upload", "selector": selector, "files": files, "timeout_ms": 2000 }),
+        )
+    };
+    let log = |frame: Option<&str>| -> Vec<String> {
+        let log = server.eval_in(
+            &id,
+            None,
+            frame,
+            "document.documentElement.dataset.log || '[]'",
+        );
+        serde_json::from_str(log.as_str().unwrap()).unwrap()
+    };
+    let mut seen = 0;
+    let mut told = |given: Response, expected: &[&str]| {
+        assert_eq!(given.status, 200, "{}", given.text());
+        assert!(eventually(Duration::from_secs(3), || log(None).len()
+            >= seen + expected.len()));
+        assert_eq!(log(None)[seen..], *expected);
+        seen += expected.len();
+    };
+
+    // A field that can be clicked is; the page hears of the files as from a person, who
+    // takes a moment to find one.
+    server.eval(
+        &id,
+        "{ const field = document.getElementById('one'); let at; \
+           field.addEventListener('click', () => at = performance.now(), { once: true }); \
+           field.addEventListener('change', () => \
+             document.documentElement.dataset.took = performance.now() - at, { once: true }); } 0",
+    );
+    let given = give("#one", &["a.txt"]);
+    assert_eq!(given.json()["chosen"], json!(["a.txt"]));
+    told(
+        given,
+        &[
+            "one click true",
+            "one input true a.txt",
+            "one change true a.txt one",
+        ],
+    );
+    let took = server.eval(&id, "Number(document.documentElement.dataset.took)");
+    let took = took.as_f64().unwrap();
+    assert!((700.0..5_000.0).contains(&took), "{took}");
+    // A label or a button leads to a field that is hidden, or in no page at all. Nobody
+    // has clicked a field that a script or a label clicked.
+    told(
+        give("#styled", &["a.txt", "résumé 2.txt"]),
+        &[
+            "many click true",
+            "many input true a.txt,résumé 2.txt",
+            "many change true a.txt,résumé 2.txt one,two",
+        ],
+    );
+    told(
+        give("#fresh", &["a.txt"]),
+        &[
+            "loose click false",
+            "loose input true a.txt",
+            "loose change true a.txt one",
+        ],
+    );
+    told(
+        give("#later", &["cv/me.txt"]),
+        &[
+            "loose click false",
+            "loose input true me.txt",
+            "loose change true me.txt from the root",
+        ],
+    );
+    // Named itself, a hidden field is given them directly, and so is one that something
+    // lies on, or that opens no chooser.
+    told(
+        give("#many", &["a.txt"]),
+        &["many input true a.txt", "many change true a.txt one"],
+    );
+    told(
+        give("#under", &["a.txt"]),
+        &["under input true a.txt", "under change true a.txt one"],
+    );
+    told(
+        give("#stubborn", &["a.txt"]),
+        &[
+            "stubborn click true",
+            "stubborn input true a.txt",
+            "stubborn change true a.txt one",
+        ],
+    );
+
+    for (refused, status, why) in [
+        (
+            give("#one", &["a.txt", "résumé 2.txt"]),
+            400,
+            "takes one file, not 2",
+        ),
+        (
+            give("#fresh", &["a.txt", "résumé 2.txt"]),
+            400,
+            "takes one file, not 2",
+        ),
+        (give("#one", &[]), 400, "was given no file"),
+        (give("#folder", &["a.txt"]), 400, "a whole folder"),
+        (give("#off", &["a.txt"]), 504, "it is disabled"),
+        (give("#nothing", &["a.txt"]), 504, "opened no file chooser"),
+        (give("#one", &["../secret"]), 400, "inside the upload root"),
+        (
+            give("#one", &["nowhere"]),
+            400,
+            "was handed no file `nowhere`",
+        ),
+        (
+            server.element(
+                &id,
+                json!({ "action": "fill", "selector": "#one", "text": "x" }),
+            ),
+            400,
+            "`upload`",
+        ),
+    ] {
+        assert_eq!(refused.status, status, "{why}: {}", refused.text());
+        assert!(refused.error().contains(why), "{why}: {}", refused.error());
+    }
+
+    // In a frame of another site, by its number.
+    let numbers = server.snapshot(&id, None, "");
+    let there = numbered(&numbers, "There");
+    let given = server.element(
+        &id,
+        json!({ "action": "upload", "ref": there, "files": ["a.txt"] }),
+    );
+    assert_eq!(given.status, 200, "{}", given.text());
+    let annex = server
+        .frames(&id, None)
+        .iter()
+        .find(|f| f["name"] == "annex")
+        .unwrap()["frame_id"]
+        .clone();
+    assert!(eventually(Duration::from_secs(3), || log(annex.as_str())
+        .len()
+        == 3));
+    assert_eq!(log(annex.as_str())[2], "there change true a.txt one");
+
+    // Choosers are the browser's again: without anyone to answer it, one is cancelled.
+    // What a page then hears depends on the version: `cancel`, or that no file is left.
+    server.on_element(&id, json!({ "action": "click", "selector": "#one" }));
+    let cancelled =
+        |noted: &String| noted.starts_with("one cancel true") || noted == "one change true";
+    assert!(
+        eventually(Duration::from_secs(3), || log(None).iter().any(cancelled)),
+        "{:?}",
+        log(None)
+    );
+
+    let removed = server.request("DELETE", &format!("/v1/sessions/{id}/files/a.txt"), None);
+    assert_eq!(removed.status, 204);
+    assert_eq!(give("#one", &["a.txt"]).status, 400);
+    server.close(&id);
+    assert_eq!(session_files(&server), [""; 0]);
+    assert!(root.path().join("cv/me.txt").exists());
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_agent_downloads_a_file_and_hands_one_in() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let mut agent = Agent::with_browser(&[]);
+    let opened = tool_json(&agent.call("session_open", json!({ "seed": 1, "downloads": "save" })));
+    assert_eq!(opened["downloads"], "save");
+    let id = opened["session_id"].clone();
+    agent.call(
+        "navigate",
+        json!({ "session_id": id, "url": origin.url("/depot") }),
+    );
+    agent.call("click", json!({ "session_id": id, "selector": "#report" }));
+    let got = tool_json(&agent.call("download_get", json!({ "session_id": id, "seq": 1 })));
+    assert_eq!(
+        (&got["state"], &got["text"]),
+        (&json!("completed"), &json!("é,1\n"))
+    );
+    let listed = tool_json(&agent.call("download_list", json!({ "session_id": id })));
+    assert_eq!(listed["downloads"][0]["path"], got["path"]);
+
+    agent.call(
+        "file_put",
+        json!({ "session_id": id, "name": "answer.txt", "text": "forty-two" }),
+    );
+    let given = agent.call(
+        "upload_file",
+        json!({ "session_id": id, "selector": "#styled", "files": ["answer.txt"] }),
+    );
+    assert_eq!(tool_json(&given)["chosen"], json!(["answer.txt"]));
+    let read = agent.call(
+        "evaluate",
+        json!({ "session_id": id, "expression": "document.querySelector('#many').files[0].text()" }),
+    );
+    assert!(tool_text(&read).contains("forty-two"), "{read}");
+    let path = PathBuf::from(got["path"].as_str().unwrap());
+    assert!(path.exists());
+    assert_eq!(agent.close(), Some(0));
+    assert!(!path.exists());
 }
