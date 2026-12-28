@@ -17,7 +17,7 @@ use guise_proxy::{
     ExitLocation, ExitLocator, LocalProxyBridge, ProxyPolicy, TlsTrust, UpstreamProxy,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -226,6 +226,9 @@ struct PoolInner {
     /// Signalled whenever capacity may have changed: a worker was registered or removed,
     /// a context slot was released, or a launch finished.
     changed: Notify,
+    /// Turns `true` when the pool is shut down. A browser that is just being started is
+    /// given up at that point.
+    stopping: watch::Sender<bool>,
     waiting_requests: AtomicUsize,
     total_sessions_created: AtomicU64,
     profile_dirs: ProfileDirSet,
@@ -300,6 +303,7 @@ impl BrowserPool {
                 }),
                 concurrency_sem: Arc::new(Semaphore::new(max_concurrency)),
                 changed: Notify::new(),
+                stopping: watch::Sender::new(false),
                 waiting_requests: AtomicUsize::new(0),
                 total_sessions_created: AtomicU64::new(0),
                 profile_dirs: ProfileDirSet::default(),
@@ -429,7 +433,20 @@ impl BrowserPool {
                     setup: Vec::new(),
                 },
             };
-            pool.open_session(session, permit, deadline).await
+            let files = SessionFiles::new(pool.inner.config.max_session_file_bytes);
+            let opened = pool.open_session(session, files.clone(), deadline).await;
+            match opened {
+                Ok(mut handle) => {
+                    handle.permit = Some(permit);
+                    Ok(handle)
+                }
+                Err(err) => {
+                    files.discard().await;
+                    // Last, as when a session is closed: this is what `settled` waits for.
+                    drop(permit);
+                    Err(err)
+                }
+            }
         });
         match setup.await {
             Ok(result) => result,
@@ -547,7 +564,7 @@ impl BrowserPool {
     async fn open_session(
         &self,
         session: SessionSetup,
-        permit: OwnedSemaphorePermit,
+        files: SessionFiles,
         deadline: Instant,
     ) -> Result<SessionHandle, PoolError> {
         let SessionSetup {
@@ -567,8 +584,6 @@ impl BrowserPool {
             None => None,
         };
         let persistent = dir_lease.is_some();
-        // Goes by itself if the setup fails further on.
-        let files = SessionFiles::new(self.inner.config.max_session_file_bytes);
         if downloads == DownloadPolicy::Save {
             page_rules.downloads = Some(DownloadDir {
                 path: files.downloads()?,
@@ -728,7 +743,7 @@ impl BrowserPool {
             blocked_resources,
             proxy_bridge,
             pool: self.clone(),
-            permit: Some(permit),
+            permit: None,
             closed: false,
         })
     }
@@ -841,9 +856,24 @@ impl BrowserPool {
             single_identity: dedicated,
             ..Default::default()
         };
-        let launch_res = BrowserInstance::launch(profile.clone(), &launch_cfg).await;
+        let mut stopping = self.inner.stopping.subscribe();
+        let stop = async {
+            // The sender lives as long as the pool, so this cannot fail.
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+        };
+        let launch_res = BrowserInstance::launch_unless(profile.clone(), &launch_cfg, stop).await;
 
         let mut state = self.inner.state.lock().await;
+        let launch_res = match launch_res {
+            // It came up just as the pool was shut down, which waits for it to be gone.
+            Ok(instance) if state.closed => {
+                drop(state);
+                instance.shutdown().await;
+                state = self.inner.state.lock().await;
+                Err(PoolError::PoolClosed)
+            }
+            launch_res => launch_res,
+        };
         state.spawning_browsers = state.spawning_browsers.saturating_sub(1);
         if !dedicated
             && let Some(pos) = state
@@ -862,12 +892,6 @@ impl BrowserPool {
                 return Err(err);
             }
         };
-
-        if state.closed {
-            drop(state);
-            instance.shutdown().await;
-            return Err(PoolError::PoolClosed);
-        }
 
         let picked = PickedBrowser {
             id: Uuid::new_v4(),
@@ -1011,13 +1035,17 @@ impl BrowserPool {
     }
 
     /// Stops the pool: queued and future `acquire` calls fail with `PoolError::PoolClosed`,
-    /// and every Chromium worker is terminated.
+    /// and every Chromium worker is terminated, also one that is still starting.
+    ///
+    /// Sessions that were open keep what they hold besides their browser until they are
+    /// closed; [`settled`](Self::settled) tells when that is done.
     pub async fn shutdown(&self) {
         let drained: Vec<ManagedBrowser> = {
             let mut state = self.inner.state.lock().await;
             state.closed = true;
             state.browsers.drain().map(|(_, v)| v).collect()
         };
+        self.inner.stopping.send_replace(true);
         self.inner.concurrency_sem.close();
         self.inner.changed.notify_waiters();
         // Side by side: a browser with a persistent profile takes a moment to exit cleanly,
@@ -1032,6 +1060,35 @@ impl BrowserPool {
         for stop in stops {
             let _ = stop.await;
         }
+        loop {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.inner.state.lock().await.spawning_browsers == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Waits until nothing is left of any session: neither one that is open nor one that
+    /// is being set up or taken down, with its files and its proxy listener. Returns
+    /// `false` if that is not so within `timeout`.
+    ///
+    /// For a process that is about to exit, after [`shutdown`](Self::shutdown): what is
+    /// done in the background ends with the process, wherever it has got to.
+    pub async fn settled(&self, timeout: Duration) -> bool {
+        let config = &self.inner.config;
+        let slots = config.max_browsers * config.max_contexts_per_browser;
+        // Each of them holds a permit until its last trace is gone.
+        let deadline = Instant::now() + timeout;
+        while self.inner.concurrency_sem.available_permits() < slots {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        true
     }
 }
 
@@ -1538,6 +1595,18 @@ mod tests {
         assert!(matches!(err, PoolError::IncoherentProfile(_)));
     }
 
+    /// A request with nothing left open that the pool would first look for a browser on
+    /// this machine for, to ask it.
+    fn without_asking_the_browser() -> SessionRequest {
+        SessionRequest {
+            generate_options: GenerateOptions {
+                chromium_version: Some("148.0.7778.215".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn acquire_times_out_with_capacity_error_when_pool_is_full() {
         let pool = BrowserPool::new(PoolConfig {
@@ -1553,7 +1622,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let err = pool
-            .acquire(SessionRequest::default())
+            .acquire(without_asking_the_browser())
             .await
             .err()
             .expect("a full pool must not hand out a session");
@@ -1577,7 +1646,7 @@ mod tests {
 
         let queued = {
             let pool = pool.clone();
-            tokio::spawn(async move { pool.acquire(SessionRequest::default()).await })
+            tokio::spawn(async move { pool.acquire(without_asking_the_browser()).await })
         };
         while pool.stats().await.waiting_requests == 0 {
             tokio::task::yield_now().await;
@@ -1592,7 +1661,7 @@ mod tests {
 
         drop(held);
         let later_err = pool
-            .acquire(SessionRequest::default())
+            .acquire(without_asking_the_browser())
             .await
             .err()
             .expect("acquire after shutdown fails");

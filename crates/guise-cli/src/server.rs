@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -22,8 +22,8 @@ use guise_cdp::{
     SnapshotOptions, WaitUntil,
 };
 use guise_pool::{
-    BrowserKind, BrowserPool, FileError, HandedFile, IsolationMode, PoolStats, SessionFiles,
-    SessionHandle, SessionRequest,
+    BrowserKind, BrowserPool, FileError, HandedFile, IsolationMode, PoolError, PoolStats,
+    SessionFiles, SessionHandle, SessionRequest,
 };
 use guise_profile::{
     CoherenceIssue, FingerprintProfile, GenerateOptions, Platform, ProfileGenerator,
@@ -33,7 +33,7 @@ use guise_proxy::{ExitLocation, ProxyMetrics, ProxyMetricsSnapshot, ProxyPolicy,
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot, watch};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -42,6 +42,14 @@ use crate::mcp::{self, McpServer};
 
 /// How often idle and dead sessions are looked for.
 const REAP_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long the last traces of the sessions (their files, for one) are given to go when
+/// the process stops.
+const SETTLE_TIME: Duration = Duration::from_secs(10);
+
+/// How long a client is waited for when everything else has stopped: to send the rest of
+/// its request, or to take the rest of its answer.
+const PARTING_TIME: Duration = Duration::from_secs(3);
 
 /// Longest navigation, or wait for an element, a request may ask for. A session is busy
 /// for the whole wait.
@@ -151,10 +159,7 @@ impl SessionSlot {
             tokio::select! {
                 biased;
                 done = &mut what => return Ok(Some(done)),
-                () = self.closing() => return Err(api_error(
-                    StatusCode::GONE,
-                    format!("session {id} was closed while this request was running"),
-                )),
+                () = self.closing() => return Err(closed_meanwhile(id)),
                 () = &mut deadline => return Ok(None),
                 _ = active.tick() => self.touch(),
             }
@@ -222,6 +227,9 @@ impl Drop for SessionGuard {
 pub struct AppState {
     pool: BrowserPool,
     sessions: Arc<Mutex<HashMap<Uuid, Arc<SessionSlot>>>>,
+    /// Set once no session may be added to `sessions` any more. Read and written while
+    /// that is locked.
+    stopping: Arc<AtomicBool>,
     session_idle_ttl: Duration,
     access: Arc<AccessPolicy>,
 }
@@ -231,14 +239,24 @@ impl AppState {
         Self {
             pool,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            stopping: Arc::default(),
             session_idle_ttl,
             access: Arc::new(access),
         }
     }
 
+    /// Closes every session and stops every browser. Whatever runs on a session, or waits
+    /// for something to happen in it, is told so and gives up. When this returns, nothing
+    /// of them is left on the machine.
     pub async fn shutdown_all(&self) {
-        // Stop the pool first: queued creates fail right away and the browsers are killed,
-        // so in-flight operations return instead of holding their session until they finish.
+        {
+            let sessions = self.sessions.lock().await;
+            self.stopping.store(true, Ordering::Relaxed);
+            for slot in sessions.values() {
+                slot.begin_close();
+            }
+        }
+        // Queued creates fail right away, and those whose browser is just starting too.
         self.pool.shutdown().await;
 
         let entries: Vec<Arc<SessionSlot>> = {
@@ -250,6 +268,9 @@ impl AppState {
             if let Some(handle) = handle {
                 handle.close().await;
             }
+        }
+        if !self.pool.settled(SETTLE_TIME).await {
+            warn!("some sessions could not be cleaned up after within {SETTLE_TIME:?}");
         }
     }
 
@@ -282,6 +303,8 @@ impl AppState {
 
             let handle = guard.take();
             drop(guard);
+            // Someone may be waiting for a download, or handing over a file.
+            slot.begin_close();
             self.sessions.lock().await.remove(&id);
             if dead {
                 warn!(session_id = %id, "closing session whose browser is gone");
@@ -513,7 +536,8 @@ pub async fn run_server(
     });
 
     let shutdown_state = state.clone();
-    let serve_result = axum::serve(listener, app)
+    let (all_closed, everything_closed) = oneshot::channel();
+    let serving = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let signal = shutdown_signal().await;
             info!(
@@ -521,9 +545,24 @@ pub async fn run_server(
                 "received shutdown signal, closing browser sessions..."
             );
             shutdown_state.shutdown_all().await;
+            let _ = all_closed.send(());
         })
-        .await
-        .map_err(|e| format!("server error: {e}"));
+        .into_future();
+    // The server waits for every request it has taken on, and one ends only when its
+    // client has sent the whole of it and taken the whole answer.
+    let out_of_patience = async {
+        if everything_closed.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(PARTING_TIME).await;
+    };
+    let serve_result = tokio::select! {
+        served = serving => served.map_err(|e| format!("server error: {e}")),
+        () = out_of_patience => {
+            warn!("leaving clients behind that did not finish within {PARTING_TIME:?}");
+            Ok(())
+        }
+    };
 
     reaper_task.abort();
     serve_result
@@ -566,7 +605,8 @@ pub async fn run_mcp_stdio(pool: BrowserPool, session_idle_ttl: Duration, access
     state.shutdown_all().await;
 }
 
-/// Resolves on the first request to stop: Ctrl-C, or on Unix also SIGTERM (`kill`,
+/// Resolves on the first request to stop: Ctrl-C, on Windows also Ctrl-Break (which can be
+/// sent to one process, unlike Ctrl-C), and on Unix also SIGTERM (`kill`,
 /// `docker stop`, systemd) and SIGHUP (the controlling terminal went away). Without a
 /// handler those two end the process immediately and leave the browsers running.
 async fn shutdown_signal() -> &'static str {
@@ -595,7 +635,22 @@ async fn shutdown_signal() -> &'static str {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        let on_ctrl_break = async {
+            match ctrl_break.as_mut() {
+                Some(stream) => stream.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "Ctrl-C",
+            _ = on_ctrl_break => "Ctrl-Break",
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
         "Ctrl-C"
@@ -816,21 +871,16 @@ async fn create_session(
         .map_err(|e| {
             error!("failed to acquire session: {e}");
             let status = match e {
-                guise_pool::PoolError::IncoherentProfile(_)
-                | guise_pool::PoolError::InvalidGenerateOptions(_)
-                | guise_pool::PoolError::UnsupportedBrowser { .. }
-                | guise_pool::PoolError::ProfileDirUnusable { .. }
-                | guise_pool::PoolError::Cdp(CdpError::InvalidOverride { .. }) => {
-                    StatusCode::BAD_REQUEST
-                }
-                guise_pool::PoolError::Capacity(_) | guise_pool::PoolError::PoolClosed => {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
-                guise_pool::PoolError::ProfileDirInUse(_) => StatusCode::CONFLICT,
+                PoolError::IncoherentProfile(_)
+                | PoolError::InvalidGenerateOptions(_)
+                | PoolError::UnsupportedBrowser { .. }
+                | PoolError::ProfileDirUnusable { .. }
+                | PoolError::Cdp(CdpError::InvalidOverride { .. }) => StatusCode::BAD_REQUEST,
+                PoolError::Capacity(_) | PoolError::PoolClosed => StatusCode::SERVICE_UNAVAILABLE,
+                PoolError::ProfileDirInUse(_) => StatusCode::CONFLICT,
                 // Neither the request nor this server is at fault: the proxy or the
                 // lookup service did not do its part.
-                guise_pool::PoolError::ExitLookup(_)
-                | guise_pool::PoolError::ExitUnknown { .. } => StatusCode::BAD_GATEWAY,
+                PoolError::ExitLookup(_) | PoolError::ExitUnknown { .. } => StatusCode::BAD_GATEWAY,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, Json(ErrorBody::new(e.to_string())))
@@ -850,13 +900,18 @@ async fn create_session(
         profile: handle.profile().clone(),
     };
 
-    state
-        .sessions
-        .lock()
-        .await
-        .insert(handle.id, Arc::new(SessionSlot::new(handle)));
-
-    Ok((StatusCode::CREATED, Json(resp)))
+    {
+        let mut sessions = state.sessions.lock().await;
+        if !state.stopping.load(Ordering::Relaxed) {
+            sessions.insert(handle.id, Arc::new(SessionSlot::new(handle)));
+            return Ok((StatusCode::CREATED, Json(resp)));
+        }
+    }
+    handle.close().await;
+    Err(api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        PoolError::PoolClosed.to_string(),
+    ))
 }
 
 /// The page a request is about: `/v1/sessions/{id}/...` is the page the session started
@@ -893,6 +948,13 @@ impl<S: Send + Sync> FromRequestParts<S> for OnPage {
 
 fn api_error(status: StatusCode, error: String) -> ApiError {
     (status, Json(ErrorBody::new(error)))
+}
+
+fn closed_meanwhile(id: Uuid) -> ApiError {
+    api_error(
+        StatusCode::GONE,
+        format!("session {id} was closed while this request was running"),
+    )
 }
 
 /// An open session, for what does not take an operation on it.
@@ -936,10 +998,7 @@ async fn settle<T>(
         Err(OperationError::SessionClosing) => {
             // Released at once: the request closing the session is waiting for it.
             drop(guard);
-            return Err(api_error(
-                StatusCode::GONE,
-                format!("session {id} was closed while this request was running"),
-            ));
+            return Err(closed_meanwhile(id));
         }
     };
     // The request itself was wrong; the browser did nothing.
@@ -976,6 +1035,7 @@ async fn settle<T>(
     }
 
     let handle = guard.take_handle();
+    guard.slot.begin_close();
     drop(guard);
     state.sessions.lock().await.remove(&id);
     warn!(session_id = %id, "closing session whose browser is gone: {err}");
@@ -1569,7 +1629,15 @@ async fn hand_session_file(
     let slot = find_session(&state, id).await?;
     let mut incoming = slot.info.files.receive(&name).map_err(file_error)?;
     let mut body = body.into_data_stream();
-    while let Some(chunk) = body.next().await {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            // Without this a client that stops sending would keep the request, and with
+            // it the server, from ending.
+            () = slot.closing() => return Err(closed_meanwhile(id)),
+            chunk = body.next() => chunk,
+        };
+        let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|err| {
             api_error(
                 StatusCode::BAD_REQUEST,

@@ -14,7 +14,7 @@
 
 mod common;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(unix)]
+use common::kill_at_once;
 use common::{
     Agent, FakeProxy, MCP_VERSION, Origin, Response, Server, dead_end, eventually, http, png_size,
     tool_error, tool_json, tool_text, with_mcp_meta,
@@ -4177,3 +4179,259 @@ fn an_agent_downloads_a_file_and_hands_one_in() {
     assert_eq!(agent.close(), Some(0));
     assert!(!path.exists());
 }
+
+/// Asks for something that takes as long as it is let, and tells how it ended and when.
+fn in_the_background(
+    server: &Server,
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+) -> std::thread::JoinHandle<(Response, Instant)> {
+    let addr = server.addr;
+    std::thread::spawn(move || {
+        let body = body.map(|body| body.to_string().into_bytes());
+        let headers = [("Content-Type", "application/json")];
+        let within = Duration::from_secs(60);
+        let answer = http(addr, method, &path, &headers, body.as_deref(), within);
+        (answer.expect("an answer"), Instant::now())
+    })
+}
+
+/// Begins to hand a session a file and stops half-way.
+fn stalled_upload(server: &Server, session: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(server.addr).expect("connect");
+    let head = format!(
+        "PUT /v1/sessions/{session}/files/half HTTP/1.1\r\nHost: {}\r\n\
+         Content-Length: 1000\r\n\r\nhalf",
+        server.addr
+    );
+    stream.write_all(head.as_bytes()).expect("write");
+    stream
+}
+
+/// The status a server has answered with on a connection, or answers with soon.
+fn status_on(mut stream: TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut answer = Vec::new();
+    // The connection may be reset after the answer: the rest of the file was not taken.
+    let mut chunk = [0u8; 1024];
+    while let Ok(read) = stream.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        answer.extend_from_slice(&chunk[..read]);
+    }
+    let answer = String::from_utf8_lossy(&answer);
+    answer.split(' ').nth(1).unwrap_or("no answer").to_string()
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn stopping_does_not_wait_for_what_clients_wait_for() {
+    let _machine = alongside_others();
+    let mut server = Server::with_browser(&[]);
+    let (id, _) = server.open(json!({ "downloads": "save" }));
+    let path = format!("/v1/sessions/{id}/downloads/1?timeout_ms=60000");
+    let waiting = in_the_background(&server, "GET", path, None);
+    let upload = stalled_upload(&server, &id);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!waiting.is_finished());
+
+    let started = Instant::now();
+    assert_eq!(server.stop(), Some(0), "{}", server.log());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(waiting.join().unwrap().0.status, 410);
+    assert_eq!(status_on(upload), "410");
+    let left: Vec<_> = std::fs::read_dir(server.tmp.path())
+        .expect("the directory")
+        .flatten()
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("guise-"))
+        .collect();
+    assert_eq!(left, [""; 0]);
+}
+
+/// How soon after a crash the requests that were waiting have to be answered.
+#[cfg(unix)]
+const SOON: Duration = Duration::from_secs(6);
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_browser_that_crashes_takes_only_its_own_sessions_with_it() {
+    let _machine = alongside_others();
+    for isolation in ["dedicated", "shared"] {
+        // One browser at a time: a new session can only open if the lost one is let go of.
+        let server = Server::with_browser(&["--isolation", isolation, "--max-browsers", "1"]);
+        let (id, _) = server.open(json!({ "downloads": "save" }));
+        let forever = json!({ "expression": "new Promise(() => {})" });
+        let eval = format!("/v1/sessions/{id}/eval");
+        let running = in_the_background(&server, "POST", eval.clone(), Some(forever));
+        let path = format!("/v1/sessions/{id}/downloads/1?timeout_ms=60000");
+        let waiting = in_the_background(&server, "GET", path, None);
+        let upload = stalled_upload(&server, &id);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!running.is_finished() && !waiting.is_finished());
+
+        let browsers = server.browsers();
+        assert_eq!(browsers.len(), 1, "{isolation}");
+        let crashed = Instant::now();
+        kill_at_once(browsers[0]);
+
+        let (answer, at) = running.join().unwrap();
+        assert_eq!(answer.status, 410, "{isolation}: {}", answer.text());
+        assert!(answer.error().contains("is gone"), "{}", answer.error());
+        assert!(at - crashed < SOON, "{isolation}: {:?}", at - crashed);
+        let (answer, at) = waiting.join().unwrap();
+        assert_eq!(answer.status, 410, "{isolation}: {}", answer.text());
+        assert!(at - crashed < SOON, "{isolation}: {:?}", at - crashed);
+        assert_eq!(status_on(upload), "410", "{isolation}");
+
+        let after = server.request("POST", &eval, Some(&json!({ "expression": "1" })));
+        assert_eq!(after.status, 404, "{isolation}: {}", after.text());
+        let listed = server.request("GET", "/v1/sessions", None).json();
+        assert_eq!(listed, json!([]), "{isolation}");
+        let health = server.request("GET", "/health", None).json();
+        assert_eq!(health["pool"]["active_browsers"], 0, "{isolation}");
+        assert_eq!(health["pool"]["active_contexts"], 0, "{isolation}");
+
+        // Its place is free. This one is lost while nobody asks the browser anything;
+        // someone waits for a download, and that needs no browser to answer.
+        let (next, _) = server.open(json!({ "downloads": "save" }));
+        assert_eq!(server.eval(&next, "6 * 7"), 42);
+        let path = format!("/v1/sessions/{next}/downloads/1?timeout_ms=60000");
+        let waiting = in_the_background(&server, "GET", path, None);
+        std::thread::sleep(Duration::from_millis(300));
+        let crashed = Instant::now();
+        kill_at_once(server.browsers()[0]);
+        assert!(
+            eventually(SOON, || {
+                server.request("GET", "/v1/sessions", None).json() == json!([])
+            }),
+            "{isolation}"
+        );
+        assert!(
+            eventually(SOON, || server.profile_dirs().is_empty()),
+            "{isolation}: {:?}",
+            server.profile_dirs()
+        );
+        let (answer, at) = waiting.join().unwrap();
+        assert_eq!(answer.status, 410, "{isolation}: {}", answer.text());
+        assert!(at - crashed < SOON, "{isolation}: {:?}", at - crashed);
+    }
+}
+
+/// What of a page's identity it is told one page at a time.
+const TOLD: &str = "[Intl.DateTimeFormat().resolvedOptions().timeZone, \
+                     new Intl.NumberFormat().format(1234.5), navigator.userAgent, \
+                     navigator.hardwareConcurrency, screen.width, devicePixelRatio]";
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_page_that_crashes_says_so_and_can_be_loaded_again() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    for isolation in ["dedicated", "shared"] {
+        // For the address that crashes a page, which is one of the browser's own.
+        let server = Server::with_browser(&["--isolation", isolation, "--allow-local-urls"]);
+        let (id, _) = server.open(json!({
+            "generate_options": {
+                "seed": 3, "platform": "windows", "locale": "de-DE", "timezone": "Asia/Tokyo"
+            }
+        }));
+        assert_eq!(server.navigate(&id, &origin.url("/hello")).status, 200);
+        let who = server.eval(&id, TOLD);
+        assert_eq!(who[0], "Asia/Tokyo");
+
+        let pages = format!("/v1/sessions/{id}/pages");
+        let opened = server.request("POST", &pages, Some(&json!({})));
+        assert_eq!(opened.status, 201, "{}", opened.text());
+        let other = opened.json()["page_id"].as_str().unwrap().to_string();
+
+        // Whatever the page is asked for from then on fails at once and says why.
+        let says_so = |what: &str, asked: &dyn Fn() -> Response| {
+            let started = Instant::now();
+            let answer = asked();
+            assert_eq!(answer.status, 502, "{isolation}, {what}: {}", answer.text());
+            let why = answer.error();
+            assert!(why.contains("the page has crashed"), "{what}: {why}");
+            assert!(started.elapsed() < SOON_ENOUGH, "{isolation}, {what}");
+        };
+        let ask = |operation: &str, body: Value| {
+            server.request("POST", &Server::on_page(&id, None, operation), Some(&body))
+        };
+        says_so("going there", &|| server.navigate(&id, "chrome://crash"));
+        says_so("eval", &|| ask("eval", json!({ "expression": "1" })));
+        says_so("click", &|| {
+            ask("element", json!({ "action": "click", "selector": "h1" }))
+        });
+        says_so("key", &|| {
+            ask("keyboard", json!({ "action": "press", "key": "Enter" }))
+        });
+        for operation in ["screenshot", "snapshot", "content"] {
+            let path = Server::on_page(&id, None, operation);
+            says_so(operation, &|| server.request("GET", &path, None));
+        }
+
+        // The rest of the session is as it was, and a page that is loaded again is who
+        // it was before.
+        assert_eq!(server.pages(&id).len(), 2);
+        assert_eq!(server.eval_in(&id, Some(&other), None, "6 * 7"), 42);
+        let again = server.go(&id, "reload");
+        assert_eq!(again.status, 200, "{isolation}: {}", again.text());
+        assert_eq!(server.eval(&id, "document.title"), "/hello");
+        assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
+
+        // By its address as well.
+        says_so("going there", &|| server.navigate(&id, "chrome://crash"));
+        assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
+        assert_eq!(server.eval(&id, "document.title"), "/form");
+        assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
+
+        // And by going back.
+        says_so("going there", &|| server.navigate(&id, "chrome://crash"));
+        assert_eq!(server.go(&id, "back").status, 200, "{isolation}");
+        assert_eq!(server.eval(&id, "document.title"), "/hello");
+        assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
+
+        // What the page was busy with when it crashed is not waited for either.
+        #[cfg(unix)]
+        for operation in ["eval", "reload", "navigate"] {
+            assert_eq!(server.navigate(&id, &origin.url("/hello")).status, 200);
+            let body = match operation {
+                "eval" => json!({ "expression": "new Promise(() => {})" }),
+                "navigate" => json!({ "url": origin.url("/slow?ms=20000") }),
+                _ => {
+                    server.eval(&id, "history.replaceState(0, '', '/slow?ms=20000'); 0");
+                    json!({})
+                }
+            };
+            let path = Server::on_page(&id, None, operation);
+            let running = in_the_background(&server, "POST", path, Some(body));
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(!running.is_finished(), "{isolation}, {operation}");
+            let crashed = Instant::now();
+            for renderer in server.renderers() {
+                kill_at_once(renderer);
+            }
+            let (answer, at) = running.join().unwrap();
+            says_so(operation, &|| Response {
+                status: answer.status,
+                headers: answer.headers.clone(),
+                body: answer.body.clone(),
+            });
+            assert!(at - crashed < SOON_ENOUGH, "{isolation}, {operation}");
+        }
+        assert_eq!(server.navigate(&id, &origin.url("/hello")).status, 200);
+        assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
+    }
+}
+
+/// Well below the time a command is given that nobody answers.
+const SOON_ENOUGH: Duration = Duration::from_secs(5);

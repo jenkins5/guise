@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,6 +19,22 @@ use crate::error::CdpError;
 
 /// CDP methods blocked at the transport layer because they expose automation to anti-bot scripts.
 const FORBIDDEN_METHODS: &[&str] = &["Runtime.enable"];
+
+/// What the browser itself answers for a page, whether or not the page's process is alive:
+/// how a page that has crashed is brought back, and what may arrive while it is.
+/// Everything else is passed on to that process and gets no answer without it, or a
+/// meaningless one.
+const ANSWERED_BY_BROWSER: &[&str] = &[
+    "Fetch.continueRequest",
+    "Fetch.enable",
+    "Fetch.failRequest",
+    "Page.bringToFront",
+    "Page.getNavigationHistory",
+    "Page.navigate",
+    "Page.navigateToHistoryEntry",
+    "Page.reload",
+    "Page.stopLoading",
+];
 
 /// Largest CDP message accepted from the browser. Chromium sends each response as one frame,
 /// and the library default of 16 MiB per frame is exceeded by large `Runtime.evaluate`
@@ -59,7 +75,48 @@ struct IncomingError {
     message: String,
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>>>;
+/// The commands that have not been answered, and the sessions that cannot answer any.
+#[derive(Default)]
+struct InFlight {
+    commands: HashMap<u64, Command>,
+    /// Sessions of pages and frames whose process is gone.
+    crashed: HashSet<String>,
+}
+
+struct Command {
+    /// The session it was sent to, if it takes the process of its page to answer it.
+    needs_page: Option<String>,
+    answer: oneshot::Sender<Result<Value, CdpError>>,
+}
+
+impl InFlight {
+    /// Keeps track of which pages have crashed. Every session of a page is told of its
+    /// crash, one that joins it afterwards as well. A command its process was still to
+    /// answer never will be, so it fails now.
+    fn note(&mut self, event: &CdpEvent) {
+        match (event.method.as_str(), &event.session_id) {
+            ("Inspector.targetCrashed", Some(session_id)) => {
+                debug!(session_id, "a page has crashed");
+                let lost = self
+                    .commands
+                    .extract_if(|_, command| command.needs_page.as_ref() == Some(session_id));
+                for (_, command) in lost {
+                    let _ = command.answer.send(Err(CdpError::PageCrashed));
+                }
+                self.crashed.insert(session_id.clone());
+            }
+            ("Inspector.targetReloadedAfterCrash", Some(session_id)) => {
+                self.crashed.remove(session_id);
+            }
+            ("Target.detachedFromTarget", _) => {
+                if let Some(session_id) = event.params["sessionId"].as_str() {
+                    self.crashed.remove(session_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Someone who must not miss certain events (see [`CdpTransport::listen`]).
 struct Listener {
@@ -73,7 +130,7 @@ type Listeners = Arc<std::sync::Mutex<Vec<Listener>>>;
 pub struct CdpTransport {
     next_id: AtomicU64,
     outgoing_tx: mpsc::UnboundedSender<Message>,
-    pending: PendingMap,
+    in_flight: Arc<Mutex<InFlight>>,
     events_tx: broadcast::Sender<CdpEvent>,
     listeners: Listeners,
     io_task: JoinHandle<()>,
@@ -89,12 +146,12 @@ impl CdpTransport {
         let (mut write, mut read) = ws_stream.split();
 
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let in_flight = Arc::<Mutex<InFlight>>::default();
         let (events_tx, _) = broadcast::channel(512);
 
         let listeners = Listeners::default();
 
-        let pending_reader = Arc::clone(&pending);
+        let in_flight_reader = Arc::clone(&in_flight);
         let events_reader = events_tx.clone();
         let listeners_reader = Arc::clone(&listeners);
 
@@ -118,7 +175,8 @@ impl CdpTransport {
                                 match serde_json::from_str::<IncomingMessage>(&text) {
                                     Ok(msg) => {
                                         if let Some(id) = msg.id {
-                                            if let Some(tx) = pending_reader.lock().await.remove(&id) {
+                                            let command = in_flight_reader.lock().await.commands.remove(&id);
+                                            if let Some(command) = command {
                                                 let outcome = if let Some(err) = msg.error {
                                                     Err(CdpError::Protocol {
                                                         code: err.code,
@@ -127,7 +185,7 @@ impl CdpTransport {
                                                 } else {
                                                     Ok(msg.result.unwrap_or(Value::Null))
                                                 };
-                                                let _ = tx.send(outcome);
+                                                let _ = command.answer.send(outcome);
                                             }
                                         } else if let Some(method) = msg.method {
                                             let event = CdpEvent {
@@ -135,6 +193,7 @@ impl CdpTransport {
                                                 method,
                                                 params: msg.params.unwrap_or(Value::Null),
                                             };
+                                            in_flight_reader.lock().await.note(&event);
                                             listeners_reader
                                                 .lock()
                                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -166,16 +225,16 @@ impl CdpTransport {
             outgoing_rx.close();
 
             // Fail all remaining in-flight callers on disconnect.
-            let mut guard = pending_reader.lock().await;
-            for (_, tx) in guard.drain() {
-                let _ = tx.send(Err(CdpError::Closed));
+            let mut guard = in_flight_reader.lock().await;
+            for (_, command) in guard.commands.drain() {
+                let _ = command.answer.send(Err(CdpError::Closed));
             }
         });
 
         Ok(Self {
             next_id: AtomicU64::new(1),
             outgoing_tx,
-            pending,
+            in_flight,
             events_tx,
             listeners,
             io_task,
@@ -204,6 +263,14 @@ impl CdpTransport {
         self.outgoing_tx.is_closed()
     }
 
+    /// Whether the process of the page or frame this session belongs to is gone.
+    pub(crate) async fn has_crashed(&self, session_id: &str) -> bool {
+        self.in_flight.lock().await.crashed.contains(session_id)
+    }
+
+    /// Sends a command and waits for its answer, for at most `timeout`. One that a page
+    /// has to answer fails with [`CdpError::PageCrashed`] as soon as the page is known to
+    /// have crashed.
     pub async fn send_command(
         &self,
         session_id: Option<&str>,
@@ -241,14 +308,30 @@ impl CdpTransport {
         })?;
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let needs_page = session_id
+            .filter(|_| !ANSWERED_BY_BROWSER.contains(&method))
+            .map(str::to_string);
+        {
+            let mut in_flight = self.in_flight.lock().await;
+            if needs_page
+                .as_ref()
+                .is_some_and(|session_id| in_flight.crashed.contains(session_id))
+            {
+                return Err(CdpError::PageCrashed);
+            }
+            let command = Command {
+                needs_page,
+                answer: tx,
+            };
+            in_flight.commands.insert(id, command);
+        }
 
         if self
             .outgoing_tx
             .send(Message::Text(payload.into()))
             .is_err()
         {
-            self.pending.lock().await.remove(&id);
+            self.in_flight.lock().await.commands.remove(&id);
             return Err(CdpError::Closed);
         }
 
@@ -270,7 +353,7 @@ impl CdpTransport {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed),
             Err(_) => {
-                self.pending.lock().await.remove(&posted.id);
+                self.in_flight.lock().await.commands.remove(&posted.id);
                 Err(CdpError::Timeout(posted.method))
             }
         }

@@ -167,7 +167,7 @@ impl Server {
             .map(|at| args[at + 1].to_string());
         // Port 0: the system picks a free port and the server logs which. Choosing one
         // here first would race with the other tests doing the same.
-        let child = Command::new(GUISE)
+        let child = stoppable(&mut Command::new(GUISE))
             .arg("serve")
             .args(["--bind", "127.0.0.1:0"])
             .args(args)
@@ -468,6 +468,26 @@ impl Server {
             .clone()
     }
 
+    /// The browsers the server is running.
+    #[cfg(unix)]
+    pub fn browsers(&self) -> Vec<u32> {
+        let server = self.child.as_ref().expect("still running").id();
+        let mut running = processes();
+        running.retain(|(_, parent, ..)| *parent == server);
+        running.into_iter().map(|(pid, ..)| pid).collect()
+    }
+
+    /// The processes its browsers run pages in.
+    #[cfg(unix)]
+    pub fn renderers(&self) -> Vec<u32> {
+        let browsers = self.browsers();
+        let mut running = processes();
+        running.retain(|(_, _, group, command)| {
+            browsers.contains(group) && command.contains("--type=renderer")
+        });
+        running.into_iter().map(|(pid, ..)| pid).collect()
+    }
+
     pub fn close(&self, session: &str) -> Response {
         self.request("DELETE", &format!("/v1/sessions/{session}"), None)
     }
@@ -742,9 +762,115 @@ fn interrupt(child: &mut Child) {
         .status();
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn interrupt(child: &mut Child) {
-    let _ = child.kill();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
+    }
+    const CTRL_BREAK_EVENT: u32 = 1;
+    // Ctrl-C cannot be sent to one process only, or the tests would stop themselves.
+    // SAFETY: takes two numbers and touches no memory of this process.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) } == 0 {
+        let _ = child.kill();
+    }
+}
+
+/// Starts `command` so that [`interrupt`] reaches it, and what it starts, alone.
+fn stoppable(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    command
+}
+
+/// A program that takes itself for a browser which never gets ready: it answers
+/// `--version`, and otherwise notes its process id in the server's `TMPDIR` and sleeps.
+#[cfg(unix)]
+pub struct StandIn {
+    dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl StandIn {
+    pub fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let script = "#!/bin/sh\n\
+                      [ \"$1\" = --version ] && { echo Chromium 148.0.7778.215; exit 0; }\n\
+                      echo $$ > \"$TMPDIR/noted\" && mv \"$TMPDIR/noted\" \"$TMPDIR/browser.pid\"\n\
+                      exec sleep 300\n";
+        let path = dir.path().join("browser");
+        std::fs::write(&path, script).expect("write the script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Self { dir }
+    }
+
+    fn args(&self) -> [String; 3] {
+        let path = self.dir.path().join("browser");
+        let path = path.to_str().expect("a path in UTF-8").to_string();
+        [
+            "--allow-stock-chromium".into(),
+            "--browser-path".into(),
+            path,
+        ]
+    }
+
+    pub fn serve(&self) -> Server {
+        Server::spawn(&self.args().each_ref().map(String::as_str))
+    }
+
+    pub fn mcp(&self) -> Agent {
+        Agent::spawn(&self.args().each_ref().map(String::as_str))
+    }
+
+    /// The process id of the browser that was started last, once there is one.
+    pub fn pid(tmp: &Path) -> u32 {
+        let noted = tmp.join("browser.pid");
+        assert!(
+            eventually(Duration::from_secs(20), || noted.exists()),
+            "no browser was started"
+        );
+        let pid = std::fs::read_to_string(noted).expect("read");
+        pid.trim().parse().expect("a process id")
+    }
+}
+
+/// Every process of this machine: its id, its parent's, its group's and its command line.
+#[cfg(unix)]
+fn processes() -> Vec<(u32, u32, u32, String)> {
+    let listed = Command::new("ps")
+        .args(["-ax", "-ww", "-o", "pid=,ppid=,pgid=,command="])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let mut number = || words.next()?.parse().ok();
+            let (pid, parent, group) = (number()?, number()?, number()?);
+            Some((pid, parent, group, words.collect::<Vec<_>>().join(" ")))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+pub fn is_running(pid: u32) -> bool {
+    processes().iter().any(|(id, ..)| *id == pid)
+}
+
+/// Ends a process the way a crash does: with no chance to do anything about it.
+#[cfg(unix)]
+pub fn kill_at_once(pid: u32) {
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(killed.success(), "kill {pid}");
 }
 
 /// One request a test server received.
@@ -854,7 +980,7 @@ const WORKSHOP_PAGE: &str = r#"<!doctype html><title>Workshop</title>
 <iframe name="tall" src="http://localhost:PORT/drawer-deep" width="400" height="1500"></iframe>
 <script>
 const log = [], note = what => { log.push(what); document.documentElement.dataset.log = JSON.stringify(log); };
-addEventListener('click', e => note(`click ${e.composedPath()[0].id} ${e.isTrusted}`), true);
+addEventListener('click', e => note(`click ${e.composedPath().find(on => on.id)?.id} ${e.isTrusted}`), true);
 for (const kind of ['input', 'change']) addEventListener(kind, e => note(`${kind} ${e.target.id} ${e.isTrusted}`), true);
 document.getElementById('open').attachShadow({ mode: 'open' }).innerHTML = '<button id="inside">In the open</button>';
 document.getElementById('closed').attachShadow({ mode: 'closed' }).innerHTML = '<button id="within">Closed in</button>';

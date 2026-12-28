@@ -135,10 +135,23 @@ pub struct ProxyPolicy {
     /// completing the proxy handshake.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
+    /// How long, in milliseconds, an HTTP upstream proxy may leave a forwarded plain
+    /// `http://` request without any answer. Counted from the last piece of the request
+    /// that was passed on to it.
+    ///
+    /// Whether the proxy or the site behind it is the slow one cannot be told, and some
+    /// sites hold a request back on purpose until they have something to say. So this is
+    /// to be much longer than `connect_timeout_ms`.
+    #[serde(default = "default_response_timeout_ms")]
+    pub response_timeout_ms: u64,
 }
 
 fn default_connect_timeout_ms() -> u64 {
     15_000
+}
+
+fn default_response_timeout_ms() -> u64 {
+    120_000
 }
 
 impl Default for ProxyPolicy {
@@ -146,6 +159,7 @@ impl Default for ProxyPolicy {
         Self {
             blocked_domains: Vec::new(),
             connect_timeout_ms: default_connect_timeout_ms(),
+            response_timeout_ms: default_response_timeout_ms(),
         }
     }
 }

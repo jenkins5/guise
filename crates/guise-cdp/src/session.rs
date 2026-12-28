@@ -27,6 +27,9 @@ use crate::transport::{CdpEvent, CdpTransport};
 
 pub(crate) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long the browser's error page is given to say what went wrong.
+const ERROR_PAGE_PATIENCE: Duration = Duration::from_secs(3);
+
 /// Two pointer positions are never sent closer together than this, also when catching up.
 const SHORTEST_POINTER_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -40,6 +43,9 @@ const MAX_NAVIGATION_BACKLOG: usize = 256;
 
 /// How long cancelling a navigation that ran out of time may take itself.
 const STOP_LOADING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a page may take to show that it is there after a navigation was aborted.
+const SIGN_OF_LIFE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long the browser is given to say that a page came from its cache, or that a
 /// download began, after it has said that it stopped loading. It does so at once.
@@ -765,6 +771,11 @@ impl TargetSession {
                     return Err(timed_out(WaitUntil::Commit));
                 }
             };
+            if event.method == navigation::CRASHED {
+                // That ends a navigation on its way, too.
+                pending.disarm();
+                return Err(CdpError::PageCrashed);
+            }
             let progress = journey.observe(&event.method, &event.params);
             if journey.committed() || progress != Progress::Waiting {
                 pending.disarm();
@@ -797,11 +808,29 @@ impl TargetSession {
 
     /// The browser's name for what went wrong, from the error page it shows. It says so
     /// nowhere else when the page was not asked for by its URL.
+    ///
+    /// The error page is a document like any other: when the browser tells of it, it has
+    /// yet to be parsed, and on a busy machine what it says is not there for a while.
     async fn shown_error(&self) -> String {
-        let code = self
-            .eval_isolated("document.querySelector('.error-code')?.textContent.trim()")
-            .await;
-        match code.as_ref().ok().and_then(Value::as_str) {
+        const LOOK: &str = "[document.readyState !== 'loading', \
+                            document.querySelector('.error-code')?.textContent.trim()]";
+        let look = async {
+            loop {
+                let seen = match self.eval_isolated(LOOK).await {
+                    Ok(seen) => seen,
+                    // Asked while the documents changed over.
+                    Err(CdpError::Protocol { .. }) => Value::Null,
+                    Err(_) => return None,
+                };
+                let code = seen[1].as_str().filter(|code| !code.is_empty());
+                if code.is_some() || seen[0] == true {
+                    return code.map(str::to_string);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let code = tokio::time::timeout(ERROR_PAGE_PATIENCE, look).await;
+        match code.ok().flatten().as_deref() {
             Some(code) if code.starts_with("ERR_") => format!("net::{code}"),
             // An error status without a page to go with it: `HTTP ERROR 502`.
             Some(code) if code.starts_with("HTTP ERROR") => {
@@ -828,6 +857,8 @@ impl TargetSession {
         // Events are collected while the request is pending: the browser answers only once
         // the server did, and the channel would overflow if nobody read it meanwhile.
         let mut events = self.transport.subscribe();
+        // One that has crashed already is what a navigation brings back.
+        let crashed_before = self.transport.has_crashed(&self.session_id).await;
         let mut backlog: VecDeque<CdpEvent> = VecDeque::new();
         let mut events_lost = false;
 
@@ -872,7 +903,22 @@ impl TargetSession {
             Err(err) => return Err(err),
         };
 
-        let navigation = navigation::classify(url, &result)?;
+        let navigation = navigation::classify(url, &result);
+        let crashed = match &navigation {
+            // Of a page that has crashed, one that is over leaves nothing.
+            Ok(_) => self.transport.has_crashed(&self.session_id).await,
+            // A crash ends one that is on its way. What the browser says then is that it
+            // was aborted, as it does of an answer without a document, and only then what
+            // has happened.
+            Err(CdpError::NavigationFailed { reason, .. }) if reason == "net::ERR_ABORTED" => {
+                self.is_lost().await
+            }
+            Err(_) => false,
+        };
+        if crashed && !crashed_before {
+            return Err(CdpError::PageCrashed);
+        }
+        let navigation = navigation?;
         let tracker = match (&navigation.outcome, &navigation.loader_id) {
             (NavigationOutcome::Document, Some(loader_id)) => {
                 LoadTracker::new(&navigation.frame_id, loader_id, wait_until)
@@ -921,6 +967,9 @@ impl TargetSession {
             };
             match received {
                 Ok(event) if self.owns(&event) => {
+                    if event.method == navigation::CRASHED {
+                        return Err(CdpError::PageCrashed);
+                    }
                     match tracker.observe(&event.method, &event.params) {
                         LoadProgress::Waiting => {}
                         LoadProgress::Reached => return Ok(navigation),
@@ -932,6 +981,18 @@ impl TargetSession {
                 Err(RecvError::Closed) => return Err(CdpError::Closed),
             }
         }
+    }
+
+    /// Whether the page has crashed, also if the browser is just about to say so: a page
+    /// that is there answers, and one that is not is reported before long.
+    async fn is_lost(&self) -> bool {
+        let asked = self.transport.send_command(
+            Some(&self.session_id),
+            "Page.getFrameTree",
+            None,
+            SIGN_OF_LIFE_TIMEOUT,
+        );
+        matches!(asked.await, Err(CdpError::PageCrashed))
     }
 
     /// Cancels the navigation in progress, if any. Best effort: the caller is already

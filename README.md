@@ -227,7 +227,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 | `400` | The URL is not valid (no scheme, say), or `timeout_ms` is out of range. |
 | `409` | There is no page to go `back` or `forward` to. |
 | `403` | The URL is not a web URL (`file://`, `chrome://`, a custom protocol) and the server was not started with `--allow-local-urls`. |
-| `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. When the session's proxy could not forward a request, `proxy_error` says why (see [Proxies](#proxies)). |
+| `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. When the session's proxy could not forward a request, `proxy_error` says why (see [Proxies](#proxies)). A page that crashes meanwhile answers `the page has crashed`. |
 | `504` | `timeout_ms` ran out; the message says whether the server had answered. |
 | `410` | The browser is gone; the session has been closed. |
 
@@ -522,7 +522,7 @@ Each such session gets a small proxy of its own on `127.0.0.1` that the browser 
 | :--- | :--- |
 | `403` | The host is on the session's `blocked_domains`. |
 | `502` | The upstream proxy is unreachable, rejected the configured credentials, refused the target or closed the connection; an `https://` proxy presented a certificate that is not accepted, or did not answer in TLS; or, without an upstream proxy, the target itself is unreachable. |
-| `504` | The upstream proxy or the target did not answer within 15 seconds. |
+| `504` | The upstream proxy or the target did not answer within 15 seconds when it was connected to. Also when an HTTP upstream proxy has taken a plain `http://` request and passes on no answer within 120 seconds: whether the proxy or the site is the slow one cannot be told then, and some sites hold a request back on purpose. |
 | `400` | The request is not a proxy request. |
 
 A page load that hits one of these fails: `navigate` answers `502` with Chromium's error (`net::ERR_TUNNEL_CONNECTION_FAILED` for `https://`, `net::ERR_HTTP_RESPONSE_CODE_FAILURE` for `http://`) and adds the reason:
@@ -683,7 +683,8 @@ What this does not cover: each browser's DevTools port and each session's proxy 
 - **Abandoned requests**: session setup keeps running if the client disconnects mid-request; the half-built session is torn down and its slot returned to the pool. Once the answer with the `session_id` has been sent, the session is the client's: it stays until it is deleted or has been idle for `--session-idle-ttl-secs`, also when the client left without reading the answer.
 - **Deleting a busy session**: `DELETE /v1/sessions/{id}` takes effect at once, even in the middle of a navigation. The request that was running on the session, and any queued behind it, answer `410 Gone`.
 - **Browser crashes**: a session whose browser has died is closed automatically (within about 2 seconds, or on its next request). Requests against it answer `410 Gone`, after that `404`. Its capacity is released, so a replacement can be created right away.
-- **Shutdown**: `SIGINT`, `SIGTERM` and `SIGHUP` all stop the server gracefully: queued requests get `503`, every browser process tree is killed and ephemeral profile directories are removed. A `SIGKILL` of `guise` itself cannot be intercepted; on macOS and Windows the browsers it started keep running in that case.
+- **Page crashes**: when only the process of a page dies, the session and its other pages go on. Whatever the page is asked for answers `502` with `the page has crashed` at once, also what it was busy with, until it is loaded again with `navigate`, `reload` or `back`. It is then who it was before.
+- **Shutdown**: `SIGINT`, `SIGTERM` and `SIGHUP` (on Windows Ctrl-C and Ctrl-Break) all stop the server gracefully: queued requests get `503`, also those whose browser is still starting, requests on a session get `410`, every browser process tree is killed and ephemeral profile directories are removed. A client that has not sent the whole of its request, or not taken the whole of its answer, is given 3 seconds more. A `SIGKILL` of `guise` itself cannot be intercepted; on macOS and Windows the browsers it started keep running in that case.
 - **Profile directories of closed sessions**: a temporary profile directory is removed when its browser has been killed and the last of its helper processes is gone. Those die a moment after the browser and may still be writing, so a removal that fails is tried again for about a second and a half. A directory that could not be removed after that is named in a warning in the log and left where it is.
 - **Browser inspection**: telling `fingerprint-chromium` from stock Chromium means reading the whole binary, so the result is kept and reused for every later launch. A browser that is updated or replaced while the server runs (its size or modification time changes) is inspected again at the next launch.
 - **Large CDP messages**: responses up to 256 MiB are accepted (for example big `eval` results). Chromium does not deliver anything larger; such a call times out with `502` and the session stays usable.

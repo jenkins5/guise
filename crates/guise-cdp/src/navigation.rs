@@ -13,6 +13,9 @@ use crate::error::CdpError;
 /// Longest URL shown in an error message; `data:` URLs can be megabytes long.
 const MAX_URL_IN_ERROR: usize = 200;
 
+/// Says that the process of the page is gone. No navigation gets past it.
+pub(crate) const CRASHED: &str = "Inspector.targetCrashed";
+
 /// How far a navigation has to get before `navigate` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -335,6 +338,7 @@ impl Journey {
         "Page.navigatedWithinDocument",
         "Page.lifecycleEvent",
         "Page.downloadWillBegin",
+        CRASHED,
     ];
 
     pub(crate) fn new(frame_id: &str, wait_until: WaitUntil) -> Self {

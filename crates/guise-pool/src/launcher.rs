@@ -210,6 +210,17 @@ impl BrowserInstance {
         base_profile: FingerprintProfile,
         config: &LaunchConfig,
     ) -> Result<Self, PoolError> {
+        Self::launch_unless(base_profile, config, std::future::pending()).await
+    }
+
+    /// [`launch`](Self::launch), given up with [`PoolError::PoolClosed`] as soon as `stop`
+    /// resolves. Nothing is left of the browser then: neither its processes nor its
+    /// ephemeral profile directory.
+    pub(crate) async fn launch_unless(
+        base_profile: FingerprintProfile,
+        config: &LaunchConfig,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Self, PoolError> {
         let capabilities =
             resolve_browser_binary_off_thread(config.executable_path.clone()).await?;
 
@@ -280,7 +291,16 @@ impl BrowserInstance {
             ))
         })?;
 
-        let ws_url = match read_ws_url_from_stderr(stderr, config.startup_timeout).await {
+        tokio::pin!(stop);
+        let started = tokio::select! {
+            started = read_ws_url_from_stderr(stderr, config.startup_timeout) => started,
+            () = &mut stop => {
+                child.shutdown().await;
+                storage.discard().await;
+                return Err(PoolError::PoolClosed);
+            }
+        };
+        let ws_url = match started {
             Ok(url) => url,
             Err(err) => {
                 child.shutdown().await;
@@ -296,12 +316,16 @@ impl BrowserInstance {
             }
         };
 
-        let cdp = match StealthCdpClient::connect(&ws_url).await {
+        let connected = tokio::select! {
+            connected = StealthCdpClient::connect(&ws_url) => connected.map_err(PoolError::Cdp),
+            () = &mut stop => Err(PoolError::PoolClosed),
+        };
+        let cdp = match connected {
             Ok(client) => client,
             Err(err) => {
                 child.shutdown().await;
                 storage.discard().await;
-                return Err(PoolError::Cdp(err));
+                return Err(err);
             }
         };
 

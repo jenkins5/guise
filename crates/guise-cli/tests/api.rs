@@ -3,12 +3,16 @@
 
 mod common;
 
+use std::io::Write as _;
+use std::net::TcpStream;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
     Agent, GUISE, MCP_VERSION, Origin, Server, dead_end, http, tool_error, tool_json, with_mcp_meta,
 };
+#[cfg(unix)]
+use common::{StandIn, is_running};
 use serde_json::{Value, json};
 
 fn guise(args: &[&str]) -> (Option<i32>, String, String) {
@@ -529,8 +533,10 @@ fn serve_refuses_a_file_of_proxy_authorities_it_cannot_use() {
     )
     .expect("write");
     let missing = dir.path().join("missing.pem");
+    // Every system has its own words for it.
+    let not_there = std::fs::read(&missing).expect_err("no file").to_string();
     for (file, why) in [
-        (&missing, "No such file"),
+        (&missing, not_there.as_str()),
         (&key_only, "holds no certificate"),
     ] {
         let file = file.to_str().expect("a path in UTF-8");
@@ -607,6 +613,86 @@ fn profile_root_confines_persistent_profiles() {
 fn server_exits_cleanly_on_interrupt() {
     let mut server = Server::without_browser(&[]);
     assert_eq!(server.stop(), Some(0), "{}", server.log());
+}
+
+#[test]
+fn a_client_that_does_not_finish_its_request_does_not_keep_the_server() {
+    let mut server = Server::without_browser(&[]);
+    let mut stalled = TcpStream::connect(server.addr).expect("connect");
+    let head = format!(
+        "POST /v1/sessions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Content-Length: 100\r\n\r\n{{",
+        server.addr
+    );
+    stalled.write_all(head.as_bytes()).expect("write");
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    assert_eq!(server.stop(), Some(0));
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_the_server_does_not_wait_for_a_browser_that_is_starting() {
+    let stand_in = StandIn::new();
+    let mut server = stand_in.serve();
+    let addr = server.addr;
+    let opening = std::thread::spawn(move || {
+        let headers = [("Content-Type", "application/json")];
+        let path = "/v1/sessions";
+        http(
+            addr,
+            "POST",
+            path,
+            &headers,
+            Some(b"{}"),
+            Duration::from_secs(60),
+        )
+    });
+    let browser = StandIn::pid(server.tmp.path());
+    let started = Instant::now();
+    assert_eq!(server.stop(), Some(0));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(!is_running(browser));
+    assert!(
+        server.profile_dirs().is_empty(),
+        "{:?}",
+        server.profile_dirs()
+    );
+    let answer = opening.join().unwrap().expect("an answer");
+    assert_eq!(answer.status, 503, "{}", answer.text());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_leaves_no_browser_behind_that_was_still_starting() {
+    std::thread::scope(|tests| {
+        for signalled in [false, true] {
+            tests.spawn(move || {
+                let stand_in = StandIn::new();
+                let mut agent = stand_in.mcp();
+                let open = json!({ "name": "session_open", "arguments": {} });
+                agent.send("tools/call", with_mcp_meta(open));
+                let browser = StandIn::pid(agent.tmp.path());
+                assert_eq!(agent.profile_dirs().len(), 1);
+
+                let started = Instant::now();
+                let code = if signalled {
+                    let pid = agent.pid().to_string();
+                    let sent = Command::new("kill").args(["-TERM", &pid]).status();
+                    assert!(sent.expect("run kill").success());
+                    agent.wait()
+                } else {
+                    agent.close()
+                };
+                assert_eq!(code, Some(0), "signalled: {signalled}");
+                assert!(started.elapsed() < Duration::from_secs(8));
+                // At once: nobody is left to do it later.
+                assert!(!is_running(browser), "signalled: {signalled}");
+                assert!(agent.profile_dirs().is_empty(), "signalled: {signalled}");
+            });
+        }
+    });
 }
 
 /// The names of the tools a `tools/list` answer offers.

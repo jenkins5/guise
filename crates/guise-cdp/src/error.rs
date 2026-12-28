@@ -14,6 +14,9 @@ pub enum CdpError {
     Protocol { code: i64, message: String },
     #[error("CDP transport closed")]
     Closed,
+    /// The process that ran the page is gone. The browser and its other pages are not.
+    #[error("the page has crashed: navigate or reload it, or close it")]
+    PageCrashed,
     #[error("CDP operation timed out: {0}")]
     Timeout(String),
     #[error("browser rejected {field} `{value}`: {reason}")]

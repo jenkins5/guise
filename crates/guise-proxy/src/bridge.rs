@@ -2,8 +2,8 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -515,8 +515,13 @@ async fn serve(
                     format!("{} closed the connection: {err}", hop.label),
                 ));
             }
-            let relayed =
-                relay_through_http_proxy(client, &mut remote, &hop, auth.is_some()).await?;
+            let answering = Answering {
+                hop: &hop,
+                target: quoted(&authority(&host, port)),
+                has_credentials: auth.is_some(),
+                patience: Duration::from_millis(policy.response_timeout_ms),
+            };
+            let relayed = relay_through_http_proxy(client, &mut remote, answering).await?;
             account(metrics, rewritten.len() + request.rest().len(), 0, relayed);
         }
         UpstreamProxy::Direct | UpstreamProxy::Socks5 { .. } => {
@@ -579,27 +584,45 @@ fn account(
     }
 }
 
+/// What is known of an HTTP upstream proxy that is to answer a forwarded request.
+struct Answering<'a> {
+    hop: &'a Hop,
+    /// What the request is for, as it is named in error reports.
+    target: String,
+    has_credentials: bool,
+    /// How long it may leave the request without any answer.
+    patience: Duration,
+}
+
 /// Relays a forwarded request through an HTTP upstream proxy, which answers on the same
 /// connection either for the origin or for itself.
 ///
 /// Its own refusals are not passed on. A `407` would make the browser ask the user for
 /// credentials the bridge never uses, and a connection closed without an answer says
-/// nothing at all; both become a [`Failure`] naming the proxy. The start of the response
-/// is therefore read here, while the request body keeps flowing the other way.
+/// nothing at all; both become a [`Failure`] naming the proxy. So does an answer that
+/// never comes. The start of the response is therefore read here, while the request body
+/// keeps flowing the other way.
 ///
 /// Returns the bytes relayed to and from the proxy.
 async fn relay_through_http_proxy(
     client: &mut TcpStream,
     remote: &mut Remote,
-    hop: &Hop,
-    has_credentials: bool,
+    answering: Answering<'_>,
 ) -> Result<io::Result<(u64, u64)>, Failure> {
+    let Answering {
+        hop,
+        target,
+        has_credentials,
+        patience,
+    } = answering;
     let plain = remote.is_plain();
     let (mut client_rd, mut client_wr) = client.split();
     let (mut remote_rd, mut remote_wr) = tokio::io::split(remote);
 
+    // When the proxy last took a piece of the request.
+    let last_taken = LastTime::now();
     let upload = async {
-        let copied = tokio::io::copy(&mut client_rd, &mut remote_wr).await;
+        let copied = copy_noting(&mut client_rd, &mut remote_wr, &last_taken).await;
         let _ = remote_wr.shutdown().await;
         copied
     };
@@ -613,6 +636,22 @@ async fn relay_through_http_proxy(
             tokio::select! {
                 done = &mut upload, if uploaded.is_none() => uploaded = Some(done),
                 start = &mut start => break start,
+                // Looked at again then, in case more of the request went out meanwhile.
+                () = tokio::time::sleep_until(last_taken.get() + patience) => {
+                    if last_taken.get().elapsed() >= patience {
+                        return Err(Failure {
+                            status: 504,
+                            kind: "http_response_timeout",
+                            // As likely the site behind it.
+                            fault: Fault::Target,
+                            detail: format!(
+                                "{} passed on no answer from {target} within {} ms",
+                                hop.label,
+                                patience.as_millis()
+                            ),
+                        });
+                    }
+                }
             }
         }
     };
@@ -664,6 +703,44 @@ async fn relay_through_http_proxy(
         None => tokio::join!(upload, download),
     };
     Ok(up.and_then(|tx| down.map(|rx| (tx, rx))))
+}
+
+/// When something happened the last time.
+struct LastTime(Mutex<Instant>);
+
+impl LastTime {
+    fn now() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    fn note(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn get(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Copies everything, noting the time whenever a piece has been written.
+async fn copy_noting(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    last_written: &LastTime,
+) -> io::Result<u64> {
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut copied = 0;
+    loop {
+        let n = from.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        to.write_all(&chunk[..n]).await?;
+        // Written through TLS, it may still be here.
+        to.flush().await?;
+        last_written.note();
+        copied += n as u64;
+    }
 }
 
 /// Reads enough of a response to know its status code; less only if the stream ends.
@@ -1863,7 +1940,7 @@ mod tests {
                 connect_timeout_ms: 300,
                 ..Default::default()
             };
-            let upstream = UpstreamProxy::parse(&format!("https://localhost:{port}")).unwrap();
+            let upstream = UpstreamProxy::parse(&format!("https://127.0.0.1:{port}")).unwrap();
             bridge_with(upstream, policy).await
         };
         let silent = bridge_with_patience(silent_server().await).await;
@@ -2117,6 +2194,67 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(3));
             bridge.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_plain_request_is_not_left_without_an_answer() {
+        let port = silent_server().await;
+        let upstream = UpstreamProxy::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let policy = ProxyPolicy {
+            response_timeout_ms: 400,
+            ..Default::default()
+        };
+        let bridge = bridge_with(upstream, policy).await;
+        let started = std::time::Instant::now();
+        let answer = ask(&bridge, &get("http://example.com/")).await;
+        assert_refused(&answer, "504 Gateway Timeout", "http_response_timeout");
+        let why = "passed on no answer from `example.com:80` within 400 ms";
+        assert!(answer.contains(why), "{answer}");
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(bridge.metrics().snapshot().failed_requests, 1);
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_takes_long_is_not_an_answer_that_is_missing() {
+        // An upstream that takes a request piece by piece, for longer in all than it may
+        // stay silent, and answers when it has the whole.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !seen.ends_with(b"the end") {
+                let n = stream.read(&mut chunk).await.expect("read");
+                assert!(n > 0, "the request was broken off");
+                seen.extend_from_slice(&chunk[..n]);
+            }
+            stream.write_all(OK_RESPONSE).await.expect("answer");
+        });
+        let upstream = UpstreamProxy::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let policy = ProxyPolicy {
+            response_timeout_ms: 600,
+            ..Default::default()
+        };
+        let bridge = bridge_with(upstream, policy).await;
+        let mut client = TcpStream::connect(bridge.listen_addr()).await.unwrap();
+        let head = b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\
+                     Content-Length: 67\r\n\r\n";
+        client.write_all(head).await.unwrap();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client.write_all(b"0123456789").await.unwrap();
+        }
+        client.write_all(b"the end").await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+            .await
+            .expect("an answer")
+            .expect("read");
+        assert!(answer.starts_with(b"HTTP/1.1 200 OK"), "{answer:?}");
+        bridge.shutdown().await;
     }
 
     #[tokio::test]

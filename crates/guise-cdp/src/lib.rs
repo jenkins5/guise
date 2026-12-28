@@ -6,6 +6,8 @@
 //!   `BrowserContext` targets share one WebSocket per browser process.
 //! - Evaluates page scripts inside an isolated world via `Page.createIsolatedWorld`.
 
+#[cfg(test)]
+mod against_a_fake;
 pub mod content;
 pub mod dialogs;
 pub mod downloads;
