@@ -79,6 +79,59 @@ pub struct Navigation {
     pub loader_id: Option<String>,
     pub is_download: bool,
     pub outcome: NavigationOutcome,
+    /// What the page shows now, which a redirect may have made another address than the
+    /// one that was asked for. Absent if the page could not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Which way to go in what a page has shown before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Back,
+    Forward,
+}
+
+impl Direction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Back => "back",
+            Self::Forward => "forward",
+        }
+    }
+
+    /// The entry next to the current one, of what `Page.getNavigationHistory` returned.
+    pub(crate) fn entry(self, history: &Value) -> Option<HistoryEntry> {
+        let current = usize::try_from(history["currentIndex"].as_u64()?).ok()?;
+        let at = match self {
+            Self::Back => current.checked_sub(1)?,
+            Self::Forward => current + 1,
+        };
+        HistoryEntry::at(history, at)
+    }
+}
+
+/// Something a page has shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub(crate) id: i64,
+    pub url: String,
+}
+
+impl HistoryEntry {
+    fn at(history: &Value, at: usize) -> Option<Self> {
+        let entry = history["entries"].get(at)?;
+        Some(Self {
+            id: entry["id"].as_i64()?,
+            url: entry["url"].as_str()?.to_string(),
+        })
+    }
+
+    /// What the page shows now.
+    pub(crate) fn current(history: &Value) -> Option<Self> {
+        let current = usize::try_from(history["currentIndex"].as_u64()?).ok()?;
+        Self::at(history, current)
+    }
 }
 
 /// Shortens a URL for use in an error message.
@@ -135,6 +188,7 @@ pub(crate) fn classify(url: &str, result: &Value) -> Result<Navigation, CdpError
         loader_id,
         is_download,
         outcome,
+        url: None,
     })
 }
 
@@ -241,6 +295,142 @@ impl LoadTracker {
     }
 }
 
+/// Where a move through the history, or a reload, has got to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Waiting,
+    Arrived(NavigationOutcome),
+    /// The page shows an error instead of what was asked for.
+    Unreachable,
+    /// The page it arrived at went on to one that could not be loaded.
+    Redirected {
+        unreachable: String,
+    },
+}
+
+/// Follows a move through the history, or a reload.
+///
+/// The browser answers these before anything has happened, so all there is to go by are
+/// its events. They differ from those of a navigation to a URL: a page that was kept in
+/// the back/forward cache is shown again as it was, loaded already, and has no `load`
+/// event any more.
+#[derive(Debug)]
+pub(crate) struct Journey {
+    frame_id: String,
+    wait_until: WaitUntil,
+    /// The document that is being fetched, once that has begun.
+    loader_id: Option<String>,
+    /// It leads to another place in the document that is showing already.
+    within: bool,
+    /// Follows the new document once it is showing.
+    loading: Option<LoadTracker>,
+    stopped: bool,
+}
+
+impl Journey {
+    pub(crate) const EVENTS: &'static [&'static str] = &[
+        "Page.frameStartedNavigating",
+        "Page.frameStoppedLoading",
+        "Page.frameNavigated",
+        "Page.navigatedWithinDocument",
+        "Page.lifecycleEvent",
+        "Page.downloadWillBegin",
+    ];
+
+    pub(crate) fn new(frame_id: &str, wait_until: WaitUntil) -> Self {
+        Self {
+            frame_id: frame_id.to_string(),
+            wait_until,
+            loader_id: None,
+            within: false,
+            loading: None,
+            stopped: false,
+        }
+    }
+
+    /// The document it arrived at.
+    pub(crate) fn loader_id(&self) -> Option<&str> {
+        self.loader_id.as_deref()
+    }
+
+    /// Whether the new document is showing, loaded or not.
+    pub(crate) fn committed(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    /// Whether the browser gave up fetching without a document to show for it. It says
+    /// the same just before it brings back a page from its cache, or tells of a download,
+    /// so this means something only when nothing else follows.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped && !self.committed()
+    }
+
+    pub(crate) fn observe(&mut self, method: &str, params: &Value) -> Progress {
+        let frame = &params["frame"];
+        let about = params["frameId"].as_str().or(frame["id"].as_str());
+        if about != Some(&self.frame_id) {
+            return Progress::Waiting;
+        }
+        if let Some(loading) = &mut self.loading {
+            return match loading.observe(method, params) {
+                LoadProgress::Waiting => Progress::Waiting,
+                LoadProgress::Reached => Progress::Arrived(NavigationOutcome::Document),
+                LoadProgress::Failed { url } => Progress::Redirected { unreachable: url },
+            };
+        }
+        if method == "Page.frameStartedNavigating" {
+            let kind = params["navigationType"].as_str().unwrap_or_default();
+            // What the page itself was up to before is of no interest. Once this has
+            // begun, though, another document takes its place.
+            let ours = ["history", "reload", "restore"]
+                .iter()
+                .any(|start| kind.starts_with(start));
+            if ours || (self.loader_id.is_some() && kind == "differentDocument") {
+                self.loader_id = params["loaderId"].as_str().map(str::to_string);
+                self.within = kind == "historySameDocument";
+                self.stopped = false;
+            }
+            return Progress::Waiting;
+        }
+        let Some(loader_id) = self.loader_id.clone() else {
+            return Progress::Waiting;
+        };
+        match method {
+            "Page.navigatedWithinDocument" if self.within => {
+                self.loader_id = None;
+                Progress::Arrived(NavigationOutcome::SameDocument)
+            }
+            "Page.downloadWillBegin" => {
+                self.loader_id = None;
+                Progress::Arrived(NavigationOutcome::Download)
+            }
+            "Page.frameStoppedLoading" => {
+                self.stopped = true;
+                Progress::Waiting
+            }
+            // It has a document of its own, and not the one that was going to be fetched.
+            "Page.frameNavigated" if params["type"] == "BackForwardCacheRestore" => {
+                self.loader_id = frame["loaderId"].as_str().map(str::to_string);
+                Progress::Arrived(NavigationOutcome::Document)
+            }
+            "Page.frameNavigated" if frame["loaderId"] == *loader_id => {
+                if !frame["unreachableUrl"].is_null() {
+                    return Progress::Unreachable;
+                }
+                self.loading = LoadTracker::new(&self.frame_id, &loader_id, self.wait_until);
+                match &mut self.loading {
+                    Some(loading) => {
+                        loading.observe(method, params);
+                        Progress::Waiting
+                    }
+                    None => Progress::Arrived(NavigationOutcome::Document),
+                }
+            }
+            _ => Progress::Waiting,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -255,6 +445,154 @@ mod tests {
 
     fn lifecycle(loader: &str, name: &str) -> Value {
         json!({ "frameId": FRAME, "loaderId": loader, "name": name })
+    }
+
+    fn started(kind: &str) -> Value {
+        json!({ "frameId": FRAME, "loaderId": "L2", "navigationType": kind, "url": "u" })
+    }
+
+    /// A journey that has been told these events, and what it said to the last one.
+    fn told(wait_until: WaitUntil, events: &[(&str, Value)]) -> (Journey, Progress) {
+        let mut journey = Journey::new(FRAME, wait_until);
+        let mut said = Progress::Waiting;
+        for (at, (method, params)) in events.iter().enumerate() {
+            assert_eq!(said, Progress::Waiting, "done before event {at}");
+            said = journey.observe(&format!("Page.{method}"), params);
+        }
+        (journey, said)
+    }
+
+    #[test]
+    fn a_page_from_the_cache_is_there_at_once() {
+        let mut restored = navigated("L1");
+        restored["type"] = json!("BackForwardCacheRestore");
+        let stopped = json!({ "frameId": FRAME });
+        let (journey, said) = told(
+            WaitUntil::Load,
+            &[
+                (
+                    "frameStartedNavigating",
+                    started("historyDifferentDocument"),
+                ),
+                ("frameStoppedLoading", stopped),
+                ("frameNavigated", restored),
+            ],
+        );
+        assert_eq!(said, Progress::Arrived(NavigationOutcome::Document));
+        assert_eq!(journey.loader_id(), Some("L1"));
+    }
+
+    #[test]
+    fn a_reload_is_followed_to_its_own_load_event() {
+        let (journey, said) = told(
+            WaitUntil::Load,
+            &[
+                // Of the document that was there before, and of a navigation of the page's.
+                ("lifecycleEvent", lifecycle("L1", "load")),
+                ("frameStartedNavigating", started("differentDocument")),
+                ("frameNavigated", navigated("L2")),
+                ("frameStartedNavigating", started("reload")),
+                ("lifecycleEvent", lifecycle("L1", "load")),
+                ("frameNavigated", navigated("L2")),
+                ("lifecycleEvent", lifecycle("L2", "DOMContentLoaded")),
+                ("lifecycleEvent", lifecycle("L2", "load")),
+            ],
+        );
+        assert_eq!(said, Progress::Arrived(NavigationOutcome::Document));
+        assert_eq!(journey.loader_id(), Some("L2"));
+
+        let committed = [
+            ("frameStartedNavigating", started("reload")),
+            ("frameNavigated", navigated("L2")),
+        ];
+        let (_, said) = told(WaitUntil::Commit, &committed);
+        assert_eq!(said, Progress::Arrived(NavigationOutcome::Document));
+        let (journey, said) = told(WaitUntil::Load, &committed);
+        assert_eq!((said, journey.committed()), (Progress::Waiting, true));
+    }
+
+    #[test]
+    fn a_page_that_goes_elsewhere_meanwhile_is_followed() {
+        let mut other = started("differentDocument");
+        other["loaderId"] = json!("L3");
+        let (journey, said) = told(
+            WaitUntil::Commit,
+            &[
+                ("frameStartedNavigating", started("reload")),
+                ("frameStartedNavigating", other),
+                ("frameNavigated", navigated("L3")),
+            ],
+        );
+        assert_eq!(said, Progress::Arrived(NavigationOutcome::Document));
+        assert_eq!(journey.loader_id(), Some("L3"));
+    }
+
+    #[test]
+    fn a_move_can_end_without_a_document() {
+        let start = |kind| ("frameStartedNavigating", started(kind));
+        let on_frame = json!({ "frameId": FRAME });
+        // The page adding to its history by itself while something else is on its way.
+        let (_, said) = told(
+            WaitUntil::Load,
+            &[
+                start("reload"),
+                ("navigatedWithinDocument", on_frame.clone()),
+            ],
+        );
+        assert_eq!(said, Progress::Waiting);
+        let (journey, said) = told(
+            WaitUntil::Load,
+            &[
+                start("historySameDocument"),
+                ("navigatedWithinDocument", on_frame.clone()),
+            ],
+        );
+        assert_eq!(said, Progress::Arrived(NavigationOutcome::SameDocument));
+        assert_eq!(journey.loader_id(), None);
+
+        let (mut journey, said) = told(
+            WaitUntil::Load,
+            &[start("reload"), ("frameStoppedLoading", on_frame.clone())],
+        );
+        assert_eq!((said, journey.stopped()), (Progress::Waiting, true));
+        assert_eq!(
+            journey.observe("Page.downloadWillBegin", &on_frame),
+            Progress::Arrived(NavigationOutcome::Download)
+        );
+
+        let mut error_page = navigated("L2");
+        error_page["frame"]["unreachableUrl"] = json!("http://a.test/");
+        let (_, said) = told(
+            WaitUntil::Load,
+            &[start("reload"), ("frameNavigated", error_page)],
+        );
+        assert_eq!(said, Progress::Unreachable);
+
+        // What happens in the frames of a page is not about the page.
+        let elsewhere = json!({ "frameId": "F2" });
+        let (journey, said) = told(
+            WaitUntil::Load,
+            &[start("reload"), ("frameStoppedLoading", elsewhere)],
+        );
+        assert_eq!((said, journey.stopped()), (Progress::Waiting, false));
+    }
+
+    #[test]
+    fn the_history_has_an_end_in_both_directions() {
+        let history = |current: u64| {
+            json!({ "currentIndex": current, "entries": [
+                { "id": 2, "url": "about:blank" }, { "id": 7, "url": "http://a.test/" }
+            ]})
+        };
+        let there = Some(HistoryEntry {
+            id: 7,
+            url: "http://a.test/".to_string(),
+        });
+        assert_eq!(Direction::Forward.entry(&history(0)), there);
+        assert_eq!(HistoryEntry::current(&history(1)), there);
+        assert_eq!(Direction::Back.entry(&history(0)), None);
+        assert_eq!(Direction::Back.entry(&history(1)).map(|e| e.id), Some(2));
+        assert_eq!(Direction::Forward.entry(&history(1)), None);
     }
 
     fn tracker(loader: &str, wait_until: WaitUntil) -> LoadTracker {

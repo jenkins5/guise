@@ -19,7 +19,8 @@ use crate::humanize::{
     settle_time, snap,
 };
 use crate::navigation::{
-    self, LoadProgress, LoadTracker, Navigation, NavigationOutcome, WaitUntil,
+    self, Direction, HistoryEntry, Journey, LoadProgress, LoadTracker, Navigation,
+    NavigationOutcome, Progress, WaitUntil,
 };
 use crate::pages::{PageMinder, PageReport, PageRules};
 use crate::transport::{CdpEvent, CdpTransport};
@@ -39,6 +40,10 @@ const MAX_NAVIGATION_BACKLOG: usize = 256;
 
 /// How long cancelling a navigation that ran out of time may take itself.
 const STOP_LOADING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the browser is given to say that a page came from its cache, or that a
+/// download began, after it has said that it stopped loading. It does so at once.
+const STOPPED_FOR_GOOD: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -630,6 +635,171 @@ impl TargetSession {
     /// fragment changes, downloads and `javascript:` URLs (see [`NavigationOutcome`]).
     /// One the browser could not carry out fails with [`CdpError::NavigationFailed`].
     pub async fn navigate(
+        &self,
+        url: &str,
+        wait_until: WaitUntil,
+        timeout: Duration,
+    ) -> Result<Navigation, CdpError> {
+        let mut navigation = self.go_to(url, wait_until, timeout).await?;
+        navigation.url = self.shown_url().await;
+        Ok(navigation)
+    }
+
+    /// What the back or the forward button of a browser window would lead to.
+    pub async fn history_entry(&self, direction: Direction) -> Result<HistoryEntry, CdpError> {
+        let history = self.send("Page.getNavigationHistory", None).await?;
+        direction
+            .entry(&history)
+            .ok_or(CdpError::NoHistory(direction.name()))
+    }
+
+    /// Shows something the page has shown before. `timeout` works as for
+    /// [`navigate`](Self::navigate).
+    ///
+    /// The page is loaded again, unless the browser has kept it; then it is as it was left.
+    pub async fn revisit(
+        &self,
+        entry: &HistoryEntry,
+        wait_until: WaitUntil,
+        timeout: Duration,
+    ) -> Result<Navigation, CdpError> {
+        let method = "Page.navigateToHistoryEntry";
+        let params = json!({ "entryId": entry.id });
+        self.travel(method, params, &entry.url, wait_until, timeout)
+            .await
+    }
+
+    /// Loads the page's document again, past the browser's cache if `ignore_cache` says
+    /// so. A page that was the answer to a form is asked for by sending the form again.
+    pub async fn reload(
+        &self,
+        ignore_cache: bool,
+        wait_until: WaitUntil,
+        timeout: Duration,
+    ) -> Result<Navigation, CdpError> {
+        let url = self.shown_url().await.unwrap_or_default();
+        let params = json!({ "ignoreCache": ignore_cache });
+        self.travel("Page.reload", params, &url, wait_until, timeout)
+            .await
+    }
+
+    /// The address of what the page shows.
+    async fn shown_url(&self) -> Option<String> {
+        let history = self.send("Page.getNavigationHistory", None).await.ok()?;
+        HistoryEntry::current(&history).map(|entry| entry.url)
+    }
+
+    /// Has the page move to a document it does not name by a URL, and waits for that.
+    async fn travel(
+        &self,
+        method: &str,
+        params: Value,
+        url: &str,
+        wait_until: WaitUntil,
+        timeout: Duration,
+    ) -> Result<Navigation, CdpError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let timed_out = |waiting_for: WaitUntil| CdpError::NavigationTimeout {
+            url: navigation::url_for_error(url),
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            waiting_for: waiting_for.description(),
+        };
+        let failed = |reason: String| CdpError::NavigationFailed {
+            url: navigation::url_for_error(url),
+            reason,
+        };
+
+        // Listening before asking: the browser answers before it has done anything.
+        let mut events = self.transport.listen(Journey::EVENTS);
+        let mut pending = PendingNavigation::new(self);
+        let asked = self
+            .transport
+            .send_command(Some(&self.session_id), method, Some(params), timeout)
+            .await;
+        match asked {
+            Ok(_) => {}
+            Err(CdpError::Timeout(_)) => {
+                pending.disarm();
+                self.stop_loading().await;
+                return Err(timed_out(WaitUntil::Commit));
+            }
+            Err(err) => return Err(err),
+        }
+
+        let mut journey = Journey::new(&self.target_id, wait_until);
+        let mut gives_up: Option<Instant> = None;
+        let outcome = loop {
+            let until = match (gives_up, deadline) {
+                (Some(soon), Some(deadline)) => Some(soon.min(deadline)),
+                (soon, deadline) => soon.or(deadline),
+            };
+            let event = match until {
+                Some(until) => tokio::time::timeout_at(until, events.recv()).await,
+                None => Ok(events.recv().await),
+            };
+            let event = match event {
+                Ok(Some(event)) if self.owns(&event) => event,
+                Ok(Some(_)) => continue,
+                Ok(None) => return Err(CdpError::Closed),
+                Err(_) if journey.stopped() => {
+                    pending.disarm();
+                    // What the browser says of such an answer to a navigation.
+                    return Err(failed("net::ERR_ABORTED".to_string()));
+                }
+                Err(_) if journey.committed() => return Err(timed_out(wait_until)),
+                Err(_) => {
+                    pending.disarm();
+                    self.stop_loading().await;
+                    return Err(timed_out(WaitUntil::Commit));
+                }
+            };
+            let progress = journey.observe(&event.method, &event.params);
+            if journey.committed() || progress != Progress::Waiting {
+                pending.disarm();
+            }
+            gives_up = journey
+                .stopped()
+                .then(|| gives_up.unwrap_or_else(|| Instant::now() + STOPPED_FOR_GOOD));
+            match progress {
+                Progress::Waiting => {}
+                Progress::Arrived(outcome) => break outcome,
+                Progress::Unreachable => {
+                    return Err(failed(self.shown_error().await));
+                }
+                Progress::Redirected { unreachable } => {
+                    return Err(failed(format!(
+                        "the page redirected to `{}`, which could not be loaded",
+                        navigation::url_for_error(&unreachable)
+                    )));
+                }
+            }
+        };
+        Ok(Navigation {
+            frame_id: self.target_id.clone(),
+            loader_id: journey.loader_id().map(str::to_string),
+            is_download: outcome == NavigationOutcome::Download,
+            outcome,
+            url: self.shown_url().await,
+        })
+    }
+
+    /// The browser's name for what went wrong, from the error page it shows. It says so
+    /// nowhere else when the page was not asked for by its URL.
+    async fn shown_error(&self) -> String {
+        let code = self
+            .eval_isolated("document.querySelector('.error-code')?.textContent.trim()")
+            .await;
+        match code.as_ref().ok().and_then(Value::as_str) {
+            Some(code) if code.starts_with("ERR_") => format!("net::{code}"),
+            // An error status without a page to go with it: `HTTP ERROR 502`.
+            Some(code) if code.starts_with("HTTP ERROR") => {
+                format!("net::ERR_HTTP_RESPONSE_CODE_FAILURE ({code})")
+            }
+            _ => "the page could not be loaded".to_string(),
+        }
+    }
+
+    async fn go_to(
         &self,
         url: &str,
         wait_until: WaitUntil,

@@ -2318,6 +2318,409 @@ fn an_agent_reads_a_page_and_works_by_its_numbers() {
     assert!(tool_error(&failed).contains("it is disabled"));
 }
 
+/// What is left once the port of the test's site, another one each time, has a name.
+fn without_port(text: &Value, origin: &Origin) -> String {
+    let port = origin.addr.port().to_string();
+    text.as_str().unwrap().replace(&port, "PORT")
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn a_page_is_read_from_beginning_to_end() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    assert_eq!(server.navigate(&id, &origin.url("/library")).status, 200);
+
+    let read = server.read(&id, "main_only=true");
+    assert_eq!(read["url"], origin.url("/library"));
+    assert_eq!(read["title"], "Library");
+    assert_eq!(read["content_type"], "text/html");
+    assert!(read.get("next_offset").is_none(), "{read}");
+    let main = r"# On tea
+
+Water & leaves,
+and [some time](<http://127.0.0.1:PORT/time?a=1&b=(2)>), more. seen
+
+Written by a script
+
+- Green
+  - Sencha
+  - Matcha
+- Black
+
+  strong
+
+3. Boil
+7. Pour
+8. Wait
+
+Prices
+
+| Tea | Price |  |
+| --- | --- | --- |
+| [Sencha](http://127.0.0.1:PORT/s) | 9\|5 | ~~12~~ 10 |
+|  | 8 | x y |
+
+````rust
+fn pour() {
+    // ```
+}
+````
+
+Call `pour( )` now.
+
+> Tea is
+>
+> good
+
+### [A card](http://127.0.0.1:PORT/card)
+
+with a text
+
+---
+
+![A cup](http://127.0.0.1:PORT/cup.png)[Cart](http://127.0.0.1:PORT/icon)
+
+More
+left
+right
+
+one
+two
+
+In the shade: given
+
+deep down
+
+Cold
+[frame: inner](http://localhost:PORT/hello)
+laid out";
+    assert_eq!(without_port(&read["content"], &origin), main);
+
+    // All of it, with what is around the subject.
+    let whole = without_port(&server.read(&id, "")["content"], &origin);
+    let around = "## The site\n\n\
+                  [Home](http://127.0.0.1:PORT/a) [About](http://127.0.0.1:PORT/b)\n\
+                  An advertisement\n[Up](http://127.0.0.1:PORT/up)\n\n# On tea";
+    assert!(whole.starts_with(around), "{whole}");
+    assert!(whole.ends_with("laid out\nThe end"), "{whole}");
+
+    // In parts, which make up the whole.
+    let total = main.chars().count();
+    let long = read["total_chars"].as_u64().unwrap();
+    let digits = origin.addr.port().to_string().len() as i64 - 4;
+    let ports = main.matches("PORT").count() as i64;
+    assert_eq!(long as i64, total as i64 + digits * ports);
+    let mut parts = String::new();
+    let mut next = Some(0);
+    while let Some(offset) = next {
+        let part = server.read(
+            &id,
+            &format!("main_only=true&max_chars=400&offset={offset}"),
+        );
+        assert_eq!(part["total_chars"], long);
+        parts += part["content"].as_str().unwrap();
+        next = part["next_offset"].as_u64();
+    }
+    assert_eq!(parts, read["content"].as_str().unwrap());
+
+    // The words alone.
+    let text = server.read(&id, "main_only=true&format=text");
+    let text = text["content"].as_str().unwrap();
+    assert!(
+        text.starts_with("On tea\n\nWater & leaves,\nand some time, more. seen\n\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n\nGreen\nSencha\nMatcha\n\nBlack\n\nstrong\n\nBoil\nPour\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n\nTea\tPrice\nSencha\t9|5\t12 10\n\t8\tx y\n\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n\nfn pour() {\n    // ```\n}\n\nCall pour( ) now."),
+        "{text}"
+    );
+    assert!(!text.contains("http") && !text.contains("A cup"), "{text}");
+
+    // One element, also one in a shadow tree and one that is not to be seen.
+    let one = |query: &str| {
+        server.read(&id, query)["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(one("selector=%23deep"), "deep down");
+    assert_eq!(one("selector=ol&format=text"), "Boil\nPour\nWait");
+    assert_eq!(one("selector=.gone"), "");
+    assert_eq!(
+        one("selector=.gone&format=html"),
+        "<span class=\"gone\">hidden</span>"
+    );
+    let html = one("format=html");
+    assert!(
+        html.starts_with("<!DOCTYPE html>\n<html><head><title>Library</title>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Written by a script</p>") && html.ends_with("</html>"),
+        "{html}"
+    );
+    let main_html = one("format=html&main_only=true");
+    assert!(main_html.starts_with("<main>") && main_html.ends_with("</main>"));
+
+    // A frame, from another site.
+    let frames = server.frames(&id, None);
+    let inner = frame(&frames, "/hello", "inner")["frame_id"]
+        .as_str()
+        .unwrap();
+    let inside = server.read(&id, &format!("frame={inner}"));
+    assert_eq!(inside["content"], "/hello");
+    assert_eq!(inside["url"], origin.url_on_localhost("/hello"));
+
+    // What cannot be read says why.
+    let refused = |query: &str| {
+        let path = format!("/v1/sessions/{id}/content?{query}");
+        let answer = server.request("GET", &path, None);
+        (answer.status, answer.error())
+    };
+    let (status, why) = refused("selector=%23nowhere");
+    assert_eq!(
+        (status, why.as_str()),
+        (404, "nothing in the page matches `#nowhere`")
+    );
+    assert_eq!(refused("selector=%23%23").0, 400);
+    assert_eq!(refused("frame=F404").0, 404);
+    assert_eq!(refused("selector=p&main_only=true").0, 400);
+
+    // Reading left no trace a page could find, and an answer that is no page is given as
+    // it is.
+    assert_eq!(
+        server.eval(&id, "document.querySelectorAll('main').length"),
+        1
+    );
+    assert_eq!(server.navigate(&id, &origin.url("/data.json")).status, 200);
+    let data = server.read(&id, "");
+    assert_eq!(data["content_type"], "application/json");
+    assert_eq!(data["content"], "{\"fetched\": true}");
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn a_page_goes_back_and_forward() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    let nothing = server.go(&id, "back");
+    assert_eq!(nothing.status, 409, "{}", nothing.text());
+    assert_eq!(nothing.error(), "there is no page to go back to");
+
+    // The browser's own first page is in the history, but no place to go back to.
+    assert!(eventually(Duration::from_secs(5), || {
+        let shown = server.eval(&id, "location.protocol + document.readyState");
+        shown == "chrome:complete"
+    }));
+    assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
+    assert_eq!(server.eval(&id, "history.length"), 2);
+    assert_eq!(server.go(&id, "back").status, 409);
+    let second = server.navigate(&id, &origin.url_on_localhost("/second"));
+    assert_eq!(second.json()["url"], origin.url_on_localhost("/second"));
+    assert_eq!(server.go(&id, "forward").status, 409);
+
+    let went = |operation: &str, to: &str| {
+        let answer = server.go(&id, operation);
+        assert_eq!(answer.status, 200, "{operation}: {}", answer.text());
+        let answer = answer.json();
+        assert_eq!(answer["url"], to, "{operation}");
+        // It is there already, and not on its way.
+        assert_eq!(server.eval(&id, "location.href"), to, "{operation}");
+        assert_eq!(server.eval(&id, "document.readyState"), "complete");
+        answer
+    };
+    let back = went("back", &origin.url("/form"));
+    assert_eq!(back["outcome"], "document");
+    assert!(back["loaderId"].is_string(), "{back}");
+    went("forward", &origin.url_on_localhost("/second"));
+    went("back", &origin.url("/form"));
+
+    // Within a document.
+    server.eval(&id, "history.pushState(1, '', '/pushed')");
+    server.eval(&id, "location.hash = 'part'");
+    for to in ["/pushed", "/form"] {
+        assert_eq!(went("back", &origin.url(to))["outcome"], "same_document");
+    }
+    assert_eq!(
+        went("forward", &origin.url("/pushed"))["outcome"],
+        "same_document"
+    );
+
+    // A page that is slow to come again is waited for.
+    assert_eq!(
+        server.navigate(&id, &origin.url("/slow?ms=700")).status,
+        200
+    );
+    assert_eq!(server.navigate(&id, &origin.url("/third")).status, 200);
+    let back =
+        |body: Value| server.request("POST", &Server::on_page(&id, None, "back"), Some(&body));
+    let late = back(json!({ "timeout_ms": 200 }));
+    assert_eq!(late.status, 504, "{}", late.text());
+    // The page that was there still is, and answers.
+    assert_eq!(server.eval(&id, "location.pathname"), "/third");
+    assert_eq!(back(json!({ "wait_until": "commit" })).status, 200);
+    assert_eq!(server.eval(&id, "document.title"), "/slow");
+    assert_eq!(origin.count_of("/slow?ms=700"), 3);
+
+    // Another page of the session has a history of its own.
+    let opened = server.request("POST", &format!("/v1/sessions/{id}/pages"), None);
+    let tab = opened.json()["page_id"].as_str().unwrap().to_string();
+    let elsewhere = server.request("POST", &Server::on_page(&id, Some(&tab), "back"), None);
+    assert_eq!(elsewhere.status, 409, "{}", elsewhere.text());
+    let wrong = json!({ "timeout_ms": 0 });
+    let refused = server.request("POST", &Server::on_page(&id, None, "back"), Some(&wrong));
+    assert_eq!(refused.status, 400, "{}", refused.text());
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn a_page_is_loaded_again() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(json!({ "generate_options": { "seed": 1 }, "downloads": "save" }));
+
+    assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
+    server.eval(&id, "document.documentElement.dataset.mark = 'old'");
+    let reload = server.go(&id, "reload");
+    assert_eq!(reload.status, 200, "{}", reload.text());
+    assert_eq!(reload.json()["outcome"], "document");
+    assert_eq!(reload.json()["url"], origin.url("/form"));
+    assert_eq!(
+        server.eval(&id, "document.documentElement.dataset.mark ?? null"),
+        Value::Null
+    );
+    assert_eq!(server.eval(&id, "document.readyState"), "complete");
+    let anew = json!({ "ignore_cache": true, "wait_until": "domcontentloaded" });
+    let path = Server::on_page(&id, None, "reload");
+    assert_eq!(server.request("POST", &path, Some(&anew)).status, 200);
+    assert_eq!(origin.count_of("/form"), 3);
+    let asked = origin.headers_of("/form").unwrap();
+    assert_eq!(
+        asked.get("cache-control").map(String::as_str),
+        Some("no-cache")
+    );
+
+    // As far as it is told to wait: a picture is late here.
+    assert_eq!(server.navigate(&id, &origin.url("/late")).status, 200);
+    for (wait_until, state) in [("load", "complete"), ("domcontentloaded", "interactive")] {
+        let body = json!({ "wait_until": wait_until, "ignore_cache": true });
+        assert_eq!(server.request("POST", &path, Some(&body)).status, 200);
+        assert_eq!(server.eval(&id, "document.readyState"), state);
+    }
+
+    // The answer to a form is asked for with the form.
+    assert_eq!(server.navigate(&id, &origin.url("/ask")).status, 200);
+    server.on_element(&id, json!({ "action": "click", "selector": "button" }));
+    assert!(eventually(Duration::from_secs(5), || {
+        server.eval(&id, "document.title") == "Asked"
+    }));
+    assert_eq!(server.go(&id, "reload").status, 200);
+    assert_eq!(server.eval(&id, "document.body.innerText"), "POST");
+    assert_eq!(origin.count_of("/asked"), 2);
+
+    // No page comes of it: the one that was there stays.
+    let turn = |path: &str| {
+        assert_eq!(server.navigate(&id, &origin.url(path)).status, 200);
+        let before = Instant::now();
+        let hurried = json!({ "timeout_ms": 1500 });
+        let answer = server.request(
+            "POST",
+            &Server::on_page(&id, None, "reload"),
+            Some(&hurried),
+        );
+        (answer, before.elapsed())
+    };
+    let (nothing, _) = turn("/turn-nothing");
+    assert_eq!(nothing.status, 502, "{}", nothing.text());
+    assert!(
+        nothing.error().ends_with("net::ERR_ABORTED"),
+        "{}",
+        nothing.error()
+    );
+    assert_eq!(server.eval(&id, "document.title"), "/turn-nothing");
+    let (file, _) = turn("/turn-file");
+    assert_eq!(file.status, 200, "{}", file.text());
+    assert_eq!(file.json()["outcome"], "download");
+    assert_eq!(file.json()["isDownload"], true);
+    let (late, took) = turn("/turn-wait");
+    assert_eq!(late.status, 504, "{}", late.text());
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert_eq!(server.eval(&id, "document.title"), "/turn-wait");
+    let (silence, _) = turn("/turn-silence");
+    assert_eq!(silence.status, 502, "{}", silence.text());
+    assert!(
+        silence.error().ends_with("net::ERR_EMPTY_RESPONSE"),
+        "{}",
+        silence.error()
+    );
+    let (empty, _) = turn("/turn-error");
+    assert_eq!(empty.status, 502, "{}", empty.text());
+    assert!(
+        empty
+            .error()
+            .contains("net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
+        "{}",
+        empty.error()
+    );
+    // Not even an error page is in the way of what comes next.
+    assert_eq!(server.navigate(&id, &origin.url("/hello")).status, 200);
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn an_agent_reads_and_turns_pages() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+    let (id, _) = server.open(windows(1));
+    let call = |tool: &str, mut arguments: Value| {
+        arguments["session_id"] = json!(id);
+        server.mcp_call(tool, arguments)
+    };
+    call("navigate", json!({ "url": origin.url("/library") }));
+    call("navigate", json!({ "url": origin.url("/note") }));
+    assert_eq!(
+        tool_json(&call("go_back", json!({})))["url"],
+        origin.url("/library")
+    );
+    let read = tool_text(&call(
+        "read_page",
+        json!({ "selector": "main > h1", "max_chars": 4 }),
+    ));
+    assert_eq!(
+        read,
+        format!(
+            "Page: \"Library\"\nURL: {}\n\n# On\n\n\
+             (cut off here, 4 of 8 characters in: go on with `offset` 4)\n",
+            origin.url("/library")
+        )
+    );
+    assert_eq!(
+        tool_json(&call("go_forward", json!({})))["url"],
+        origin.url("/note")
+    );
+    assert!(tool_error(&call("go_forward", json!({}))).contains("no page to go forward to"));
+    assert_eq!(
+        tool_json(&call("reload", json!({ "ignore_cache": true })))["outcome"],
+        "document"
+    );
+    assert_eq!(origin.count_of("/note"), 3);
+}
+
 /// The cookie called `name`, which must be there.
 fn cookie<'a>(cookies: &'a [Value], name: &str) -> &'a Value {
     cookies

@@ -28,6 +28,8 @@ pub enum CdpError {
     InvalidUrl(String),
     #[error("navigation to `{url}` failed: {reason}")]
     NavigationFailed { url: String, reason: String },
+    #[error("there is no page to go {0} to")]
+    NoHistory(&'static str),
     #[error("navigation to `{url}` timed out after {timeout_ms} ms waiting for {waiting_for}")]
     NavigationTimeout {
         url: String,
@@ -40,6 +42,8 @@ pub enum CdpError {
     UnknownFrame(String),
     #[error("`{0}` is not a CSS selector")]
     InvalidSelector(String),
+    #[error("nothing in the page matches `{0}`")]
+    NoMatch(String),
     #[error(
         "element `{0}` is not in the page any more, or no snapshot named it: take a new snapshot"
     )]

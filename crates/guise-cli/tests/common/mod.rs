@@ -319,6 +319,19 @@ impl Server {
         )
     }
 
+    /// `back`, `forward` or `reload`, without saying anything more.
+    pub fn go(&self, session: &str, operation: &str) -> Response {
+        self.request("POST", &Self::on_page(session, None, operation), None)
+    }
+
+    /// Reads the session's page.
+    pub fn read(&self, session: &str, query: &str) -> Value {
+        let path = format!("/v1/sessions/{session}/content?{query}");
+        let response = self.request("GET", &path, None);
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()
+    }
+
     /// Evaluates an expression in the session's page and returns its value. A promise is
     /// awaited.
     pub fn eval(&self, session: &str, expression: &str) -> Value {
@@ -974,6 +987,45 @@ pic.addEventListener('load', tell); pic.addEventListener('error', tell);
 const ANSWERING_WORKER: &str =
     "onmessage = asked => asked.ports[0].postMessage(new Function('return ' + asked.data)());";
 
+/// Much to read, and much that is not to be: what is hidden, and what is around it.
+const LIBRARY_PAGE: &str = r##"<!doctype html><title>Library</title>
+<style>.gone { display: none } .unseen { visibility: hidden } .bar a { display: inline-block }
+.row { display: flex } .up { white-space: pre-line }</style>
+<header><h2>The site</h2><nav class="bar"><a href="/a">Home</a><a href="/b">About</a></nav></header>
+<aside>An advertisement</aside>
+<main>
+<nav><a href="/up">Up</a></nav>
+<h1>On   <em>tea</em></h1>
+<p>Water &amp; leaves,<br>and <a href="/time?a=1&amp;b=(2)">some <b>time</b></a>, <a href="#more">more</a>.
+<span class="gone">hidden</span><span class="unseen">unseen <i style="visibility:visible">seen</i></span></p>
+<p></p><script>document.write('<p>Written by a script</p>')</script><noscript>no script</noscript>
+<ul><li>Green<ul><li>Sencha</li><li>Matcha</li></ul></li><li><p>Black</p><p>strong</p></li></ul>
+<ol start="3"><li>Boil</li><li value="7">Pour</li><li>Wait</li></ol>
+<table><caption>Prices</caption><tr><th>Tea</th><th colspan="2">Price</th></tr>
+<tr><td rowspan="2"><a href="/s">Sencha</a></td><td>9|5</td><td><del>12</del> 10</td></tr>
+<tr><td>8</td><td>x<br>y</td></tr><tr class="gone"><td>none</td></tr></table>
+<pre><code class="language-rust">fn pour() {
+    // ```
+}
+</code></pre>
+<p>Call <code>pour( )</code> now.</p>
+<blockquote><p>Tea is</p><p>good</p></blockquote>
+<a href="/card"><div><h3>A card</h3><p>with a text</p></div></a>
+<hr><p><img alt="A cup" src="/cup.png"><img src="/framed.png"><a href="/icon" aria-label="Cart"><svg><text>x</text></svg></a></p>
+<details><summary>More</summary>folded away</details>
+<div style="content-visibility: hidden">not drawn <p>either</p></div>
+<div class="row"><span>left</span><span>right</span></div>
+<p class="up">one
+two</p>
+<div id="host"><b slot="in">given</b></div>
+<select><option>Hot<option selected>Cold</select><input value="typed"><textarea>drafted</textarea>
+<iframe name="inner" src="http://localhost:PORT/hello" width="100" height="40"></iframe>
+<table role="presentation"><tr><td>laid</td><td>out</td></tr></table>
+</main>
+<footer>The end</footer>
+<script>host.attachShadow({ mode: 'open' }).innerHTML =
+  '<style>p { color: red }</style><p>In the shade: <slot name="in"></slot></p><p id="deep">deep down</p>';</script>"##;
+
 /// A web site for browsers to visit:
 ///
 /// - `/slow?ms=N` answers after `N` milliseconds,
@@ -987,6 +1039,12 @@ const ANSWERING_WORKER: &str =
 /// - `/nest` is a page with frames in it, one inside another and from two sites,
 /// - `/depot` is a page with downloads and file fields; `/report` is a small file it links
 ///   to, `/big` one of 100 MB and `/endless` one that never says its size, both slow,
+/// - `/late` is a page with a picture that takes 600 ms to come,
+/// - `/library` is a page with much to read in it,
+/// - `/turn-...` answers a page the first time, and then what comes after the dash:
+///   `nothing` (204), `file` (a download), `error` (503 and no page), `silence` (it
+///   hangs up) or `wait` (3 s late),
+/// - `/ask` is a form that is sent to `/asked`, which says how it was asked for,
 /// - `/where` answers as a lookup service that sees its visitor in Tokyo, and
 ///   `/where-unsure` as one that knows the address and nothing else,
 /// - `/login` sets the cookies `sid` (not readable by scripts) and `visit` (gone when
@@ -1011,7 +1069,13 @@ impl Origin {
                 .local_addr()
                 .map(|here| here.port().to_string())
                 .unwrap_or_default();
-            record.lock().unwrap().push(request);
+            let method = request.line.split(' ').next().unwrap_or("").to_string();
+            let came_before = {
+                let mut seen = record.lock().unwrap();
+                seen.push(request);
+                let asked = |seen: &&Seen| seen.line.split(' ').nth(1) == Some(&target);
+                seen.iter().filter(asked).count() > 1
+            };
             let (path, query) = target.split_once('?').unwrap_or((&target, ""));
             if path == "/slow" {
                 let ms = query.strip_prefix("ms=").and_then(|ms| ms.parse().ok());
@@ -1036,6 +1100,21 @@ impl Origin {
             };
             if let Some((content_type, body)) = other {
                 return respond(&mut stream, "200 OK", &content_type, &body);
+            }
+            match path.strip_prefix("/turn-").filter(|_| came_before) {
+                Some("nothing") => {
+                    return respond(&mut stream, "204 No Content", "text/html", b"");
+                }
+                Some("file") => {
+                    let named = "Content-Disposition: attachment; filename=turned.txt\r\n";
+                    return respond_with(&mut stream, "200 OK", "text/plain", named, b"turned");
+                }
+                Some("error") => {
+                    return respond(&mut stream, "503 Service Unavailable", "text/html", b"");
+                }
+                Some("silence") => return,
+                Some("wait") => std::thread::sleep(Duration::from_secs(3)),
+                _ => {}
             }
             if path == "/report" {
                 let named = "Content-Disposition: attachment; \
@@ -1090,6 +1169,16 @@ impl Origin {
                 DEPOT_PAGE
                     .replace("PORT", &port)
                     .replace("NOTING", NOTING_FILES)
+            } else if path == "/library" {
+                LIBRARY_PAGE.replace("PORT", &port)
+            } else if path == "/late" {
+                "<!doctype html><title>Late</title><img src='/slow?ms=600'>".to_string()
+            } else if path == "/ask" {
+                "<!doctype html><title>Ask</title>\
+                 <form method=post action=/asked><input name=q value=tea><button>Ask</button></form>"
+                    .to_string()
+            } else if path == "/asked" {
+                format!("<!doctype html><title>Asked</title><body>{method}")
             } else if path == "/annex" {
                 ANNEX_PAGE.replace("NOTING", NOTING_FILES)
             } else if path == "/chest" {

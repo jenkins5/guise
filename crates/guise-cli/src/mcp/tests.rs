@@ -105,6 +105,13 @@ async fn answer_of_the_api(
         }))
         .into_response();
     }
+    if path.contains("/content") {
+        return axum::Json(json!({
+            "url": "https://shop.example/", "title": "Shop", "content_type": "text/plain",
+            "content": "# Shop", "total_chars": 9, "next_offset": 6,
+        }))
+        .into_response();
+    }
     if path == "/v1/sessions" && method == Method::POST {
         let created = json!({
             "session_id": SESSION,
@@ -475,8 +482,12 @@ async fn the_tools_are_listed_the_same_way_every_time() {
             "session_list",
             "session_close",
             "navigate",
+            "go_back",
+            "go_forward",
+            "reload",
             "evaluate",
             "snapshot",
+            "read_page",
             "screenshot",
             "click",
             "mouse_move",
@@ -730,6 +741,27 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
             ),
         ),
         (
+            "go_back",
+            json!({ "session_id": SESSION }),
+            "POST",
+            on_session("/back"),
+            Some(json!({})),
+        ),
+        (
+            "go_forward",
+            json!({ "session_id": SESSION, "page_id": page, "wait_until": "commit" }),
+            "POST",
+            on_page("/forward"),
+            Some(json!({ "wait_until": "commit" })),
+        ),
+        (
+            "reload",
+            json!({ "session_id": SESSION, "ignore_cache": true, "timeout_ms": 5000 }),
+            "POST",
+            on_session("/reload"),
+            Some(json!({ "ignore_cache": true, "timeout_ms": 5000 })),
+        ),
+        (
             "evaluate",
             json!({ "session_id": SESSION, "expression": "1 + 1" }),
             "POST",
@@ -808,6 +840,25 @@ async fn every_tool_asks_the_api_what_its_http_call_would() {
             }),
             "GET",
             on_page("/snapshot?interactive_only=true&max_chars=900"),
+            None,
+        ),
+        (
+            "read_page",
+            json!({ "session_id": SESSION, "main_only": true }),
+            "GET",
+            on_session("/content?main_only=true&max_chars=50000"),
+            None,
+        ),
+        (
+            "read_page",
+            json!({
+                "session_id": SESSION, "page_id": page, "selector": "a&b=c #d", "format": "text",
+                "offset": 10, "max_chars": 5, "frame_id": "F2",
+            }),
+            "GET",
+            on_page(
+                "/content?format=text&frame=F2&max_chars=5&offset=10&selector=a%26b%3Dc%20%23d",
+            ),
             None,
         ),
         (
@@ -995,6 +1046,11 @@ async fn an_element_is_named_in_one_way_only() {
             json!({ "interactive_only": "yes" }),
             "true or false",
         ),
+        (
+            "read_page",
+            json!({ "selector": "p", "main_only": true }),
+            "not both",
+        ),
     ] {
         let said = refused(tool, arguments.clone()).await;
         assert!(said.contains(why), "{tool} {arguments}: {said}");
@@ -1044,6 +1100,15 @@ async fn the_answer_of_the_api_becomes_the_result_of_the_tool() {
             "Page: \"A \\\"shop\\\"\"\nURL: https://shop.example/\n\n- button \"Buy\" [ref=e1]\n(cut off"
         ),
         "{read}"
+    );
+
+    let text = fixture
+        .call("read_page", json!({ "session_id": SESSION }))
+        .await;
+    assert_eq!(
+        said(&text),
+        "Page: \"Shop\"\nURL: https://shop.example/\nType: text/plain\n\n# Shop\n\n\
+         (cut off here, 6 of 9 characters in: go on with `offset` 6)\n"
     );
 
     // A picture is a picture.
@@ -1435,7 +1500,7 @@ async fn a_legacy_client_has_to_begin_with_the_handshake() {
         .await;
 
     let listed = pipe.ask(7, "tools/list", json!({})).await;
-    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(27));
+    assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(31));
     assert!(listed["result"].get("resultType").is_none());
     let called = pipe
         .ask(8, "tools/call", json!({ "name": "session_list" }))

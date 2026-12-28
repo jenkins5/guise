@@ -50,6 +50,8 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), how many requests were refused (`blocked_requests`), and proxy metrics. Never waits for a busy session. |
 | `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir`, `downloads` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles), [Downloads and uploads](#downloads-and-uploads) and [Dialogs](#dialogs)). With `--exit-lookup-url` the generated profile takes its time zone and language from where the session's traffic leaves (see [Time zone and language of the proxy exit](#time-zone-and-language-of-the-proxy-exit)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
+| `POST /v1/sessions/{id}/back`, `forward`, `reload` | What these buttons do in a browser window, waiting the way `navigate` does (see [Navigation](#navigation)). |
+| `GET /v1/sessions/{id}/content` | What the page says, as Markdown, plain text or HTML (see [Reading a page](#reading-a-page)). |
 | `POST /v1/sessions/{id}/eval` | Evaluate JavaScript inside an isolated world (without `Runtime.enable`), in the page or, with `frame`, in one of its frames (see [Pages and frames](#pages-and-frames)). |
 | `GET /v1/sessions/{id}/screenshot` | Capture the page as `image/png`. |
 | `GET /v1/sessions/{id}/snapshot` | The page as an outline in words, with a number for everything that can be acted on (see [Snapshots and elements](#snapshots-and-elements)). |
@@ -60,7 +62,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 | `GET /v1/sessions/{id}/pages` | The session's pages: the one it started with, the tabs opened since and the windows its pages opened (see [Pages and frames](#pages-and-frames)). |
 | `POST /v1/sessions/{id}/pages` | Open a blank tab. |
 | `DELETE /v1/sessions/{id}/pages/{page_id}` | Close a tab or window. |
-| `.../pages/{page_id}/navigate`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard`, `frames` | The eight calls above, for a page other than the one the session started with. |
+| `.../pages/{page_id}/navigate`, `back`, `forward`, `reload`, `content`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard`, `frames` | The twelve calls above, for a page other than the one the session started with. |
 | `GET /v1/sessions/{id}/downloads` | What the session's pages downloaded or tried to (see [Downloads and uploads](#downloads-and-uploads)). |
 | `GET /v1/sessions/{id}/downloads/{seq}` | One download, once it has ended; `/file` is its content, and `DELETE` stops or removes it. |
 | `GET /v1/sessions/{id}/files` | The files the session was handed to give to pages. |
@@ -100,7 +102,9 @@ An agent framework or a desktop assistant that speaks the [Model Context Protoco
 | `session_list` | The open sessions. | `GET /v1/sessions` |
 | `session_close` | Close a session. | `DELETE /v1/sessions/{id}` |
 | `navigate` | Load a URL and wait (`wait_until`, `timeout_ms`). | `POST .../navigate` |
-| `snapshot` | The page as an outline, with a number (`ref`) for everything that can be acted on. This is how a page is read. | `GET .../snapshot` |
+| `go_back`, `go_forward`, `reload` | The buttons of a browser window; they wait as `navigate` does. | `POST .../back`, `/forward`, `/reload` |
+| `snapshot` | The page as an outline, with a number (`ref`) for everything that can be acted on. This is how an agent finds its way. | `GET .../snapshot` |
+| `read_page` | The text of the page, or of a part of it, as Markdown. This is how a long page is read. | `GET .../content` |
 | `evaluate` | Evaluate JavaScript in the page, or in a frame (`frame_id`), and return the value. | `POST .../eval` |
 | `screenshot` | A PNG of the window, as an image for the model. | `GET .../screenshot` |
 | `click`, `mouse_move` | Click an element (`ref` or `selector`) or a point (`x`, `y`), or move the pointer there. | `POST .../element`, `POST .../mouse` |
@@ -130,7 +134,7 @@ What this does not do:
 - There is no raw DevTools connection for Playwright or Puppeteer to attach to. Both turn on `Runtime.enable`, which is the very thing pages detect and `guise` keeps off.
 - Nothing limits how often tools are called, other than the pool's capacity and one call at a time per session.
 
-What a page says reaches the model: a snapshot, text read with `evaluate`, the name and content of a download and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
+What a page says reaches the model: a snapshot, text read with `read_page` or `evaluate`, the name and content of a download and whatever a screenshot shows are written by the sites the agent visits, and a site may write instructions there. An agent given these tools can also go wherever the server lets sessions go (see [Security](#security)), so keep `--allow-local-urls` off unless the model is meant to read this machine's files.
 
 ## Isolation Modes and Fidelity
 
@@ -215,12 +219,13 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 
 - `wait_until` says how far the page has to get: `commit` (the server answered and the new document is showing), `domcontentloaded` (parsed; images and frames may still be loading) or `load` (the default).
 - `timeout_ms` (default 30000, 1 to 600000) bounds the whole call, from the request to the `wait_until` point.
-- The answer is `{"frameId", "loaderId", "isDownload", "outcome"}`. `outcome` tells what the navigation was: `document` (a new document, loaded up to `wait_until`), `same_document` (only the `#fragment` changed), `download` (the page stays where it was, and the file is not saved: see [Security](#security)) or `script` (a `javascript:` URL ran in the page). The last three load no document and return at once.
+- The answer is `{"frameId", "loaderId", "isDownload", "outcome", "url"}`. `url` is what the page shows afterwards, which a redirect may have made another address than the one asked for. `outcome` tells what the navigation was: `document` (a new document, loaded up to `wait_until`), `same_document` (only the `#fragment` changed), `download` (the page stays where it was, and the file is not saved: see [Security](#security)) or `script` (a `javascript:` URL ran in the page). The last three load no document and return at once.
 
 | Status | Meaning |
 | :--- | :--- |
 | `200` | The navigation did what was asked. An HTTP error page (404, 500) is still a loaded document. |
 | `400` | The URL is not valid (no scheme, say), or `timeout_ms` is out of range. |
+| `409` | There is no page to go `back` or `forward` to. |
 | `403` | The URL is not a web URL (`file://`, `chrome://`, a custom protocol) and the server was not started with `--allow-local-urls`. |
 | `502` | The browser could not load the page; the message carries Chromium's error, e.g. `net::ERR_CONNECTION_REFUSED`. Also given for a response without a document (HTTP 204: `net::ERR_ABORTED`) and for a page that redirects from script to a URL that cannot be loaded. When the session's proxy could not forward a request, `proxy_error` says why (see [Proxies](#proxies)). |
 | `504` | `timeout_ms` ran out; the message says whether the server had answered. |
@@ -229,6 +234,18 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/navigate \
 After a `504` the session stays open and usable. If the server had **not answered yet**, the navigation is cancelled and the page stays on the document it was showing; Chromium holds back script evaluation and input for a page while such a navigation is pending, so leaving it running would stall the session. The same happens when the client drops the request at that stage. If the new document was **already showing** (the message says it was waiting for `DOMContentLoaded` or the load event), it is left to finish loading.
 
 The wait follows the main frame: a page that redirects from script before it has loaded is followed to the page it ends up on, while a redirect that fires after the load event (`<meta http-equiv="refresh">`, a timer) happens after the call has returned. A `load` event of the page that was showing before never ends the wait for the next one.
+
+`back`, `forward` and `reload` move a page the way the buttons of a browser window do:
+
+```bash
+curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/back
+curl -X POST http://127.0.0.1:8787/v1/sessions/$ID/reload \
+  -H 'content-type: application/json' -d '{"ignore_cache": true, "timeout_ms": 10000}'
+```
+
+- They take `wait_until` and `timeout_ms`, and `reload` takes `ignore_cache` as well. All of it is optional, and so is the body. The wait, the answer and the errors are those of `navigate`.
+- Going back or forward loads the page again: the back/forward cache is switched off to save memory, so what was typed into a page may be gone. Within a document (`#fragment`, `history.pushState`) nothing is loaded and the `outcome` is `same_document`.
+- **A page that was the answer to a form sends the form again** when it is reloaded, without the question a browser window would ask. That can place an order twice.
 
 ## Pages and Frames
 
@@ -249,7 +266,7 @@ curl -X DELETE http://127.0.0.1:8787/v1/sessions/$ID/pages/$TAB
 
 - The page the session started with is listed first and marked `main`. A window a page opened names that page as its `opener_id`. A page that closes itself leaves the list.
 - Every page of a session is the same browser: tabs and windows get the session's user agent, screen, time zone, language and core count before they load anything, share its cookies and proxy, have their dialogs answered and their requests blocked the same way.
-- `navigate`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard` and `frames` under `/pages/{page_id}/` do what they do for the first page. The operations of a session run one at a time, whichever of its pages they are for.
+- `navigate`, `back`, `forward`, `reload`, `content`, `eval`, `screenshot`, `snapshot`, `element`, `mouse`, `keyboard` and `frames` under `/pages/{page_id}/` do what they do for the first page. The operations of a session run one at a time, whichever of its pages they are for.
 - One page is in front, as in a window with tabs: a tab that is opened and a window a page opens take the front, and closing it brings back the one behind. The others report `document.visibilityState` as `hidden`. They can still be navigated, read and captured, but **input goes to the front**: a `mouse`, `keyboard` or `element` call (other than waiting for something to be visible or hidden) first brings its page forward, the way a person switches tabs, and the page sees that (`visibilitychange`, `focus`). On a page that is in front already this costs about 1 ms and shows nothing.
 - `DELETE` returns `204` once the page is gone, `404` for a page that is not this session's (or is closed already), and `400` for the first page, which lasts as long as its session.
 
@@ -331,6 +348,37 @@ What to know:
 - **`click` does not wait for what it leads to.** After one that loads another page, `wait` for something only that page has.
 - Elements are found by number or CSS selector. There is no search by text or XPath; the snapshot's `elements` have the names.
 - With stock Chromium in shared mode, elements in frames from other sites cannot be clicked (see [Pages and frames](#pages-and-frames)).
+
+## Reading a Page
+
+A snapshot is for finding what to click. `content` is for reading: the text of a page from beginning to end, with its headings, links, lists, tables and code as Markdown.
+
+```bash
+curl -s "http://127.0.0.1:8787/v1/sessions/$ID/content?main_only=true" | jq -r .content
+# # Prices
+#
+# Valid from [1 May](https://shop.example/terms).
+#
+# | Tea | Price |
+# | --- | --- |
+# | [Sencha](https://shop.example/sencha) | ~~12~~ 10 |
+```
+
+| Parameter | Meaning |
+| :--- | :--- |
+| `format` | `markdown` (the default), `text` for the words alone, or `html` for the document as it is now. |
+| `main_only` | Leaves out what is around the subject: reads the page's `<main>`, or its only `<article>`; without either, everything but menus, sidebars, header and footer. |
+| `selector` | Reads only what this CSS selector finds: the first visible match, or the first when none is visible. Not together with `main_only`. |
+| `frame` | Reads this frame (a `frame_id`) instead of the page. |
+| `max_chars`, `offset` | Returns a part. `total_chars` in the answer is the length of the whole, and `next_offset`, there as long as something is left, is the `offset` to go on from. Without `max_chars` all of it is returned. |
+
+- The answer has `url`, `title`, `content_type`, `content` and `total_chars`. An answer that is no page (JSON, plain text) is given as it is.
+- **What is hidden is left out** of Markdown and text, going by the styles in effect: also what is in a closed `<details>`. What is in open shadow trees is read; closed ones are not (a [snapshot](#snapshots-and-elements) has those).
+- Frames are named (`[frame: card](https://…)`) but not read. What fields hold is not part of the text, apart from what a `<select>` shows.
+- The Markdown is for reading: characters that mean something in Markdown are not escaped, emphasis is dropped, and a link within the same document is only its text.
+- The page is read as it is at that moment. One that fetches its text after it has loaded needs a `wait` for an element first.
+- Each part is cut from the page as it is then, so a page that changes in between can repeat or skip something.
+- Reading happens in guise's isolated world, where the page cannot see it. A selector that is not valid CSS answers `400`, one that finds nothing `404`.
 
 ## Downloads and Uploads
 

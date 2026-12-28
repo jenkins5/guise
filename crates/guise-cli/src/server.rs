@@ -16,9 +16,10 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use guise_cdp::navigation::url_for_error;
 use guise_cdp::{
-    CdpError, DialogPolicy, DialogRecord, DownloadPolicy, DownloadRecord, DownloadState,
-    ElementReport, ElementState, ElementTarget, FrameInfo, MouseButton, Navigation, PageInfo,
-    PageReport, ResourceType, Snapshot, SnapshotOptions, WaitUntil,
+    CdpError, ContentFormat, ContentOptions, DialogPolicy, DialogRecord, Direction, DownloadPolicy,
+    DownloadRecord, DownloadState, ElementReport, ElementState, ElementTarget, FrameInfo,
+    MouseButton, Navigation, PageContent, PageInfo, PageReport, ResourceType, Snapshot,
+    SnapshotOptions, WaitUntil,
 };
 use guise_pool::{
     BrowserKind, BrowserPool, FileError, HandedFile, IsolationMode, PoolStats, SessionFiles,
@@ -302,6 +303,10 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/profiles/generate", post(generate_profile))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/{id}/navigate", post(navigate_session))
+        .route("/v1/sessions/{id}/back", post(go_back))
+        .route("/v1/sessions/{id}/forward", post(go_forward))
+        .route("/v1/sessions/{id}/reload", post(reload_session))
+        .route("/v1/sessions/{id}/content", get(session_content))
         .route("/v1/sessions/{id}/eval", post(eval_session))
         .route("/v1/sessions/{id}/screenshot", get(screenshot_session))
         .route("/v1/sessions/{id}/mouse", post(mouse_session))
@@ -322,6 +327,19 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/v1/sessions/{id}/pages/{page_id}/navigate",
             post(navigate_session),
+        )
+        .route("/v1/sessions/{id}/pages/{page_id}/back", post(go_back))
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/forward",
+            post(go_forward),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/reload",
+            post(reload_session),
+        )
+        .route(
+            "/v1/sessions/{id}/pages/{page_id}/content",
+            get(session_content),
         )
         .route("/v1/sessions/{id}/pages/{page_id}/eval", post(eval_session))
         .route(
@@ -937,9 +955,15 @@ async fn settle<T>(
     // The session is fine; what was asked for is not in it (any more).
     if matches!(
         err,
-        CdpError::UnknownPage(_) | CdpError::UnknownFrame(_) | CdpError::UnknownElement(_)
+        CdpError::UnknownPage(_)
+            | CdpError::UnknownFrame(_)
+            | CdpError::UnknownElement(_)
+            | CdpError::NoMatch(_)
     ) {
         return Err(api_error(StatusCode::NOT_FOUND, err.to_string()));
+    }
+    if matches!(err, CdpError::NoHistory(_)) {
+        return Err(api_error(StatusCode::CONFLICT, err.to_string()));
     }
     if guard.handle().is_alive() {
         let status = match err {
@@ -994,28 +1018,106 @@ async fn navigate_session(
     at: OnPage,
     Json(body): Json<NavigateBody>,
 ) -> Result<Json<Navigation>, ApiError> {
-    let id = at.session;
     let timeout = checked_timeout(body.timeout_ms)?;
+    check_url(&state, &body.url)?;
+    move_page(state, at, Move::To(body.url), body.wait_until, timeout).await
+}
 
-    match state.access.check_navigation_url(&body.url) {
-        Ok(()) => {}
-        Err(UrlRefusal::Invalid) => {
-            let err = CdpError::InvalidUrl(url_for_error(&body.url));
-            return Err(api_error(StatusCode::BAD_REQUEST, err.to_string()));
-        }
-        Err(UrlRefusal::NonWebScheme(scheme)) => {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "navigating to `{scheme}:` URLs is disabled: only web URLs (http, https, \
-                     data, blob, javascript, about:blank) are allowed, because other schemes \
-                     can reach this machine's files, browser internals or installed \
-                     applications. Start the server with --allow-local-urls to lift this"
-                ),
-            ));
+/// How to go through the history, or to reload. All of it can be left out, and the body
+/// with it.
+#[derive(Deserialize)]
+#[serde(default)]
+struct RevisitBody {
+    timeout_ms: u64,
+    wait_until: WaitUntil,
+}
+
+impl Default for RevisitBody {
+    fn default() -> Self {
+        Self {
+            timeout_ms: default_nav_timeout_ms(),
+            wait_until: WaitUntil::default(),
         }
     }
+}
 
+#[derive(Default, Deserialize)]
+struct ReloadBody {
+    #[serde(flatten)]
+    how: RevisitBody,
+    /// Ask for everything anew instead of taking it from the browser's cache.
+    #[serde(default)]
+    ignore_cache: bool,
+}
+
+async fn go_back(
+    State(state): State<AppState>,
+    at: OnPage,
+    body: Option<Json<RevisitBody>>,
+) -> Result<Json<Navigation>, ApiError> {
+    let how = body.unwrap_or_default().0;
+    let timeout = checked_timeout(how.timeout_ms)?;
+    let back = Move::Through(Direction::Back);
+    move_page(state, at, back, how.wait_until, timeout).await
+}
+
+async fn go_forward(
+    State(state): State<AppState>,
+    at: OnPage,
+    body: Option<Json<RevisitBody>>,
+) -> Result<Json<Navigation>, ApiError> {
+    let how = body.unwrap_or_default().0;
+    let timeout = checked_timeout(how.timeout_ms)?;
+    let forward = Move::Through(Direction::Forward);
+    move_page(state, at, forward, how.wait_until, timeout).await
+}
+
+async fn reload_session(
+    State(state): State<AppState>,
+    at: OnPage,
+    body: Option<Json<ReloadBody>>,
+) -> Result<Json<Navigation>, ApiError> {
+    let ReloadBody { how, ignore_cache } = body.unwrap_or_default().0;
+    let timeout = checked_timeout(how.timeout_ms)?;
+    let reload = Move::Reload { ignore_cache };
+    move_page(state, at, reload, how.wait_until, timeout).await
+}
+
+/// Refuses a URL that a session is not to be sent to.
+fn check_url(state: &AppState, url: &str) -> Result<(), ApiError> {
+    match state.access.check_navigation_url(url) {
+        Ok(()) => Ok(()),
+        Err(UrlRefusal::Invalid) => {
+            let err = CdpError::InvalidUrl(url_for_error(url));
+            Err(api_error(StatusCode::BAD_REQUEST, err.to_string()))
+        }
+        Err(UrlRefusal::NonWebScheme(scheme)) => Err(api_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "navigating to `{scheme}:` URLs is disabled: only web URLs (http, https, \
+                 data, blob, javascript, about:blank) are allowed, because other schemes \
+                 can reach this machine's files, browser internals or installed \
+                 applications. Start the server with --allow-local-urls to lift this"
+            ),
+        )),
+    }
+}
+
+/// What a page can be made to show.
+enum Move {
+    To(String),
+    Through(Direction),
+    Reload { ignore_cache: bool },
+}
+
+async fn move_page(
+    state: AppState,
+    at: OnPage,
+    to: Move,
+    wait_until: WaitUntil,
+    timeout: Duration,
+) -> Result<Json<Navigation>, ApiError> {
+    let id = at.session;
     let guard = lock_session(&state, id).await?;
     let proxy_metrics = guard.handle().proxy_bridge().map(|bridge| bridge.metrics());
     let proxy_failures = |metrics: &ProxyMetrics| metrics.failed_requests.load(Ordering::Relaxed);
@@ -1024,7 +1126,19 @@ async fn navigate_session(
     let handle = guard.handle();
     let operation = async {
         let page = handle.page(at.page.as_deref()).await?;
-        page.navigate(&body.url, body.wait_until, timeout).await
+        match to {
+            Move::To(url) => page.navigate(&url, wait_until, timeout).await,
+            Move::Through(direction) => {
+                let entry = page.history_entry(direction).await?;
+                // The tab a browser starts with begins on a page of the browser's own, which
+                // a client is not let onto and did not come from.
+                if state.access.check_navigation_url(&entry.url).is_err() {
+                    return Err(CdpError::NoHistory(direction.name()));
+                }
+                page.revisit(&entry, wait_until, timeout).await
+            }
+            Move::Reload { ignore_cache } => page.reload(ignore_cache, wait_until, timeout).await,
+        }
     };
     let result = guard.run(operation).await;
 
@@ -1718,6 +1832,57 @@ async fn snapshot_session(
             max_chars: query.max_chars,
         })
         .await
+    };
+    let result = guard.run(operation).await;
+    Ok(Json(settle(&state, id, guard, result).await?))
+}
+
+#[derive(Deserialize)]
+struct ContentQuery {
+    /// `markdown` (the default), `text` or `html`.
+    #[serde(default)]
+    format: ContentFormat,
+    /// Only what this CSS selector finds.
+    selector: Option<String>,
+    /// The frame to read, by the `frame_id` that `frames` lists. Without it, the page's
+    /// own document.
+    frame: Option<String>,
+    /// Leave out menus, the footer and whatever else is around the page's subject.
+    #[serde(default)]
+    main_only: bool,
+    /// How many characters to skip, to go on where an earlier answer stopped.
+    #[serde(default)]
+    offset: usize,
+    /// How many characters to return at most. Without it, all of them.
+    max_chars: Option<usize>,
+}
+
+/// Reads what a page says.
+async fn session_content(
+    State(state): State<AppState>,
+    at: OnPage,
+    Query(query): Query<ContentQuery>,
+) -> Result<Json<PageContent>, ApiError> {
+    if query.selector.is_some() && query.main_only {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "pass selector or main_only, not both".to_string(),
+        ));
+    }
+    let options = ContentOptions {
+        format: query.format,
+        selector: query.selector,
+        frame: query.frame,
+        main_only: query.main_only,
+        offset: query.offset,
+        max_chars: query.max_chars,
+    };
+    let id = at.session;
+    let guard = lock_session(&state, id).await?;
+    let handle = guard.handle();
+    let operation = async {
+        let page = handle.page(at.page.as_deref()).await?;
+        page.content(&options).await
     };
     let result = guard.run(operation).await;
     Ok(Json(settle(&state, id, guard, result).await?))

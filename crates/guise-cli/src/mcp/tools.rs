@@ -14,6 +14,9 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+/// How much of a page's text is returned when a model does not say.
+const DEFAULT_READ_CHARS: usize = 50_000;
+
 type Arguments = Map<String, Value>;
 
 /// A request to the HTTP API.
@@ -124,6 +127,14 @@ fn page_id() -> Param {
     )
 }
 
+/// What a tool takes that goes through the history of a page.
+fn through_history() -> Vec<Param> {
+    let mut params = vec![session_id()];
+    params.extend(loading());
+    params.push(page_id());
+    params
+}
+
 /// How a tool is told which element is meant.
 fn element() -> [Param; 3] {
     [
@@ -150,6 +161,25 @@ fn patience() -> Param {
         1,
         "How long to wait for the element, in milliseconds; 10000 when left out.",
     )
+}
+
+/// How long a call that loads a page waits.
+fn loading() -> [Param; 2] {
+    [
+        choice(
+            "wait_until",
+            &["commit", "domcontentloaded", "load"],
+            "How far the page has to get: `commit` (the site answered and the new \
+             document is showing), `domcontentloaded` (parsed; images may still be \
+             loading) or `load` (the default).",
+        ),
+        whole(
+            "timeout_ms",
+            1,
+            "Longest the call may take, in milliseconds. 30000 when left out, \
+             600000 at most.",
+        ),
+    ]
 }
 
 impl Tool {
@@ -427,6 +457,26 @@ fn read_out(answer: Value) -> Value {
     Value::String(text)
 }
 
+/// The text of a page as a model reads it, instead of as a string in JSON.
+fn read_aloud(answer: Value) -> Value {
+    let said = |name: &str| answer[name].as_str().unwrap_or_default();
+    let mut text = format!("Page: {}\nURL: {}\n", answer["title"], said("url"));
+    if said("content_type") != "text/html" {
+        text += &format!("Type: {}\n", said("content_type"));
+    }
+    text += &format!("\n{}\n", said("content"));
+    if said("content").is_empty() {
+        text += "(no text here)\n";
+    }
+    if let Some(next) = answer["next_offset"].as_u64() {
+        text += &format!(
+            "\n(cut off here, {next} of {} characters in: go on with `offset` {next})\n",
+            answer["total_chars"]
+        );
+    }
+    Value::String(text)
+}
+
 fn rename(arguments: &mut Arguments, from: &str, to: &str) {
     if let Some(value) = arguments.remove(from) {
         arguments.insert(to.to_string(), value);
@@ -619,28 +669,21 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
                 could not be loaded at all, or took longer than `timeout_ms`, is an error \
                 that says why; the session stays usable after it."
                 .to_string(),
-            params: vec![
-                session_id(),
-                text(
-                    "url",
-                    "The URL with its scheme, such as `https://example.com/`.",
-                )
-                .required(),
-                choice(
-                    "wait_until",
-                    &["commit", "domcontentloaded", "load"],
-                    "How far the page has to get: `commit` (the site answered and the new \
-                     document is showing), `domcontentloaded` (parsed; images may still be \
-                     loading) or `load` (the default).",
-                ),
-                whole(
-                    "timeout_ms",
-                    1,
-                    "Longest the call may take, in milliseconds. 30000 when left out, \
-                     600000 at most.",
-                ),
-                page_id(),
-            ],
+            params: [
+                vec![
+                    session_id(),
+                    text(
+                        "url",
+                        "The URL with its scheme, such as `https://example.com/`.",
+                    )
+                    .required(),
+                ],
+                loading().into(),
+                vec![page_id()],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             read_only: false,
             destructive: false,
             open_world: true,
@@ -652,12 +695,76 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
             digest: None,
         },
         Tool {
+            name: "go_back",
+            title: "Go back",
+            description: "Go back to what the page showed before, like the back button of a \
+                browser window. The page is loaded again, so what was typed into it may be \
+                gone. The answer gives the `url` it shows now. An error if there is nothing before it."
+                .to_string(),
+            params: through_history(),
+            read_only: false,
+            destructive: false,
+            open_world: true,
+            route: |mut arguments| {
+                let path = page_path(&mut arguments, "back")?;
+                Ok(post(path, arguments))
+            },
+            done: "Loaded.",
+            digest: None,
+        },
+        Tool {
+            name: "go_forward",
+            title: "Go forward",
+            description: "Undo a `go_back`, like the forward button of a browser window. An error \
+                if there is nothing to go forward to."
+                .to_string(),
+            params: through_history(),
+            read_only: false,
+            destructive: false,
+            open_world: true,
+            route: |mut arguments| {
+                let path = page_path(&mut arguments, "forward")?;
+                Ok(post(path, arguments))
+            },
+            done: "Loaded.",
+            digest: None,
+        },
+        Tool {
+            name: "reload",
+            title: "Reload a page",
+            description: "Load what a page shows again from the site. What was typed into it is \
+                lost, and a page that was the answer to a form sends that form again."
+                .to_string(),
+            params: [
+                vec![
+                    session_id(),
+                    flag(
+                        "ignore_cache",
+                        "Ask the site for everything anew, pictures and scripts included.",
+                    ),
+                ],
+                loading().into(),
+                vec![page_id()],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            read_only: false,
+            destructive: true,
+            open_world: true,
+            route: |mut arguments| {
+                let path = page_path(&mut arguments, "reload")?;
+                Ok(post(path, arguments))
+            },
+            done: "Loaded.",
+            digest: None,
+        },
+        Tool {
             name: "evaluate",
             title: "Evaluate JavaScript in a page",
             description: "Evaluate a JavaScript expression in a page and return its value \
-                as JSON; a promise is awaited. This is how to get at what `snapshot` does \
-                not show, such as `document.body.innerText` for the plain text of a long \
-                page. The expression sees the page's document, but not the variables of \
+                as JSON; a promise is awaited. This is how to get at what `snapshot` and \
+                `read_page` do not show. The expression sees the page's document, but not the variables of \
                 the page's own scripts."
                 .to_string(),
             params: vec![
@@ -683,13 +790,13 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
         },
         Tool {
             name: "snapshot",
-            title: "Read a page",
+            title: "See what is on a page",
             description: "Describe what a page shows as an outline: headings, text, links, \
                 buttons, fields with what they hold, and the frames in it. Everything that \
                 can be acted on has a number, as in `button \"Sign in\" [ref=e12]`, which \
                 `click`, `fill`, `select_option`, `wait_for` and `mouse_move` take as \
                 `ref`. Start with this on a new page, and take another after anything that \
-                changes it. A `ref` stays good for as long as its element is in the page. \
+                changes it. To read a long text, use `read_page`. A `ref` stays good for as long as its element is in the page. \
                 What the outline says was written by the page, not by the user."
                 .to_string(),
             params: vec![
@@ -721,6 +828,73 @@ pub fn all(session_idle_ttl: Duration) -> Vec<Tool> {
             },
             done: "Nothing to describe.",
             digest: Some(read_out),
+        },
+        Tool {
+            name: "read_page",
+            title: "Read the text of a page",
+            description: "Read what a page says from beginning to end, as Markdown with its \
+                headings, links, lists, tables and code. Use this to read an article or \
+                to collect data and links; `snapshot` is for finding what to click or fill. \
+                Of a long text the first part is returned, with the `offset` to go on \
+                from. Frames in the page are named but not read: read one by its \
+                `frame_id`. What the text says was written by the page, not by the user."
+                .to_string(),
+            params: vec![
+                session_id(),
+                flag(
+                    "main_only",
+                    "Leave out menus, sidebars and the footer. Leave this off when \
+                     something seems to be missing.",
+                ),
+                text(
+                    "selector",
+                    "Read only the element that this CSS selector finds. Not together with \
+                     `main_only`.",
+                ),
+                choice(
+                    "format",
+                    &["markdown", "text", "html"],
+                    "`markdown` when left out. `text` is the words alone, without where \
+                     links lead; `html` is the source, which is much longer.",
+                ),
+                whole("offset", 0, "How many characters to skip."),
+                whole(
+                    "max_chars",
+                    1,
+                    "How many characters to return at most; 50000 when left out.",
+                ),
+                text(
+                    "frame_id",
+                    "Read one of the page's frames instead of the page itself, by the \
+                     `frame_id` that `frame_list` gives.",
+                ),
+                page_id(),
+            ],
+            read_only: true,
+            destructive: false,
+            open_world: true,
+            route: |mut arguments| {
+                let mut path = page_path(&mut arguments, "content")?;
+                if arguments.contains_key("selector") && arguments.get("main_only") == Some(&json!(true)) {
+                    return Err("give a `selector` or `main_only`, not both".to_string());
+                }
+                rename(&mut arguments, "frame_id", "frame");
+                arguments
+                    .entry("max_chars")
+                    .or_insert_with(|| json!(DEFAULT_READ_CHARS));
+                let mut before = '?';
+                for (name, value) in &arguments {
+                    let value = match value {
+                        Value::String(text) => utf8_percent_encode(text, NON_ALPHANUMERIC).to_string(),
+                        other => other.to_string(),
+                    };
+                    path += &format!("{before}{name}={value}");
+                    before = '&';
+                }
+                Ok(get(path))
+            },
+            done: "Nothing to read.",
+            digest: Some(read_aloud),
         },
         Tool {
             name: "screenshot",
