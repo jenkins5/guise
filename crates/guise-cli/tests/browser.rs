@@ -3051,7 +3051,7 @@ fn a_persistent_profile_keeps_its_storage_between_sessions() {
     assert_eq!(server.eval(&again, "localStorage.getItem('login')"), "kept");
     let kept = server.cookies(&again);
     let names: Vec<&str> = kept.iter().filter_map(|c| c["name"].as_str()).collect();
-    assert_eq!(names, ["lasting"]);
+    assert_eq!(names, ["lasting"], "{}", server.log());
     assert_eq!(sent_cookies(&server, &origin, &again), "lasting=1");
     assert_eq!(server.close(&again).status, 204);
     // A persistent profile is never deleted by the server.

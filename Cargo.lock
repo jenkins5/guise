@@ -542,6 +542,7 @@ dependencies = [
 name = "guise-pool"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "guise-cdp",
  "guise-profile",
  "guise-proxy",

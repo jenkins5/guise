@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -178,6 +178,12 @@ impl Drop for ProfileDirLease {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.path);
     }
+}
+
+/// Whether a path is spelled the way Windows spells the ones it has no other spelling
+/// for: `\\?\…`. Never so on other systems.
+fn is_verbatim(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
 }
 
 struct ManagedBrowser {
@@ -756,7 +762,19 @@ impl BrowserPool {
         };
         std::fs::create_dir_all(dir).map_err(unusable)?;
         // Resolved so that two spellings of one directory count as the same directory.
-        let path = dir.canonicalize().map_err(unusable)?;
+        // Windows spells a resolved path `\\?\C:\…`, and in a profile directory given to
+        // it like that Chromium makes no cookie database: the session has its cookies,
+        // and they are gone with it. It gets `C:\…`.
+        let path = dunce::canonicalize(dir).map_err(unusable)?;
+        if is_verbatim(&path) {
+            return Err(PoolError::ProfileDirUnusable {
+                path,
+                reason: "a browser keeps no cookies there. The directory has to be on a \
+                         drive (`C:\\…`, not a network share), with a path of at most 256 \
+                         characters and without a name Windows reserves, such as `aux`"
+                    .to_string(),
+            });
+        }
         let mut dirs = self
             .inner
             .profile_dirs
@@ -1537,6 +1555,29 @@ mod tests {
             dir.is_dir(),
             "releasing a claim never deletes the directory"
         );
+    }
+
+    /// Given `\\?\C:\…`, which is how Windows spells a resolved path, Chromium keeps no
+    /// cookies.
+    #[cfg(windows)]
+    #[test]
+    fn a_browser_gets_its_profile_dir_in_the_ordinary_spelling() {
+        let pool = BrowserPool::new(PoolConfig::default());
+        let root = tempfile::tempdir().unwrap();
+        let resolved = root.path().canonicalize().unwrap();
+        assert!(is_verbatim(&resolved), "{}", resolved.display());
+
+        let dir = resolved.join("team").join("account-1");
+        let lease = pool.lease_profile_dir(&dir).unwrap();
+        assert!(!is_verbatim(lease.path()), "{}", lease.path().display());
+        assert_eq!(lease.path().canonicalize().unwrap(), dir);
+
+        // `aux` is a device, unless it is spelled like that.
+        let refused = pool.lease_profile_dir(&resolved.join("aux"));
+        let Err(PoolError::ProfileDirUnusable { reason, .. }) = refused else {
+            panic!("a directory without an ordinary spelling was taken");
+        };
+        assert!(reason.contains("no cookies"), "{reason}");
     }
 
     #[test]

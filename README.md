@@ -658,6 +658,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions \
 - The session gets a browser process of its own (also in `shared` mode) and runs in that browser's default context, so its data is written to the directory. The response and `GET /v1/sessions` report `"persistent": true`.
 - The directory is created if missing and is never deleted. Use it with the same identity every time, so that the stored cookies keep meeting the same fingerprint: send back the `profile` the first session returned (see [Generated Devices](#generated-devices)), or at least the same seed.
 - One session per directory: a second request for a directory that is in use answers `409`, as does a directory that another browser process has open. A path that cannot be created or is not a directory answers `400`.
+- On Windows the directory has to be on a drive (not a network share), with a path of at most 256 characters and without a name Windows reserves (`aux`, `con`, …). Anything else answers `400`, because a browser keeps no cookies there.
 - Data is saved when the session is closed (`DELETE`, idle TTL or server shutdown): the browser is asked to exit normally and is given 10 seconds before it is killed. If the browser crashes or is killed, cookies and `localStorage` written in the last moments can be lost.
 - Cookies without an expiry date (session cookies) are not kept, the same as when a regular browser is restarted.
 - A `proxy` or `blocked_domains` setting applies to the whole browser process of that session.
