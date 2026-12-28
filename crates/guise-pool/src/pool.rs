@@ -1128,14 +1128,24 @@ async fn started_in_language_of(page: &TargetSession, profile: &FingerprintProfi
     static EXPLAINED: AtomicBool = AtomicBool::new(false);
 
     let locale = &profile.locale_tz.locale;
-    let own = match page
-        .eval_isolated("Intl.DateTimeFormat().resolvedOptions().locale")
-        .await
-    {
-        Ok(serde_json::Value::String(own)) => own,
-        other => {
-            debug!(?other, "the browser did not say what locale it started in");
-            return false;
+    // Asked more than once if need be. Its page may just be changing over to the one it
+    // starts with, and taking that for the wrong language would have the pages say
+    // another locale than their workers.
+    let mut turns = 5;
+    let own = loop {
+        turns -= 1;
+        match page
+            .eval_isolated("Intl.DateTimeFormat().resolvedOptions().locale")
+            .await
+        {
+            Ok(serde_json::Value::String(own)) => break own,
+            Err(CdpError::Protocol { .. }) if turns > 0 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => {
+                warn!(?other, "the browser did not say what locale it started in");
+                return false;
+            }
         }
     };
     if browser_speaks(&own, locale) {

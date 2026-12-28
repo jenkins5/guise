@@ -1034,7 +1034,7 @@ fn a_browser_of_its_own_is_in_the_language_of_its_session() {
     // The name a German browser has for its locale, which is that of its interface,
     // and its way of writing.
     let german = json!(["de", "15.1.2026, 12:00:00", "1.234,5"]);
-    assert_eq!(server.eval(&id, TONGUE), german);
+    assert_eq!(server.eval(&id, TONGUE), german, "{}", server.log());
     assert_eq!(server.eval(&id, "navigator.language"), "de-DE");
     // The same wherever it is read: nothing was set on the page that the rest of the
     // browser would not have.
@@ -4366,7 +4366,18 @@ fn a_page_that_crashes_says_so_and_can_be_loaded_again() {
         let ask = |operation: &str, body: Value| {
             server.request("POST", &Server::on_page(&id, None, operation), Some(&body))
         };
-        says_so("going there", &|| server.navigate(&id, "chrome://crash"));
+        // The browser is done with this address once it has told the page to crash, which
+        // may take the page a moment.
+        let crash = || {
+            assert_eq!(server.navigate(&id, "chrome://crash").status, 502);
+            assert!(
+                eventually(Duration::from_secs(20), || {
+                    ask("eval", json!({ "expression": "1" })).status == 502
+                }),
+                "{isolation}"
+            );
+        };
+        crash();
         says_so("eval", &|| ask("eval", json!({ "expression": "1" })));
         says_so("click", &|| {
             ask("element", json!({ "action": "click", "selector": "h1" }))
@@ -4389,13 +4400,13 @@ fn a_page_that_crashes_says_so_and_can_be_loaded_again() {
         assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
 
         // By its address as well.
-        says_so("going there", &|| server.navigate(&id, "chrome://crash"));
+        crash();
         assert_eq!(server.navigate(&id, &origin.url("/form")).status, 200);
         assert_eq!(server.eval(&id, "document.title"), "/form");
         assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
 
         // And by going back.
-        says_so("going there", &|| server.navigate(&id, "chrome://crash"));
+        crash();
         assert_eq!(server.go(&id, "back").status, 200, "{isolation}");
         assert_eq!(server.eval(&id, "document.title"), "/hello");
         assert_eq!(server.eval(&id, TOLD), who, "{isolation}");
