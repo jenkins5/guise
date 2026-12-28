@@ -6,6 +6,7 @@
 # Reference repositories
 /camoucat/
 /fingerprint-chromium/
+/ff-ruyijs/
 
 # macOS
 .DS_Store
