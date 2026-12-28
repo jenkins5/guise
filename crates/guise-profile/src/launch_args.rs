@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::locale::{is_plausible_timezone, is_valid_language_tag, language_list};
-use crate::model::{FingerprintProfile, NoisePolicy, SpoofFeature};
+use crate::model::{FingerprintProfile, Geolocation, NoisePolicy, SpoofFeature};
 
 /// The operating system a browser is started on. Each has its own way of telling a
 /// browser which language to come up in and which time zone it is in (see
@@ -161,6 +161,7 @@ pub struct ContextOverride {
     pub viewport_height: u32,
     pub device_scale_factor: f64,
     pub hardware_concurrency: u8,
+    pub geolocation: Option<Geolocation>,
 }
 
 pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
@@ -178,6 +179,7 @@ pub fn to_context_override(profile: &FingerprintProfile) -> ContextOverride {
         viewport_height: profile.screen.avail_height,
         device_scale_factor: profile.screen.device_scale_factor,
         hardware_concurrency: profile.hardware_concurrency,
+        geolocation: profile.locale_tz.geolocation,
     }
 }
 

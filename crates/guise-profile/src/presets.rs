@@ -6,8 +6,8 @@ use crate::locale::{
     accept_language_header, default_language_tags, is_valid_language_tag, language_tags,
 };
 use crate::model::{
-    BrowserBrand, FingerprintProfile, LocaleTimezone, NoisePolicy, Platform, ScreenProfile,
-    SpoofFeature, WebGlMode, expected_device_memory_gb,
+    BrowserBrand, FingerprintProfile, Geolocation, LocaleTimezone, NoisePolicy, Platform,
+    ScreenProfile, SpoofFeature, WebGlMode, expected_device_memory_gb,
 };
 
 /// Default Chromium version aligned with the bundled `fingerprint-chromium` tag.
@@ -29,6 +29,9 @@ pub struct GenerateOptions {
     pub locale: Option<String>,
     /// Optional explicit Accept-Language header.
     pub accept_language: Option<String>,
+    /// Optional position to give pages that ask for the visitor's.
+    #[serde(default)]
+    pub geolocation: Option<Geolocation>,
     /// Optional noise policy override.
     pub noise_policy: Option<NoisePolicy>,
     /// Full version of the browser that will run the profile (`150.0.7871.186`), so the
@@ -145,7 +148,7 @@ impl ProfileGenerator {
                 timezone,
                 locale,
                 accept_language,
-                geolocation: None,
+                geolocation: opts.geolocation,
             },
             noise_policy,
             webrtc_public_ip: None,

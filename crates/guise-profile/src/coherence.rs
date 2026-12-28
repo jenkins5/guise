@@ -219,6 +219,19 @@ pub fn validate_coherence(profile: &FingerprintProfile, host_os: Platform) -> Ve
         });
     }
 
+    if let Some(position) = &profile.locale_tz.geolocation
+        && !position.is_valid()
+    {
+        issues.push(CoherenceIssue {
+            code: "invalid_geolocation",
+            severity: CoherenceSeverity::Error,
+            message: format!(
+                "geolocation {}, {} with an accuracy of {} m is not a position: latitude goes from -90 to 90, longitude from -180 to 180, and accuracy is not negative",
+                position.latitude, position.longitude, position.accuracy
+            ),
+        });
+    }
+
     // 6. Cross-OS host parity warning (inspired by Camoucat's canvas/rasterization matrix).
     if profile.platform != host_os && matches!(profile.noise_policy, NoisePolicy::NativeStrict) {
         issues.push(CoherenceIssue {
@@ -252,6 +265,7 @@ fn short_gpu_name(renderer: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Geolocation;
     use crate::presets::{GenerateOptions, ProfileGenerator};
 
     #[test]
@@ -426,6 +440,32 @@ mod tests {
             "accept_language_locale_mismatch",
             CoherenceSeverity::Warning
         )));
+    }
+
+    #[test]
+    fn rejects_a_position_that_is_not_on_earth() {
+        let coherent = |latitude: f64, longitude: f64, accuracy: f64| {
+            let p = ProfileGenerator::generate(GenerateOptions {
+                seed: Some(7),
+                platform: Some(Platform::Windows),
+                geolocation: Some(Geolocation {
+                    latitude,
+                    longitude,
+                    accuracy,
+                }),
+                ..Default::default()
+            });
+            !validate_coherence(&p, Platform::Windows)
+                .iter()
+                .any(|i| i.code == "invalid_geolocation" && i.severity == CoherenceSeverity::Error)
+        };
+        assert!(coherent(52.52, 13.405, 40.0));
+        assert!(coherent(-90.0, 180.0, 0.0));
+        assert!(!coherent(90.1, 0.0, 10.0));
+        assert!(!coherent(0.0, -180.1, 10.0));
+        assert!(!coherent(0.0, 0.0, -1.0));
+        assert!(!coherent(f64::NAN, 0.0, 10.0));
+        assert!(!coherent(0.0, 0.0, f64::INFINITY));
     }
 
     #[test]

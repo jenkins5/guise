@@ -171,6 +171,29 @@ impl StealthCdpClient {
         Ok(())
     }
 
+    /// Lets every site in one browser context, or in the default context when
+    /// `browser_context_id` is `None`, read the visitor's position without asking. The
+    /// position itself is set per page (see [`override_commands`]).
+    ///
+    /// Only this permission is touched. `Browser.grantPermissions` would refuse all the
+    /// ones it is not given, which a page can tell from a browser nobody has set up.
+    pub async fn allow_geolocation(
+        &self,
+        browser_context_id: Option<&str>,
+    ) -> Result<(), CdpError> {
+        let mut params = json!({
+            "permission": { "name": "geolocation" },
+            "setting": "granted"
+        });
+        if let Some(id) = browser_context_id {
+            params["browserContextId"] = Value::String(id.to_string());
+        }
+        let _ = self
+            .browser_command("Browser.setPermission", Some(params))
+            .await?;
+        Ok(())
+    }
+
     pub async fn dispose_browser_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
         self.pages.forget(browser_context_id);
         let _ = self
@@ -1365,7 +1388,8 @@ impl TargetSession {
 }
 
 /// The commands that give a page the parts of a profile `scope` asks for, in the order
-/// they are sent. Timezone and core count are always among them.
+/// they are sent. Timezone and core count are always among them, and a position is when the
+/// profile has one.
 ///
 /// They hold for the page they are sent to and for as long as the session they were sent
 /// through stays attached to it.
@@ -1413,6 +1437,16 @@ pub fn override_commands(
         "Emulation.setHardwareConcurrencyOverride",
         json!({ "hardwareConcurrency": ov.hardware_concurrency }),
     ));
+    if let Some(position) = &ov.geolocation {
+        commands.push((
+            "Emulation.setGeolocationOverride",
+            json!({
+                "latitude": position.latitude,
+                "longitude": position.longitude,
+                "accuracy": position.accuracy
+            }),
+        ));
+    }
     Ok(commands)
 }
 

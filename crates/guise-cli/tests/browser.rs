@@ -14,6 +14,8 @@
 
 mod common;
 
+use std::io::Write as _;
+use std::net::TcpStream;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -1217,6 +1219,129 @@ fn a_shared_browser_is_in_the_time_zone_of_its_first_session() {
     }
 }
 
+/// Where a page is told its visitor is, or the number of the error it gets instead (1:
+/// it may not know).
+const POSITION: &str = "new Promise(done => navigator.geolocation.getCurrentPosition( \
+                        at => done([at.coords.latitude, at.coords.longitude, at.coords.accuracy]), \
+                        err => done(err.code), { timeout: 5000 }))";
+
+/// Whether a page may know where its visitor is, and whether it may notify them.
+const PERMISSIONS: &str = "Promise.all(['geolocation', 'notifications'].map(name => \
+                           navigator.permissions.query({ name }).then(it => it.state)))";
+
+fn staying_at(seed: u32, latitude: f64, longitude: f64, accuracy: f64) -> Value {
+    let mut body = windows(seed);
+    body["generate_options"]["geolocation"] =
+        json!({ "latitude": latitude, "longitude": longitude, "accuracy": accuracy });
+    body
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_page_is_told_the_position_its_profile_has() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&[]);
+
+    let (id, created) = server.open(staying_at(3, 52.52, 13.405, 40.5));
+    let berlin = json!([52.52, 13.405, 40.5]);
+    assert_eq!(
+        created["profile"]["locale_tz"]["geolocation"],
+        json!({ "latitude": 52.52, "longitude": 13.405, "accuracy": 40.5 })
+    );
+    assert_eq!(server.navigate(&id, &origin.url("/nest")).status, 200);
+    assert_eq!(server.eval(&id, POSITION), berlin);
+    let allowed = server.eval(&id, PERMISSIONS);
+    assert_eq!(allowed[0], "granted");
+
+    // A frame of the same site reads what the page does. One from another site is not
+    // let near it unless the page says so, as in any browser.
+    let near = frame(&server.frames(&id, None), "/form", "near")["frame_id"].clone();
+    let near = near.as_str().expect("a frame id");
+    assert_eq!(server.eval_in(&id, None, Some(near), POSITION), berlin);
+    assert_eq!(read_by_a_frame_from_elsewhere(&server, &id, POSITION), 1);
+    server.eval(
+        &id,
+        &format!(
+            "new Promise(done => {{ const it = document.createElement('iframe'); \
+             it.allow = 'geolocation'; it.src = '{}'; it.onload = () => done(0); \
+             document.body.append(it); }})",
+            origin.url_on_localhost("/invited")
+        ),
+    );
+    let invited = frame(&server.frames(&id, None), "/invited", "")["frame_id"].clone();
+    let invited = invited.as_str().expect("a frame id");
+    assert_eq!(server.eval_in(&id, None, Some(invited), POSITION), berlin);
+
+    // It stays where it is on another site.
+    let elsewhere = origin.url_on_localhost("/hello");
+    assert_eq!(server.navigate(&id, &elsewhere).status, 200);
+    assert_eq!(server.eval(&id, POSITION), berlin);
+
+    // The profile that came back puts another session in the same place.
+    let (again, _) = server.open(json!({ "profile": created["profile"] }));
+    assert_eq!(server.navigate(&again, &origin.url("/hello")).status, 200);
+    assert_eq!(server.eval(&again, POSITION), berlin);
+
+    // Without a position the browser is left as it is, and nothing else a page may do
+    // depends on whether there is one.
+    let (nowhere, _) = server.open(windows(3));
+    assert_eq!(server.navigate(&nowhere, &origin.url("/hello")).status, 200);
+    let untouched = server.eval(&nowhere, PERMISSIONS);
+    assert_ne!(untouched[0], "granted");
+    assert_eq!(untouched[1], allowed[1]);
+    assert_eq!(server.eval(&nowhere, POSITION), 1);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn sessions_of_one_browser_are_each_in_their_own_place() {
+    let _machine = alongside_others();
+    let origin = Origin::start();
+    let server = Server::with_browser(&["--isolation", "shared"]);
+
+    let (here, first) = server.open(staying_at(1, 35.6812, 139.7671, 25.5));
+    let (there, second) = server.open(staying_at(7, -33.8688, 151.2093, 60.5));
+    let (nowhere, third) = server.open(windows(8));
+    assert_eq!(first["browser_id"], second["browser_id"]);
+    assert_eq!(first["browser_id"], third["browser_id"]);
+
+    for (id, place) in [
+        (&here, json!([35.6812, 139.7671, 25.5])),
+        (&there, json!([-33.8688, 151.2093, 60.5])),
+        (&nowhere, json!(1)),
+    ] {
+        assert_eq!(server.navigate(id, &origin.url("/hello")).status, 200);
+        assert_eq!(server.eval(id, POSITION), place);
+
+        // The tabs and windows of a session are where the session is, there too when
+        // they go on to another site. Each is asked while it is the one in front:
+        // Chrome lets a page that is behind another wait for its answer.
+        let stays_there = |page: &str| {
+            for url in [origin.url("/near"), origin.url_on_localhost("/further")] {
+                let went = server.request(
+                    "POST",
+                    &Server::on_page(id, Some(page), "navigate"),
+                    Some(&json!({ "url": url })),
+                );
+                assert_eq!(went.status, 200, "{}", went.text());
+                assert_eq!(server.eval_in(id, Some(page), None, POSITION), place);
+            }
+        };
+        let opened = server.request("POST", &format!("/v1/sessions/{id}/pages"), None);
+        assert_eq!(opened.status, 201, "{}", opened.text());
+        stays_there(opened.json()["page_id"].as_str().expect("a page id"));
+
+        server.eval(id, "window.open('/popup'); 0");
+        assert!(eventually(Duration::from_secs(5), || {
+            page_at(&server, id, "/popup").is_some()
+        }));
+        let popup = page_at(&server, id, "/popup").unwrap();
+        assert_eq!(server.eval_in(id, Some(&popup), None, POSITION), place);
+        stays_there(&popup);
+    }
+}
+
 /// Whether a page is the one in front and has the keyboard.
 const IN_FRONT: &str = "[document.visibilityState, document.hasFocus()]";
 
@@ -2172,6 +2297,52 @@ fn an_https_proxy_is_spoken_to_in_tls_and_has_to_be_who_it_says() {
         turned_away.error()
     );
     assert_eq!(proxy.count(), asked_before);
+}
+
+#[test]
+#[ignore = "needs a browser: cargo test -p guise-cli --test browser -- --ignored"]
+fn a_session_whose_client_hangs_up_before_it_is_ready_is_not_kept() {
+    let _machine = alongside_others();
+    for isolation in ["dedicated", "shared"] {
+        let server = Server::with_browser(&["--isolation", isolation, "--max-browsers", "1"]);
+        let pool = || server.request("GET", "/health", None).json()["pool"].clone();
+
+        let mut client = TcpStream::connect(server.addr).expect("connect");
+        let body = windows(1).to_string();
+        write!(
+            client,
+            "POST /v1/sessions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            server.addr,
+            body.len()
+        )
+        .expect("the request");
+        // The browser is on its way when nobody is waiting for it any more.
+        assert!(eventually(Duration::from_secs(20), || {
+            pool()["spawning_browsers"] == 1
+        }));
+        drop(client);
+
+        // The session is still set up to the end, and then closed again.
+        assert!(
+            eventually(Duration::from_secs(20), || {
+                let pool = pool();
+                pool["total_sessions_created"] == 1 && pool["active_contexts"] == 0
+            }),
+            "{isolation}: {}",
+            pool()
+        );
+        let listed = server.request("GET", "/v1/sessions", None);
+        assert_eq!(listed.json(), json!([]), "{isolation}");
+        if isolation == "dedicated" {
+            assert!(eventually(Duration::from_secs(5), || {
+                server.profile_dirs().is_empty()
+            }));
+        }
+        // Its place is free for someone who stays.
+        let (id, _) = server.open(windows(2));
+        assert_eq!(server.close(&id).status, 204);
+    }
 }
 
 #[test]

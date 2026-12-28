@@ -612,11 +612,17 @@ impl BrowserPool {
             // to the downloads folder of whoever runs this process.
             let (target_id, ctx_id) = if dedicated {
                 cdp.deny_downloads(None).await?;
+                if overrides.geolocation.is_some() {
+                    cdp.allow_geolocation(None).await?;
+                }
                 default_context_page(&cdp).await?
             } else {
                 let ctx_id = cdp.create_browser_context(context_proxy.as_deref()).await?;
                 created_context = Some(ctx_id.clone());
                 cdp.deny_downloads(Some(&ctx_id)).await?;
+                if overrides.geolocation.is_some() {
+                    cdp.allow_geolocation(Some(&ctx_id)).await?;
+                }
                 let target_id = cdp.create_target("about:blank", Some(&ctx_id)).await?;
                 (target_id, ctx_id)
             };

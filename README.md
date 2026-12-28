@@ -46,7 +46,7 @@ GUISE_BROWSER_PATH=/path/to/fingerprint-chromium cargo run -- mcp
 | Endpoint | Description |
 | :--- | :--- |
 | `GET /health` | Host OS, idle TTL, and live browser pool statistics. Needs no API token. |
-| `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `chromium_version`, `max_display_pixels`, ...). |
+| `POST /v1/profiles/generate` | Generate and coherence-validate a `FingerprintProfile`. Takes the same fields as a session's `generate_options` (`seed`, `platform`, `timezone`, `locale`, `accept_language`, `geolocation`, `chromium_version`, `max_display_pixels`, ...). |
 | `GET /v1/sessions` | List active sessions with isolation mode, age/idle time, whether an operation is running (`busy`), how many requests were refused (`blocked_requests`), and proxy metrics. Never waits for a busy session. |
 | `POST /v1/sessions` | Acquire a session (supports `proxy`, `blocked_domains`, `blocked_resource_types`, persistent `profile_dir` and `dialogs`; see [Proxies](#proxies), [Resource blocking](#resource-blocking), [Persistent profiles](#persistent-profiles) and [Dialogs](#dialogs)). With `--exit-lookup-url` the generated profile takes its time zone and language from where the session's traffic leaves (see [Time zone and language of the proxy exit](#time-zone-and-language-of-the-proxy-exit)). |
 | `POST /v1/sessions/{id}/navigate` | Navigate to a URL and wait until it has loaded (see [Navigation](#navigation)). |
@@ -425,7 +425,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/
 - **A lookup that fails fails the session** with `502` and the reason, before any browser is started: the proxy does not work (the same reasons as under [Proxies](#proxies)), the service did not answer within 20 seconds, answered with an error, or named no time zone or country. A session on guessed settings would be worse than none. Giving `timezone` and `locale` in the request does without the lookup.
 - **One route is asked about once in five minutes.** Sessions that use the same proxy URL within that time share the answer. A proxy that hands out a new exit for every connection may therefore have moved on, within those five minutes or within one session; a time zone can only be right for a proxy that stays in one place.
 - A lookup adds the time of one request through the proxy to creating a session, a few tenths of a second on a fast route.
-- Geolocation is not set from the exit: a page that asks for the visitor's position is refused, as before.
+- The position is not taken from the exit. A page that asks where its visitor is gets an answer only when the profile has one (see [Geolocation](#geolocation)).
 
 ## Language of the Browser
 
@@ -453,6 +453,25 @@ A time zone that is set on a page reaches the process that page runs in, and no 
 - **The browser has its own name for some zones**, as every Chrome does: `Intl` says `Asia/Calcutta` for `Asia/Kolkata`, `Europe/Kiev` for `Europe/Kyiv`, `America/Buenos_Aires` for `America/Argentina/Buenos_Aires`. The times are the same.
 
 Measured with `fingerprint-chromium` 148 and Chrome 159 on macOS, where the tests run, and with Debian's Chromium 156 on Linux started by hand in a container. Windows was not measured.
+
+## Geolocation
+
+A page that asks for its visitor's position (`navigator.geolocation`) is told the one in the profile:
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/v1/sessions -H 'content-type: application/json' \
+  -d '{"generate_options": {"timezone": "Europe/Berlin", "locale": "de-DE",
+       "geolocation": {"latitude": 52.52, "longitude": 13.405, "accuracy": 40}}}'
+```
+
+It is kept in the profile as `locale_tz.geolocation`, so a `profile` that is sent back is in the same place. `accuracy` is in metres.
+
+- **It holds for the whole session**: every tab, every window its pages open, and any site they go on to. In shared mode each session has its own.
+- **Pages need not ask.** With a position, `navigator.permissions` says `granted` for every site from the start, where an ordinary visitor's browser says `prompt` until they have answered. There is nobody to answer here, and a site that looks for it can tell. Leave the position out where no site needs it.
+- **Without a position** nothing is set: headless, a page that asks is refused.
+- **A page behind another one waits.** Chrome 159 answers a page only while it is the one in front, so on a tab with another over it `getCurrentPosition` gives no answer, and an `eval` that awaits one times out. This is so with and without a position; `fingerprint-chromium` 148 answers either way.
+- **Frames from other sites** only get it when the page allows them to (`allow="geolocation"`), and only secure pages can ask (`https`, or `localhost`), as in any browser.
+- **It is taken as given.** guise does not check that the place fits the time zone, the language or where the traffic leaves. A latitude, longitude or accuracy that cannot be one is refused with `400`.
 
 ## Input and Locale Fidelity
 
@@ -503,7 +522,7 @@ What this does not cover: each browser's DevTools port and each session's proxy 
 ## Operational Behaviour
 
 - **Capacity and queueing**: when every slot is taken, `POST /v1/sessions` waits up to `--acquire-timeout-secs` (default 30, `0` fails immediately) for one to free up, then answers `503`. `GET /health` reports the queue length as `pool.waiting_requests`. Concurrent requests that arrive while a shared worker is still starting wait for it instead of failing.
-- **Abandoned requests**: session setup keeps running if the client disconnects mid-request; the half-built session is torn down and its slot returned to the pool.
+- **Abandoned requests**: session setup keeps running if the client disconnects mid-request; the half-built session is torn down and its slot returned to the pool. Once the answer with the `session_id` has been sent, the session is the client's: it stays until it is deleted or has been idle for `--session-idle-ttl-secs`, also when the client left without reading the answer.
 - **Deleting a busy session**: `DELETE /v1/sessions/{id}` takes effect at once, even in the middle of a navigation. The request that was running on the session, and any queued behind it, answer `410 Gone`.
 - **Browser crashes**: a session whose browser has died is closed automatically (within about 2 seconds, or on its next request). Requests against it answer `410 Gone`, after that `404`. Its capacity is released, so a replacement can be created right away.
 - **Shutdown**: `SIGINT`, `SIGTERM` and `SIGHUP` all stop the server gracefully: queued requests get `503`, every browser process tree is killed and ephemeral profile directories are removed. A `SIGKILL` of `guise` itself cannot be intercepted; on macOS and Windows the browsers it started keep running in that case.

@@ -267,6 +267,49 @@ fn generate_endpoint_is_deterministic_and_flags_implausible_seeds() {
 }
 
 #[test]
+fn a_position_is_part_of_the_profile_and_has_to_be_one() {
+    let server = Server::without_browser(&[]);
+    let asked = |latitude: f64| {
+        json!({
+            "seed": 1,
+            "platform": "windows",
+            "geolocation": { "latitude": latitude, "longitude": 13.405, "accuracy": 40.5 }
+        })
+    };
+    let generate = |body: &Value| {
+        let response = server.request("POST", "/v1/profiles/generate", Some(body));
+        assert_eq!(response.status, 200, "{}", response.text());
+        response.json()
+    };
+
+    let berlin = generate(&asked(52.52));
+    assert_eq!(berlin["coherence_issues"], json!([]));
+    assert_eq!(
+        berlin["profile"]["locale_tz"]["geolocation"],
+        asked(52.52)["geolocation"]
+    );
+    let nowhere = generate(&json!({ "seed": 1, "platform": "windows" }));
+    assert_eq!(nowhere["profile"]["locale_tz"]["geolocation"], Value::Null);
+
+    // One that is not on Earth is turned away before a browser is looked for, whether
+    // it is asked for or comes in a finished profile.
+    let off = generate(&asked(152.52));
+    assert_eq!(off["coherence_issues"][0]["code"], "invalid_geolocation");
+    for body in [
+        json!({ "generate_options": asked(152.52) }),
+        json!({ "profile": off["profile"] }),
+    ] {
+        let refused = server.request("POST", "/v1/sessions", Some(&body));
+        assert_eq!(refused.status, 400, "{}", refused.text());
+        assert!(
+            refused.error().contains("geolocation 152.52, 13.405"),
+            "{}",
+            refused.error()
+        );
+    }
+}
+
+#[test]
 fn a_display_limit_is_kept_or_refused() {
     let server = Server::without_browser(&[]);
     let generate = |body: Value| server.request("POST", "/v1/profiles/generate", Some(&body));

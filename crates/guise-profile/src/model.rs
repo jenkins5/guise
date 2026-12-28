@@ -162,12 +162,25 @@ pub enum WebGlMode {
     HostNative,
 }
 
-/// Geographic coordinates aligned with proxy exit IP.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Where a page that asks for the visitor's position is told they are.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Geolocation {
+    /// Degrees north of the equator, -90 to 90.
     pub latitude: f64,
+    /// Degrees east of Greenwich, -180 to 180.
     pub longitude: f64,
+    /// Radius in metres within which the position is said to be right.
     pub accuracy: f64,
+}
+
+impl Geolocation {
+    /// Whether these are values a browser takes as a position.
+    pub fn is_valid(&self) -> bool {
+        (-90.0..=90.0).contains(&self.latitude)
+            && (-180.0..=180.0).contains(&self.longitude)
+            && self.accuracy.is_finite()
+            && self.accuracy >= 0.0
+    }
 }
 
 /// Locale, Accept-Language, timezone, and optional geolocation bundle.
@@ -176,6 +189,8 @@ pub struct LocaleTimezone {
     pub timezone: String,
     pub locale: String,
     pub accept_language: String,
+    /// The position pages are given when they ask for it. `None`: they get none, and
+    /// what the browser does with the question is left to it.
     pub geolocation: Option<Geolocation>,
 }
 
